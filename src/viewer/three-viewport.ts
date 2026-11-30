@@ -57,7 +57,6 @@ import {
   type SurfaceLayer,
   type SurfaceMaterial,
 } from "./layer-surface";
-import { createOrbitCentreMarker } from "./orbit-centre-marker";
 import { installLongPress } from "./long-press";
 import { installOrbitDrag } from "./orbit-drag";
 import { turnAbout, turnFor } from "./orbit";
@@ -134,7 +133,6 @@ class ThreeViewport implements Viewport {
   private readonly layers = new Map<string, RenderedLayer>();
   private readonly resizeObserver: ResizeObserver;
   private readonly loader = new STLLoader();
-  private readonly orbitMarker = createOrbitCentreMarker();
   private readonly timer = new Timer();
   private readonly options: ViewportOptions;
   private readonly painter: SurfacePainter = createSurfacePainter();
@@ -230,9 +228,6 @@ class ThreeViewport implements Viewport {
       this.scene.background = new Color(BACKGROUND_COLOUR);
     }
     this.scene.add(this.content);
-    // In the scene rather than in the content: it marks the camera's pivot, so framing the model and
-    // pressing on it must both leave it out of the picture.
-    this.scene.add(this.orbitMarker.object);
     this.addLights();
 
     this.roomEnvironment = new RoomEnvironment();
@@ -287,10 +282,15 @@ class ThreeViewport implements Viewport {
         if (this.isCameraLocked) return;
         this.turnCamera(drag);
       },
+      onPan: (drag) => {
+        if (this.isCameraLocked) return;
+        this.panCamera(drag);
+      },
       onEnd: () => {
         this.handleCameraSettled();
       },
       isLocked: () => this.isCameraLocked,
+      isPanMode: () => this.panMode,
     });
     // A held finger asks for a new orbit centre, which is what a touch screen has instead of the
     // right-drag that moves one around with a mouse.
@@ -561,6 +561,7 @@ class ThreeViewport implements Viewport {
   }
 
   private isCameraLocked = false;
+  private panMode = false;
 
   getControls(): OrbitControls {
     return this.controls;
@@ -573,6 +574,15 @@ class ThreeViewport implements Viewport {
 
   getCameraLocked(): boolean {
     return this.isCameraLocked;
+  }
+
+  setPanMode(enabled: boolean): void {
+    this.panMode = enabled;
+    this.renderer.domElement.style.cursor = enabled ? "move" : "";
+  }
+
+  getPanMode(): boolean {
+    return this.panMode;
   }
 
   projectPoint(
@@ -793,10 +803,8 @@ class ThreeViewport implements Viewport {
     });
     if (picked === null) return false;
 
-    // The whole of it: the centre moves, and nothing else does. It is what every turn from here on
-    // goes round, which is why the camera — and so the picture — is left exactly as it is.
+    // Silent pivot update (avoids flashing a distracting yellow marker over wax on click-hold)
     this.orbitCentre.copy(picked);
-    this.markOrbitCentre(picked);
     this.handleCameraSettled();
     this.options.onOrbitCentre?.();
     return true;
@@ -890,7 +898,6 @@ class ThreeViewport implements Viewport {
     this.controls.removeEventListener("end", this.handleCameraSettled);
     this.clearLayers();
     this.painter.dispose();
-    this.orbitMarker.dispose();
     this.grid.geometry.dispose();
     this.grid.material.dispose();
     try {
@@ -1068,12 +1075,6 @@ class ThreeViewport implements Viewport {
     return visibleBoundsOf(this.content.children);
   }
 
-  /** Flashes the mark that says where the orbit centre went, sized to what is on screen. */
-  private markOrbitCentre(centre: Vector3): void {
-    const bounds = this.contentBounds();
-    if (bounds !== null) this.orbitMarker.flash(centre, extentOf(bounds));
-  }
-
   /** Snapshots camera & controls target so pure pan translations can shift `orbitCentre`. */
   private syncTrackedControlsState(): void {
     this.lastControlsTarget.copy(this.controls.target);
@@ -1145,6 +1146,27 @@ class ThreeViewport implements Viewport {
     this.controls.target
       .copy(this.camera.position)
       .addScaledVector(this.viewDirection(), reach);
+    this.controls.update();
+    this.syncTrackedControlsState();
+  }
+
+  /** Translates camera, target, and orbit pivot flat across the screen without tilting the view. */
+  private panCamera(drag: { readonly x: number; readonly y: number }): void {
+    const height = Math.max(1, this.renderer.domElement.clientHeight);
+    const dist = Math.max(0.5, this.camera.position.distanceTo(this.controls.target));
+    const halfFovRad = (this.camera.fov * 0.5 * Math.PI) / 180;
+    const spanY = 2 * dist * Math.tan(halfFovRad);
+
+    const camRight = new Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).normalize();
+    const camUp = new Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion).normalize();
+
+    const offset = new Vector3()
+      .addScaledVector(camRight, -(drag.x / height) * spanY)
+      .addScaledVector(camUp, (drag.y / height) * spanY);
+
+    this.camera.position.add(offset);
+    this.controls.target.add(offset);
+    this.orbitCentre.add(offset);
     this.controls.update();
     this.syncTrackedControlsState();
   }

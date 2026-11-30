@@ -14,6 +14,7 @@
  */
 
 import type { BufferGeometry } from "three";
+import { isGumVertexColor } from "./undercut-analyzer";
 
 export interface DetectedContact {
   readonly id: string;
@@ -120,6 +121,18 @@ export function detectMeshContacts(
   const midX = (minX + maxX) * 0.5;
   const focalZ = minZ - 2.0;
 
+  const colorAttr = baseGeometry.getAttribute("color");
+  let colorScale = 1.0;
+  if (colorAttr && colorAttr.count === count) {
+    const arr = colorAttr.array as ArrayLike<number>;
+    for (let i = 0; i < Math.min(arr.length, 300); i++) {
+      if (arr[i]! > 1.0) {
+        colorScale = 1.0 / 255.0;
+        break;
+      }
+    }
+  }
+
   // Subsample vertices (~45k max) for responsive <20ms detection
   const step = Math.max(1, Math.floor(count / 45_000));
   const subN = Math.ceil(count / step);
@@ -127,22 +140,58 @@ export function detectMeshContacts(
   const vh = new Float64Array(subN);
   const vz = new Float64Array(subN);
   const vTheta = new Float64Array(subN);
+  const vIsTooth = new Uint8Array(subN);
   let nPts = 0;
+  let toothPtsCount = 0;
 
-  const zDistalCut = minZ + Math.min(1.2, (maxZ - minZ) * 0.06);
+  const hasColorSeg = Boolean(colorAttr && colorAttr.count === count);
+  const zDistalCut = hasColorSeg
+    ? minZ + 0.15
+    : minZ + Math.min(1.2, (maxZ - minZ) * 0.06);
   for (let i = 0; i < count; i += step) {
     const px = pos.getX(i);
     const py = pos.getY(i);
     const pz = pos.getZ(i);
     if (pz <= zDistalCut) continue;
+
+    let isTooth = 1;
+    if (hasColorSeg && colorAttr) {
+      const r = colorAttr.getX(i) * colorScale;
+      const g = colorAttr.getY(i) * colorScale;
+      const b = colorAttr.getZ(i) * colorScale;
+      if (isGumVertexColor(r, g, b)) {
+        isTooth = 0;
+      }
+    }
+    // Omit far-posterior gingival base skirts when color-segmented so distal molars stay clean
+    if (hasColorSeg && isTooth === 0 && pz < minZ + (maxZ - minZ) * 0.14) continue;
+
     vx[nPts] = px;
     vh[nPts] = signY * py;
     vz[nPts] = pz;
     vTheta[nPts] = Math.atan2(px - midX, pz - focalZ);
+    vIsTooth[nPts] = isTooth;
+    if (isTooth) toothPtsCount++;
     nPts++;
   }
 
+  const useToothMask = hasColorSeg && toothPtsCount > nPts * 0.08;
   if (nPts < 24) return [];
+
+  // Compute anterior crown symmetry centerline so asymmetric distal extensions never pull midline off-center
+  let archMidX = midX;
+  const antXs: number[] = [];
+  const antBandZ = minZ + (maxZ - minZ) * 0.74;
+  for (let i = 0; i < nPts; i++) {
+    if (vz[i]! >= antBandZ && (!useToothMask || vIsTooth[i] === 1)) {
+      antXs.push(vx[i]!);
+    }
+  }
+  if (antXs.length >= 24) {
+    const p10 = percentileFromArray(antXs, 0.10);
+    const p90 = percentileFromArray(antXs, 0.90);
+    archMidX = 0.5 * (p10 + p90);
+  }
 
   // 2. Trace the true mid-crown arch centerline across 72 angular sectors
   const numSectors = 72;
@@ -162,10 +211,20 @@ export function detectMeshContacts(
     const hs: number[] = [];
     const idxs: number[] = [];
     for (let i = 0; i < nPts; i++) {
+      if (useToothMask && vIsTooth[i] === 0) continue;
       const th = vTheta[i]!;
       if (th >= th0 && th < th1) {
         hs.push(vh[i]!);
         idxs.push(i);
+      }
+    }
+    if (hs.length < 8) {
+      for (let i = 0; i < nPts; i++) {
+        const th = vTheta[i]!;
+        if (th >= th0 && th < th1) {
+          hs.push(vh[i]!);
+          idxs.push(i);
+        }
       }
     }
     if (hs.length < 8) continue;
@@ -361,7 +420,21 @@ export function detectMeshContacts(
 
     bucScore[k] = 1.5 * bucIndent[k]! + 1.0 * bucDrop[k]! + 0.6 * crestSaddle[k]!;
     lingScore[k] = 1.5 * lingIndent[k]! + 1.0 * lingDrop[k]! + 0.6 * crestSaddle[k]!;
-    rawJointScore[k] = bucScore[k]! + lingScore[k]!;
+
+    // Detect labio-lingual step shear across overlapping/crowded incisors (e.g. proclined 21 stepping over 22),
+    // where a monotonic step has zero 2nd-derivative indent (dBroad - dFine ~ 0) yet sharp 1st-derivative shear!
+    let stepShear = 0.0;
+    if (Math.abs(cxS[k]! - archMidX) < 16.5 && k >= 2 && k < nGrid - 2) {
+      const bShear = Math.max(0.0, Math.abs(dBucFine[k + 2]! - dBucFine[k - 2]!) - 0.35);
+      const lShear = Math.max(0.0, Math.abs(dLingFine[k + 2]! - dLingFine[k - 2]!) - 0.35);
+      const hShear = Math.max(0.0, Math.abs(hCrestFine[k + 2]! - hCrestFine[k - 2]!) - 0.30);
+      stepShear = 0.85 * (bShear + lShear) + 0.45 * hShear;
+    }
+
+    const antAsymBoost = Math.abs(cxS[k]! - archMidX) < 16.0
+      ? 0.45 * Math.max(bucScore[k]!, lingScore[k]!) + stepShear
+      : 0.0;
+    rawJointScore[k] = bucScore[k]! + lingScore[k]! + antAsymBoost;
   }
   const jointScore = gaussianSmooth1D(rawJointScore, 1.0);
 
@@ -373,13 +446,28 @@ export function detectMeshContacts(
 
   let midK = Math.floor(nGrid * 0.5);
   let bestMidScore = -Infinity;
+  const smoothMidJoint = gaussianSmooth1D(jointScore, 2.2);
   for (let k = 0; k < nGrid; k++) {
-    if (czS[k]! > maxZGrid - 6.0 && Math.abs(cxS[k]! - midX) < 5.8) {
-      const dxMid = cxS[k]! - midX;
-      const sc = jointScore[k]! - 0.04 * dxMid * dxMid;
+    if (czS[k]! > maxZGrid - 5.5 && Math.abs(cxS[k]! - archMidX) < 3.4) {
+      const dxMid = cxS[k]! - archMidX;
+      // Smooth midline energy keeps open central diastemas locked right at the center between 11 and 21
+      const openMidBonus = 1.2 * Math.max(0, crestSaddle[k]!);
+      const sc = smoothMidJoint[k]! + 0.45 * jointScore[k]! + openMidBonus - 0.50 * dxMid * dxMid;
       if (sc > bestMidScore) {
         bestMidScore = sc;
         midK = k;
+      }
+    }
+  }
+  if (bestMidScore === -Infinity) {
+    for (let k = 0; k < nGrid; k++) {
+      if (czS[k]! > maxZGrid - 6.0 && Math.abs(cxS[k]! - midX) < 5.5) {
+        const dxMid = cxS[k]! - midX;
+        const sc = jointScore[k]! - 0.20 * dxMid * dxMid;
+        if (sc > bestMidScore) {
+          bestMidScore = sc;
+          midK = k;
+        }
       }
     }
   }
@@ -428,7 +516,7 @@ export function detectMeshContacts(
       ];
 
   // For tiny synthetic primitives (e.g. CylinderGeometry radius 8-10, totalArc ~ 25mm), adjust distal margin proportionally
-  const distalEndMargin = totalArc > 55.0 ? 1.4 : Math.min(2.0, totalArc * 0.08);
+  const distalEndMargin = totalArc > 55.0 ? (useToothMask ? 0.8 : 1.2) : Math.min(2.0, totalArc * 0.08);
   const sMinValid = sGrid[0]! + distalEndMargin;
   const sMaxValid = sGrid[nGrid - 1]! - distalEndMargin;
 
@@ -522,22 +610,26 @@ export function detectMeshContacts(
 
       const wStep = baseWidths[wIdx]! * scale;
       const expectedS = curS + signDir * wStep;
-      if (expectedS < sMinValid || expectedS > sMaxValid) break;
+      const minSBound = wIdx === 5 ? sMinValid - 1.5 : sMinValid;
+      const maxSBound = wIdx === 5 ? sMaxValid + 1.5 : sMaxValid;
+      if (expectedS < minSBound || expectedS > maxSBound) break;
 
-      const tol = (wIdx < 2 ? 2.8 : (wIdx < 5 ? 2.2 : 3.2)) * Math.min(1.0, scale + 0.08);
-      const penaltyCoef = wIdx === 4 ? 0.11 : 0.055;
+      const tol = (wIdx === 0 ? 2.1 : (wIdx === 1 ? 2.5 : (wIdx < 5 ? 2.2 : 3.2))) * Math.min(1.0, scale + 0.08);
+      const penaltyCoef = wIdx === 0 ? 0.14 : (wIdx === 4 ? 0.11 : 0.055);
 
       const findWithPenalty = (searchTol: number, requireWaistPinch: boolean): number => {
         let localBestK = -1;
         let localBestVal = -Infinity;
+        const minPinchSum = wIdx === 5 ? 0.08 : 0.12;
+        const minJointSc = wIdx === 5 ? 0.24 : 0.35;
         for (let k = 0; k < nGrid; k++) {
           const sv = sGrid[k]!;
-          if (sv < sMinValid || sv > sMaxValid) continue;
+          if (sv < minSBound || sv > maxSBound) continue;
           const diff = sv - expectedS;
           if (Math.abs(diff) <= searchTol) {
             if (signDir === 1 && sv < curS + 3.6 * Math.min(1.0, scale)) continue;
             if (signDir === -1 && sv > curS - 3.6 * Math.min(1.0, scale)) continue;
-            if (requireWaistPinch && (bucIndent[k]! + lingIndent[k]! <= 0.12 || jointScore[k]! <= 0.35)) {
+            if (requireWaistPinch && (bucIndent[k]! + lingIndent[k]! <= minPinchSum || jointScore[k]! <= minJointSc)) {
               continue;
             }
             const val = jointScore[k]! - penaltyCoef * diff * diff;
@@ -705,12 +797,30 @@ export function detectMeshContacts(
     let axisBx = pBx - pLx;
     let axisBz = pBz - pLz;
     const axisLen = Math.hypot(axisBx, axisBz);
+    const bx0 = bxS[e.k]!;
+    const bz0 = bzS[e.k]!;
     if (axisLen > 1e-4) {
       axisBx /= axisLen;
       axisBz /= axisLen;
+      // Clamp embrasure axis within +-28 deg of radial arch normal so overlapped incisors
+      // or rotated molars never spin wax wedges sideways onto palate or adjacent crown walls
+      let dot = axisBx * bx0 + axisBz * bz0;
+      if (dot < 0) {
+        axisBx = -axisBx;
+        axisBz = -axisBz;
+        dot = -dot;
+      }
+      const maxSin = 0.469; // sin(28 deg)
+      const cross = bx0 * axisBz - bz0 * axisBx;
+      if (Math.abs(cross) > maxSin || dot < 0.883) {
+        const clampedSin = cross > 0 ? maxSin : -maxSin;
+        const clampedCos = Math.sqrt(1 - clampedSin * clampedSin);
+        axisBx = bx0 * clampedCos - bz0 * clampedSin;
+        axisBz = bx0 * clampedSin + bz0 * clampedCos;
+      }
     } else {
-      axisBx = bxS[e.k]!;
-      axisBz = bzS[e.k]!;
+      axisBx = bx0;
+      axisBz = bz0;
     }
 
     // Orthogonal joint tangent normal (oriented consistently with arch tangent txS, tzS)

@@ -28,6 +28,7 @@ import {
 } from "three";
 import { mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
 import type { DetectedContact } from "./mesh-contact-detector";
+import { isGumVertexColor } from "./undercut-analyzer";
 
 /** Pre-indexed spatial triangle acceleration structure for fast per-contact heightfield queries. */
 export interface ConformalMeshContext {
@@ -35,6 +36,8 @@ export interface ConformalMeshContext {
   readonly triCount: number;
   /** Flat triangle vertex coordinates: 9 floats per triangle (x0,y0,z0, x1,y1,z1, x2,y2,z2). */
   readonly triCoords: Float32Array;
+  /** Optional per-triangle gum segmentation flag (1 = gingival tissue, 0 = tooth enamel). */
+  readonly triIsGum?: Uint8Array;
   readonly minX: number;
   readonly maxX: number;
   readonly minY: number;
@@ -103,7 +106,21 @@ export function buildConformalMeshContext(
   const baseCapLimitY = isUpper ? (maxY - ySpan * 0.06) : (minY + ySpan * 0.06);
 
   const coordsTemp = new Float32Array(rawTriCount * 9);
+  const colorAttr = baseGeometry.getAttribute("color");
+  const hasColorSeg = Boolean(colorAttr && colorAttr.count === pos.count);
+  let colorScale = 1.0;
+  if (hasColorSeg && colorAttr) {
+    const arr = colorAttr.array as ArrayLike<number>;
+    for (let i = 0; i < Math.min(arr.length, 300); i++) {
+      if (arr[i]! > 1.0) {
+        colorScale = 1.0 / 255.0;
+        break;
+      }
+    }
+  }
+  const gumTemp = hasColorSeg ? new Uint8Array(rawTriCount) : undefined;
   let validTris = 0;
+  let gumTriCount = 0;
 
   for (let t = 0; t < rawTriCount; t++) {
     const i0 = indexAttr ? indexAttr.getX(t * 3) : t * 3;
@@ -136,12 +153,25 @@ export function buildConformalMeshContext(
     coordsTemp[base] = x0; coordsTemp[base + 1] = y0; coordsTemp[base + 2] = z0;
     coordsTemp[base + 3] = x1; coordsTemp[base + 4] = y1; coordsTemp[base + 5] = z1;
     coordsTemp[base + 6] = x2; coordsTemp[base + 7] = y2; coordsTemp[base + 8] = z2;
+
+    if (gumTemp && colorAttr) {
+      const g0 = isGumVertexColor(colorAttr.getX(i0) * colorScale, colorAttr.getY(i0) * colorScale, colorAttr.getZ(i0) * colorScale) ? 1 : 0;
+      const g1 = isGumVertexColor(colorAttr.getX(i1) * colorScale, colorAttr.getY(i1) * colorScale, colorAttr.getZ(i1) * colorScale) ? 1 : 0;
+      const g2 = isGumVertexColor(colorAttr.getX(i2) * colorScale, colorAttr.getY(i2) * colorScale, colorAttr.getZ(i2) * colorScale) ? 1 : 0;
+      const isG = g0 + g1 + g2 >= 2 ? 1 : 0;
+      gumTemp[validTris] = isG;
+      if (isG) gumTriCount++;
+    }
     validTris++;
   }
 
   if (validTris < 8) return null;
 
   const triCoords = validTris === rawTriCount ? coordsTemp : coordsTemp.subarray(0, validTris * 9);
+  const triIsGum =
+    gumTemp && gumTriCount > 10 && gumTriCount < validTris * 0.92
+      ? (validTris === rawTriCount ? gumTemp : gumTemp.subarray(0, validTris))
+      : undefined;
   const gridCols = 16;
   const gridRows = 16;
   const spanX = Math.max(1.0, maxX - minX);
@@ -177,6 +207,7 @@ export function buildConformalMeshContext(
     isUpper,
     triCount: validTris,
     triCoords,
+    triIsGum,
     minX,
     maxX,
     minY,
@@ -205,49 +236,6 @@ function percentileSorted(sorted: Float64Array, p: number): number {
   return sorted[lo]! * (1 - frac) + sorted[hi]! * frac;
 }
 
-/** Separable 1D Gaussian blur on a 2D row-major grid (nu rows x nd cols). */
-function gaussianBlur2D(src: Float64Array, nu: number, nd: number, sigma: number): Float64Array {
-  if (sigma <= 0.05) return new Float64Array(src);
-  const rad = Math.max(1, Math.ceil(sigma * 2.8));
-  const kernel = new Float64Array(2 * rad + 1);
-  let kSum = 0;
-  const inv2s2 = 1 / (2 * sigma * sigma);
-  for (let k = -rad; k <= rad; k++) {
-    const w = Math.exp(-k * k * inv2s2);
-    kernel[k + rad] = w;
-    kSum += w;
-  }
-  for (let k = 0; k < kernel.length; k++) kernel[k] = kernel[k]! / kSum;
-
-  const tmp = new Float64Array(nu * nd);
-  const dst = new Float64Array(nu * nd);
-
-  for (let i = 0; i < nu; i++) {
-    const rowOff = i * nd;
-    for (let j = 0; j < nd; j++) {
-      let acc = 0;
-      for (let k = -rad; k <= rad; k++) {
-        const jj = j + k < 0 ? 0 : (j + k >= nd ? nd - 1 : j + k);
-        acc += src[rowOff + jj]! * kernel[k + rad]!;
-      }
-      tmp[rowOff + j] = acc;
-    }
-  }
-
-  for (let i = 0; i < nu; i++) {
-    for (let j = 0; j < nd; j++) {
-      let acc = 0;
-      for (let k = -rad; k <= rad; k++) {
-        const ii = i + k < 0 ? 0 : (i + k >= nu ? nu - 1 : i + k);
-        acc += tmp[ii * nd + j]! * kernel[k + rad]!;
-      }
-      dst[i * nd + j] = acc;
-    }
-  }
-
-  return dst;
-}
-
 /** Gaussian blur on a 1D array of length n. */
 function gaussianBlur1D(src: Float64Array, sigma: number): Float64Array {
   const n = src.length;
@@ -270,84 +258,6 @@ function gaussianBlur1D(src: Float64Array, sigma: number): Float64Array {
     dst[i] = acc / kSum;
   }
   return dst;
-}
-
-/**
- * Exact 2D Ellipsoidal Rolling-Ball Burnisher morphological closing on heightfield H (nu x nd).
- * Uses precomputed circular footprint offsets so each contact completes in ~4ms in V8
- * with zero directional diamond bias.
- */
-function exactRollingBallClosing(
-  H: Float64Array,
-  nu: number,
-  nd: number,
-  du: number,
-  dd: number,
-  Ru: number,
-  Rd: number,
-  Rh: number,
-): Float64Array {
-  const ru = Math.max(1, Math.ceil(Ru / du));
-  const rd = Math.max(1, Math.ceil(Rd / dd));
-
-  const maxK = (2 * ru + 1) * (2 * rd + 1);
-  const offI = new Int32Array(maxK);
-  const offJ = new Int32Array(maxK);
-  const offB = new Float64Array(maxK);
-  let kLen = 0;
-
-  for (let di = -ru; di <= ru; di++) {
-    const normU = (di * du) / Ru;
-    const u2 = normU * normU;
-    if (u2 > 1.0) continue;
-    for (let dj = -rd; dj <= rd; dj++) {
-      const normD = (dj * dd) / Rd;
-      const rad2 = u2 + normD * normD;
-      if (rad2 <= 1.0) {
-        offI[kLen] = di;
-        offJ[kLen] = dj;
-        offB[kLen] = Rh * (1.0 - Math.sqrt(Math.max(0.0, 1.0 - rad2)));
-        kLen++;
-      }
-    }
-  }
-
-  const zBot = new Float64Array(nu * nd);
-  const hClose = new Float64Array(nu * nd);
-
-  // Step 1: Grey dilation with -B (lowest non-penetrating ball bottom zBot)
-  for (let i = 0; i < nu; i++) {
-    for (let j = 0; j < nd; j++) {
-      let best = -1e9;
-      for (let k = 0; k < kLen; k++) {
-        const ii = i + offI[k]!;
-        if (ii < 0 || ii >= nu) continue;
-        const jj = j + offJ[k]!;
-        if (jj < 0 || jj >= nd) continue;
-        const val = H[ii * nd + jj]! - offB[k]!;
-        if (val > best) best = val;
-      }
-      zBot[i * nd + j] = best;
-    }
-  }
-
-  // Step 2: Grey erosion with +B (lower envelope of all non-penetrating balls)
-  for (let i = 0; i < nu; i++) {
-    for (let j = 0; j < nd; j++) {
-      let best = 1e9;
-      for (let k = 0; k < kLen; k++) {
-        const ii = i + offI[k]!;
-        if (ii < 0 || ii >= nu) continue;
-        const jj = j + offJ[k]!;
-        if (jj < 0 || jj >= nd) continue;
-        const val = zBot[ii * nd + jj]! + offB[k]!;
-        if (val < best) best = val;
-      }
-      hClose[i * nd + j] = best;
-    }
-  }
-
-  return hClose;
 }
 
 /**
@@ -387,9 +297,11 @@ function createConformalMeniscusSolid(
 
   // Project ALL local triangles intersecting the joint corridor (zero arbitrary triangle truncation)
   const triCoords = meshCtx.triCoords;
+  const triIsGum = meshCtx.triIsGum;
   const localU: number[] = [];
   const localD: number[] = [];
   const localH: number[] = [];
+  const localGum: number[] = [];
 
   const crownDs: number[] = [];
   const nearHs: number[] = [];
@@ -398,7 +310,8 @@ function createConformalMeniscusSolid(
     for (let gx = gx0; gx <= gx1; gx++) {
       const bucket = meshCtx.buckets[gz * meshCtx.gridCols + gx]!;
       for (let bi = 0; bi < bucket.length; bi++) {
-        const base = bucket[bi]! * 9;
+        const triIdx = bucket[bi]!;
+        const base = triIdx * 9;
         const dx0 = triCoords[base]! - cx, dz0 = triCoords[base + 2]! - cz;
         const dx1 = triCoords[base + 3]! - cx, dz1 = triCoords[base + 5]! - cz;
         const dx2 = triCoords[base + 6]! - cx, dz2 = triCoords[base + 8]! - cz;
@@ -419,6 +332,7 @@ function createConformalMeniscusSolid(
         localU.push(u0, u1, u2);
         localD.push(d0, d1, d2);
         localH.push(h0, h1, h2);
+        localGum.push(triIsGum ? triIsGum[triIdx]! : 0);
 
         if (Math.abs(u0) < 2.8) {
           nearHs.push(h0);
@@ -433,19 +347,53 @@ function createConformalMeniscusSolid(
   const sortedH = Float64Array.from(nearHs).sort();
   const hCrest = percentileSorted(sortedH, 0.985);
 
+  const isAnteriorHint =
+    contact.toothA > 0 && contact.toothB > 0
+      ? Math.abs(contact.toothA % 10) <= 3 && Math.abs(contact.toothB % 10) <= 3
+      : false;
+  let hasLocalGum = false;
   for (let t = 0; t < locTriCount; t++) {
-    const b = t * 3;
-    const u0 = localU[b]!;
-    const h0 = localH[b]!;
-    if (h0 > hCrest - 5.0 && Math.abs(u0) > 0.5 && Math.abs(u0) < 2.8) {
-      crownDs.push(localD[b]!);
+    if (localGum[t] === 1) {
+      hasLocalGum = true;
+      break;
     }
+  }
+
+  const crownHMin = hCrest - (isAnteriorHint ? 3.65 : 4.45);
+  const crownDsLeft: number[] = [];
+  const crownDsRight: number[] = [];
+  for (let pass = 0; pass < 2; pass++) {
+    const allowGum = pass === 1;
+    for (let t = 0; t < locTriCount; t++) {
+      if (!allowGum && hasLocalGum && localGum[t] === 1) continue;
+      const b = t * 3;
+      const u0 = localU[b]!;
+      const h0 = localH[b]!;
+      if (h0 > crownHMin && Math.abs(u0) > 0.45 && Math.abs(u0) < 2.75) {
+        const d0 = localD[b]!;
+        crownDs.push(d0);
+        if (u0 < 0) crownDsLeft.push(d0);
+        else crownDsRight.push(d0);
+      }
+    }
+    if (crownDs.length >= 20) break;
+    crownDs.length = 0;
+    crownDsLeft.length = 0;
+    crownDsRight.length = 0;
   }
   if (crownDs.length < 20) return null;
 
   const sortedCrownD = Float64Array.from(crownDs).sort();
-  const dMin = percentileSorted(sortedCrownD, 0.025);
-  const dMax = percentileSorted(sortedCrownD, 0.975);
+  const sortedDL = crownDsLeft.length >= 8 ? Float64Array.from(crownDsLeft).sort() : sortedCrownD;
+  const sortedDR = crownDsRight.length >= 8 ? Float64Array.from(crownDsRight).sort() : sortedCrownD;
+
+  const dMinL = percentileSorted(sortedDL, 0.03);
+  const dMaxL = percentileSorted(sortedDL, 0.97);
+  const dMinR = percentileSorted(sortedDR, 0.03);
+  const dMaxR = percentileSorted(sortedDR, 0.97);
+
+  const dMin = Math.min(dMinL, dMinR, percentileSorted(sortedCrownD, 0.025));
+  const dMax = Math.max(dMaxL, dMaxR, percentileSorted(sortedCrownD, 0.975));
   const blSpan = dMax - dMin;
   if (blSpan < 2.2) return null;
 
@@ -454,524 +402,528 @@ function createConformalMeniscusSolid(
       ? Math.abs(contact.toothA % 10) <= 3 && Math.abs(contact.toothB % 10) <= 3
       : blSpan < 7.6;
 
-  // 3. Rasterize local triangles onto (u, d) heightfield (60 x 84 -> ~0.09mm x 0.14mm)
-  const nu = 60;
-  const nd = 88;
-  const uMinG = -2.85;
-  const uMaxG = 2.85;
-  const dMinG = dMin - 1.25;
-  const dMaxG = dMax + 0.95;
-  const du = (uMaxG - uMinG) / (nu - 1);
-  const dd = (dMaxG - dMinG) / (nd - 1);
-  const floorVal = hCrest - 9.0;
-
-  const hMesh = new Float64Array(nu * nd);
-  hMesh.fill(floorVal);
-
-  for (let t = 0; t < locTriCount; t++) {
-    const b = t * 3;
-    const su0 = (localU[b]! - uMinG) / du;
-    const su1 = (localU[b + 1]! - uMinG) / du;
-    const su2 = (localU[b + 2]! - uMinG) / du;
-    const sd0 = (localD[b]! - dMinG) / dd;
-    const sd1 = (localD[b + 1]! - dMinG) / dd;
-    const sd2 = (localD[b + 2]! - dMinG) / dd;
-
-    const uStart = Math.max(0, Math.floor(Math.min(su0, su1, su2)));
-    const uEnd = Math.min(nu - 1, Math.ceil(Math.max(su0, su1, su2)));
-    const dStart = Math.max(0, Math.floor(Math.min(sd0, sd1, sd2)));
-    const dEnd = Math.min(nd - 1, Math.ceil(Math.max(sd0, sd1, sd2)));
-    if (uEnd < uStart || dEnd < dStart) continue;
-
-    const denom = (sd1 - sd2) * (su0 - su2) + (su2 - su1) * (sd0 - sd2);
-    if (Math.abs(denom) < 1e-7) continue;
-    const invDenom = 1.0 / denom;
-
-    const th0 = localH[b]!, th1 = localH[b + 1]!, th2 = localH[b + 2]!;
-    for (let ui = uStart; ui <= uEnd; ui++) {
-      const rowOff = ui * nd;
-      const du2 = ui - su2;
-      for (let dj = dStart; dj <= dEnd; dj++) {
-        const dd2 = dj - sd2;
-        const w0 = ((sd1 - sd2) * du2 + (su2 - su1) * dd2) * invDenom;
-        const w1 = ((sd2 - sd0) * du2 + (su0 - su2) * dd2) * invDenom;
-        const w2 = 1.0 - w0 - w1;
-        if (w0 >= -1e-3 && w1 >= -1e-3 && w2 >= -1e-3) {
-          const hInterp = w0 * th0 + w1 * th1 + w2 * th2;
-          if (hInterp > hMesh[rowOff + dj]!) {
-            hMesh[rowOff + dj] = hInterp;
-          }
-        }
-      }
-    }
-  }
-
-  // 4. Trace curved interproximal valley centerline uSeam(d) across lingual-to-buccal span:
-  // Tight across occlusal col (prevents pit drift), wider in inner palatal & outer buccal pockets
-  // so angled or S-curved embrasures around large molar cusps track straight into both V-pockets!
-  const dMid = 0.5 * (dMin + dMax);
-  const hForSeam = gaussianBlur2D(hMesh, nu, nd, 1.0);
-  const rawSeam = new Float64Array(nd);
-
-  for (let j = 0; j < nd; j++) {
-    const dVal = dMinG + j * dd;
-    const dNormAbs = Math.min(1.2, Math.abs((2.0 * (dVal - dMid)) / Math.max(1.0, blSpan)));
-    const seamWindowMm = options.isUserTuned
-      ? (isAnterior ? 0.35 : 0.50)
-      : (isAnterior ? (dNormAbs < 0.7 ? 0.58 + 0.22 * dNormAbs : 0.45) : (0.65 + 0.85 * dNormAbs));
-    const uiMinSeam = Math.max(0, Math.floor((-seamWindowMm - uMinG) / du));
-    const uiMaxSeam = Math.min(nu - 1, Math.ceil((seamWindowMm - uMinG) / du));
-
-    let minVal = Infinity;
-    let bestUi = Math.round((0 - uMinG) / du);
-    for (let i = uiMinSeam; i <= uiMaxSeam; i++) {
-      const uVal = uMinG + i * du;
-      const score = hForSeam[i * nd + j]! + Math.abs(uVal) * 0.04;
-      if (score < minVal) {
-        minVal = score;
-        bestUi = i;
-      }
-    }
-    rawSeam[j] = uMinG + bestUi * du;
-  }
-  const uSeam = gaussianBlur1D(rawSeam, 2.4);
-
-  // 5. Exact 2D Ellipsoidal Rolling-Ball Burnisher Closing (1-to-1 match with approved 3D render!)
-  // Anterior uses smaller Rd (incisors are thin labiolingually) so wide diastemas bridge cleanly across u
-  // without sagging into thin incisal crests, while Option B adjusts height for open spacing vs tight embrasures.
+  // 3. Unified slice-lofted gingival-embrasure fillets (labial/buccal + palatal/lingual).
+  // Each side is measured in its own elevation view (u = along arch, h = coronal height -> depth d) so
+  // rotated / stepped / crowded teeth, wide posterior V-pockets and narrow incisor slits are all handled
+  // by the same geometry-driven rule: the fillet bridges the two adjacent crown surfaces flush with
+  // their facial contour, sinks into the interdental papilla and pinches to a tip at the contact point.
   const thicknessRatio = Math.max(0.35, Math.min(1.65, (options.thicknessMm ?? 0.60) / 0.60));
-  const Ru = (isAnterior ? 2.65 : 2.25) * (0.85 + 0.15 * thicknessRatio);
-  const Rd = (isAnterior ? 1.15 : 2.30) * (0.85 + 0.15 * thicknessRatio);
-  const Rh = (isAnterior ? 1.35 : 2.15) * thicknessRatio;
-
-  const hClosed = exactRollingBallClosing(hMesh, nu, nd, du, dd, Ru, Rd, Rh);
-
-  // 6. Measure adjacent shoulder heights H_shoulder(d) to enforce Rule 1 biting-surface protection
-  const rawShoulder = new Float64Array(nd);
-  for (let j = 0; j < nd; j++) {
-    let maxSh = floorVal;
-    const sc = uSeam[j]!;
-    const shMin = isAnterior ? 0.65 : 0.75;
-    const shMax = isAnterior ? 2.70 : 2.40;
-    for (let i = 0; i < nu; i++) {
-      const distU = Math.abs(uMinG + i * du - sc);
-      if (distU > shMin && distU < shMax) {
-        const hv = hMesh[i * nd + j]!;
-        if (hv > maxSh) maxSh = hv;
-      }
-    }
-    rawShoulder[j] = maxSh;
-  }
-  const hShoulderD = gaussianBlur1D(rawShoulder, 1.5);
-
-  // Measure whether anterior gap is a true open spacing / diastema vs tight embrasure (Option B clinical protocol)
-  let openSpacingFactor = 0.0;
-  if (isAnterior) {
-    let gapSpanSum = 0;
-    let gapDropSum = 0;
-    let coreRows = 0;
-    for (let j = 0; j < nd; j++) {
-      const dVal = dMinG + j * dd;
-      const dNorm = (2.0 * (dVal - dMid)) / Math.max(1.0, blSpan);
-      if (dNorm < -0.15 || dNorm > 0.65) continue;
-      const sc = uSeam[j]!;
-      const seamIdx = Math.max(0, Math.min(nu - 1, Math.round((sc - uMinG) / du)));
-      const hSh = hShoulderD[j]!;
-      const hSeamV = hMesh[seamIdx * nd + j]!;
-      const wallTarget = hSh - 1.35;
-      let wL = 2.4;
-      let wR = 2.4;
-      for (let i = seamIdx; i >= 0; i--) {
-        if (hMesh[i * nd + j]! >= wallTarget) {
-          wL = sc - (uMinG + i * du);
-          break;
-        }
-      }
-      for (let i = seamIdx; i < nu; i++) {
-        if (hMesh[i * nd + j]! >= wallTarget) {
-          wR = (uMinG + i * du) - sc;
-          break;
-        }
-      }
-      gapSpanSum += wL + wR;
-      gapDropSum += Math.max(0, hSh - hSeamV);
-      coreRows++;
-    }
-    if (coreRows > 0) {
-      const avgGapSpan = gapSpanSum / coreRows;
-      const avgGapDrop = gapDropSum / coreRows;
-      if (avgGapSpan > 1.05 && avgGapDrop > 2.2) {
-        openSpacingFactor = smoothstep01((avgGapSpan - 1.05) / 0.55);
-      }
-    }
-  }
-
-  const archBaseH = isUpper ? -meshCtx.maxY : meshCtx.minY;
-  const hPapillaLimit = Math.max(
-    archBaseH + 1.5,
-    hCrest - (isAnterior ? 4.85 : 4.50),
-  );
-  const contactApexH = signY * cy;
-
-  const hWax = new Float64Array(nu * nd);
-
-  for (let j = 0; j < nd; j++) {
-    const dVal = dMinG + j * dd;
-    const dNorm = (2.0 * (dVal - dMid)) / Math.max(1.0, blSpan);
-
-    // Smooth carver wipe inside [dMin, dMax]: full lingual V-pocket reach on posterior (-1.04)
-    // while shielding anterior lingual incisor faces/palatal rugae (-0.88) and keeping outer silhouette flush
-    const archLimit = isAnterior
-      ? (dNorm < 0 ? 0.88 : 0.98)
-      : (dNorm < 0 ? 1.04 : 0.96);
-    const wArch = smoothstep01((archLimit - Math.abs(dNorm)) / 0.22);
-
-    let leftHalfW: number;
-    let rightHalfW: number;
-    let uFeather: number;
-    let subCrestMargin: number;
-
-    if (isAnterior) {
-      // Independent left/right proximal ridge walls prevent lingual fossa smearing across tilted incisors
-      const sc = uSeam[j]!;
-      const seamIdx = Math.max(0, Math.min(nu - 1, Math.round((sc - uMinG) / du)));
-      const hSeamV = hMesh[seamIdx * nd + j]!;
-      const wallCap = dNorm < -0.25
-        ? (0.95 + 0.65 * openSpacingFactor)
-        : (1.15 + 0.85 * openSpacingFactor);
-      const shTarget = Math.min(hShoulderD[j]! - 0.85, Math.max(hSeamV + 0.45, hShoulderD[j]! - 1.15));
-
-      let lw = wallCap;
-      for (let i = seamIdx; i >= 0; i--) {
-        if (hMesh[i * nd + j]! >= shTarget) {
-          lw = Math.max(0.48, sc - (uMinG + i * du) + 0.14);
-          break;
-        }
-      }
-      let rw = wallCap;
-      for (let i = seamIdx; i < nu; i++) {
-        if (hMesh[i * nd + j]! >= shTarget) {
-          rw = Math.max(0.48, (uMinG + i * du) - sc + 0.14);
-          break;
-        }
-      }
-      leftHalfW = Math.min(wallCap, lw);
-      rightHalfW = Math.min(wallCap, rw);
-      uFeather = 0.20;
-
-      const incisalZone = Math.exp(-Math.pow((dVal - (dMax - 0.5)) / 1.2, 2));
-      // Option B: tight embrasures ~85% full length (ezgif-frame-020), open diastemas ~55-65% cervical saddle
-      const diastemaDrop = 1.25 * openSpacingFactor;
-      subCrestMargin = 0.22 + diastemaDrop + (0.20 + 0.15 * openSpacingFactor) * incisalZone;
-    } else {
-      const pocketFlare = Math.pow(Math.min(1.0, Math.abs(dNorm) / 0.65), 1.8);
-      const wSide = 0.42 + 1.28 * pocketFlare;
-      leftHalfW = wSide;
-      rightHalfW = wSide;
-      uFeather = 0.26 + 0.18 * pocketFlare;
-      const occlusalZone = Math.exp(-Math.pow(dNorm / 0.48, 2));
-      subCrestMargin = 0.36 + 1.78 * occlusalZone;
-    }
-
-    let maxAllowedH = hShoulderD[j]! - subCrestMargin;
-    if (options.isUserTuned) {
-      maxAllowedH = Math.min(maxAllowedH, contactApexH + 0.15);
-    }
-
-    const sc = uSeam[j]!;
-    for (let i = 0; i < nu; i++) {
-      const idx = i * nd + j;
-      const hm = hMesh[idx]!;
-      if (wArch <= 1e-4 || hm <= floorVal + 0.5) {
-        hWax[idx] = hm - 0.05;
-        continue;
-      }
-
-      const uDelta = (uMinG + i * du) - sc;
-      const distU = Math.abs(uDelta);
-      const sideHalfW = uDelta < 0 ? leftHalfW : rightHalfW;
-      const wU = smoothstep01((sideHalfW - distU) / uFeather);
-      // Keep strict hm gingival limit on outer labial/palatal skirts (no icicles/rugae dots),
-      // while allowing bridged diastema cores (openSpacingFactor > 0.15) to span over deep papillae
-      const isBridgeCore =
-        isAnterior &&
-        openSpacingFactor > 0.15 &&
-        Math.abs(dNorm) <= 0.65 &&
-        distU <= sideHalfW * 0.85;
-      const hGingivalRef = isBridgeCore ? Math.max(hm, hClosed[idx]!) : hm;
-      const wGingival = smoothstep01((hGingivalRef - hPapillaLimit) / 0.85);
-      const weight = wU * wGingival * wArch;
-
-      const rawExcess = Math.max(0.0, hClosed[idx]! - hm) * thicknessRatio;
-      let target = hm + weight * rawExcess;
-      if (target > maxAllowedH) target = maxAllowedH;
-      if (target < hm - 0.05) target = hm - 0.05;
-      hWax[idx] = target;
-    }
-  }
-
-  // 7. Surface-tension smoothing for organic melted lab-wax finish
-  const hWaxSmooth = gaussianBlur2D(hWax, nu, nd, 1.25);
-  const hFinal = new Float64Array(nu * nd);
-  const aboveMask = new Uint8Array(nu * nd);
-
-  for (let idx = 0; idx < nu * nd; idx++) {
-    const hm = hMesh[idx]!;
-    if (hm <= floorVal + 0.5) {
-      hFinal[idx] = hm - 0.05;
-      continue;
-    }
-    const alpha = Math.max(0.0, Math.min(1.0, (hWax[idx]! - hm - 0.045) / 0.12));
-    const hf = (1.0 - alpha) * (hm - 0.04) + alpha * hWaxSmooth[idx]!;
-    hFinal[idx] = hf;
-    if (hf - hm > 0.055) {
-      aboveMask[idx] = 1;
-    }
-  }
-
-  // 8. Connected-component filter: retain ONLY continuous embrasure grout connected to the seam!
-  const visited = new Uint8Array(nu * nd);
-  const queue = new Int32Array(nu * nd);
-  const componentCells = new Int32Array(nu * nd);
-  let totalValidAbove = 0;
-
-  for (let start = 0; start < nu * nd; start++) {
-    if (!aboveMask[start] || visited[start]) continue;
-    let qHead = 0, qTail = 0;
-    let compLen = 0;
-    let touchesSeam = false;
-    let maxAbsDNorm = 0;
-
-    visited[start] = 1;
-    queue[qTail++] = start;
-
-    while (qHead < qTail) {
-      const cur = queue[qHead++]!;
-      componentCells[compLen++] = cur;
-      const ci = Math.floor(cur / nd);
-      const cj = cur - ci * nd;
-      if (Math.abs(uMinG + ci * du - uSeam[cj]!) < 1.0) {
-        touchesSeam = true;
-      }
-      const dCell = dMinG + cj * dd;
-      const absDNorm = Math.abs((2.0 * (dCell - dMid)) / Math.max(1.0, blSpan));
-      if (absDNorm > maxAbsDNorm) {
-        maxAbsDNorm = absDNorm;
-      }
-
-      if (ci > 0) {
-        const nb = cur - nd;
-        if (aboveMask[nb] && !visited[nb]) { visited[nb] = 1; queue[qTail++] = nb; }
-      }
-      if (ci < nu - 1) {
-        const nb = cur + nd;
-        if (aboveMask[nb] && !visited[nb]) { visited[nb] = 1; queue[qTail++] = nb; }
-      }
-      if (cj > 0) {
-        const nb = cur - 1;
-        if (aboveMask[nb] && !visited[nb]) { visited[nb] = 1; queue[qTail++] = nb; }
-      }
-      if (cj < nd - 1) {
-        const nb = cur + 1;
-        if (aboveMask[nb] && !visited[nb]) { visited[nb] = 1; queue[qTail++] = nb; }
-      }
-    }
-
-    const reachesEmbrasureSlope = isAnterior || maxAbsDNorm >= 0.42;
-    if (!touchesSeam || compLen < 18 || !reachesEmbrasureSlope) {
-      for (let k = 0; k < compLen; k++) {
-        const cIdx = componentCells[k]!;
-        aboveMask[cIdx] = 0;
-        hFinal[cIdx] = hMesh[cIdx]! - 0.05;
-      }
-    } else {
-      totalValidAbove += compLen;
-    }
-  }
-
-  if (totalValidAbove < 18) return null;
-
-  // 9. Dilate by 1 cell ONLY onto valid mesh surface cells (hMesh > floorVal + 0.5) for sub-surface feather skirt!
-  // Never dilates off the steep labial/buccal silhouette into empty air!
-  const skirtMask = new Uint8Array(nu * nd);
-  for (let i = 0; i < nu; i++) {
-    for (let j = 0; j < nd; j++) {
-      const idx = i * nd + j;
-      if (hMesh[idx]! <= floorVal + 0.5) continue;
-      if (aboveMask[idx]) {
-        skirtMask[idx] = 1;
-        continue;
-      }
-      let any = 0;
-      for (let di = -1; di <= 1 && !any; di++) {
-        const ii = i + di;
-        if (ii < 0 || ii >= nu) continue;
-        for (let dj = -1; dj <= 1; dj++) {
-          const jj = j + dj;
-          if (jj >= 0 && jj < nd && aboveMask[ii * nd + jj]) {
-            any = 1;
-            break;
-          }
-        }
-      }
-      skirtMask[idx] = any;
-    }
-  }
-
-  // 10. Build watertight closed 2-manifold 3D solid with feathered perimeter thickness
-  const activeQuad = new Uint8Array((nu - 1) * (nd - 1));
-  let quadCount = 0;
-  for (let i = 0; i < nu - 1; i++) {
-    for (let j = 0; j < nd - 1; j++) {
-      if (
-        skirtMask[i * nd + j] &&
-        skirtMask[(i + 1) * nd + j] &&
-        skirtMask[i * nd + (j + 1)] &&
-        skirtMask[(i + 1) * nd + (j + 1)]
-      ) {
-        activeQuad[i * (nd - 1) + j] = 1;
-        quadCount++;
-      }
-    }
-  }
-  if (quadCount === 0) return null;
-
-  const topX = new Float32Array(nu * nd);
-  const topY = new Float32Array(nu * nd);
-  const topZ = new Float32Array(nu * nd);
-  const botY = new Float32Array(nu * nd);
-
-  for (let i = 0; i < nu; i++) {
-    const uVal = uMinG + i * du;
-    for (let j = 0; j < nd; j++) {
-      const idx = i * nd + j;
-      if (!skirtMask[idx]) continue;
-      const dVal = dMinG + j * dd;
-      topX[idx] = cx + uVal * tx + dVal * bx;
-      topZ[idx] = cz + uVal * tz + dVal * bz;
-      const hTop = hFinal[idx]!;
-      // On sub-surface skirt nodes (!aboveMask), hBot pinches cleanly to hTop - 0.02 inside the stone mesh
-      // so zero vertical curtain walls can ever appear on steep labial/buccal walls!
-      const hBot = aboveMask[idx]
-        ? Math.max(hTop - 0.45, Math.min(hTop - 0.04, hMesh[idx]! - 0.10))
-        : (hTop - 0.02);
-      topY[idx] = signY * hTop;
-      botY[idx] = signY * hBot;
-    }
-  }
-
+  const frame: FilletFrame = {
+    cx,
+    cz,
+    tx,
+    tz,
+    bx,
+    bz,
+    signY,
+    apexH: signY * cy,
+    thicknessRatio,
+    isAnterior,
+    hPapillaFallback: hCrest - (isAnterior ? 4.6 : 4.2),
+  };
+  const dMidAll = 0.5 * (dMin + dMax);
   const positions: number[] = [];
-  function pushTri(
-    ax: number, ay: number, az: number,
-    bxp: number, byp: number, bzp: number,
-    cxp: number, cyp: number, czp: number,
-  ): void {
-    positions.push(ax, ay, az, bxp, byp, bzp, cxp, cyp, czp);
-  }
-
-  const crossY = tx * bz - tz * bx;
-  const flipWinding = crossY * signY < 0;
-
-  function emitOrientedTri(
-    ax: number, ay: number, az: number,
-    bxp: number, byp: number, bzp: number,
-    cxp: number, cyp: number, czp: number,
-  ): void {
-    if (flipWinding) {
-      pushTri(ax, ay, az, cxp, cyp, czp, bxp, byp, bzp);
-    } else {
-      pushTri(ax, ay, az, bxp, byp, bzp, cxp, cyp, czp);
-    }
-  }
-
-  for (let i = 0; i < nu - 1; i++) {
-    for (let j = 0; j < nd - 1; j++) {
-      if (!activeQuad[i * (nd - 1) + j]) continue;
-
-      const v00 = i * nd + j;
-      const v10 = (i + 1) * nd + j;
-      const v01 = i * nd + (j + 1);
-      const v11 = (i + 1) * nd + (j + 1);
-
-      emitOrientedTri(
-        topX[v00]!, topY[v00]!, topZ[v00]!,
-        topX[v10]!, topY[v10]!, topZ[v10]!,
-        topX[v11]!, topY[v11]!, topZ[v11]!,
-      );
-      emitOrientedTri(
-        topX[v00]!, topY[v00]!, topZ[v00]!,
-        topX[v11]!, topY[v11]!, topZ[v11]!,
-        topX[v01]!, topY[v01]!, topZ[v01]!,
-      );
-
-      emitOrientedTri(
-        topX[v00]!, botY[v00]!, topZ[v00]!,
-        topX[v11]!, botY[v11]!, topZ[v11]!,
-        topX[v10]!, botY[v10]!, topZ[v10]!,
-      );
-      emitOrientedTri(
-        topX[v00]!, botY[v00]!, topZ[v00]!,
-        topX[v01]!, botY[v01]!, topZ[v01]!,
-        topX[v11]!, botY[v11]!, topZ[v11]!,
-      );
-
-      if (i === 0 || !activeQuad[(i - 1) * (nd - 1) + j]) {
-        emitOrientedTri(
-          topX[v00]!, topY[v00]!, topZ[v00]!,
-          topX[v01]!, topY[v01]!, topZ[v01]!,
-          topX[v01]!, botY[v01]!, topZ[v01]!,
-        );
-        emitOrientedTri(
-          topX[v00]!, topY[v00]!, topZ[v00]!,
-          topX[v01]!, botY[v01]!, topZ[v01]!,
-          topX[v00]!, botY[v00]!, topZ[v00]!,
-        );
-      }
-      if (i === nu - 2 || !activeQuad[(i + 1) * (nd - 1) + j]) {
-        emitOrientedTri(
-          topX[v10]!, topY[v10]!, topZ[v10]!,
-          topX[v10]!, botY[v10]!, topZ[v10]!,
-          topX[v11]!, botY[v11]!, topZ[v11]!,
-        );
-        emitOrientedTri(
-          topX[v10]!, topY[v10]!, topZ[v10]!,
-          topX[v11]!, botY[v11]!, topZ[v11]!,
-          topX[v11]!, topY[v11]!, topZ[v11]!,
-        );
-      }
-      if (j === 0 || !activeQuad[i * (nd - 1) + (j - 1)]) {
-        emitOrientedTri(
-          topX[v00]!, topY[v00]!, topZ[v00]!,
-          topX[v00]!, botY[v00]!, topZ[v00]!,
-          topX[v10]!, botY[v10]!, topZ[v10]!,
-        );
-        emitOrientedTri(
-          topX[v00]!, topY[v00]!, topZ[v00]!,
-          topX[v10]!, botY[v10]!, topZ[v10]!,
-          topX[v10]!, topY[v10]!, topZ[v10]!,
-        );
-      }
-      if (j === nd - 2 || !activeQuad[i * (nd - 1) + (j + 1)]) {
-        emitOrientedTri(
-          topX[v01]!, topY[v01]!, topZ[v01]!,
-          topX[v11]!, topY[v11]!, topZ[v11]!,
-          topX[v11]!, botY[v11]!, topZ[v11]!,
-        );
-        emitOrientedTri(
-          topX[v01]!, topY[v01]!, topZ[v01]!,
-          topX[v11]!, botY[v11]!, topZ[v11]!,
-          topX[v01]!, botY[v01]!, topZ[v01]!,
-        );
-      }
-    }
-  }
+  const okOuter = emitSideFillet(positions, frame, 1, dMidAll, localU, localD, localH, localGum);
+  const okInner = emitSideFillet(positions, frame, -1, dMidAll, localU, localD, localH, localGum);
+  if (!okOuter && !okInner) return null;
 
   const rawGeom = new BufferGeometry();
   rawGeom.setAttribute("position", new BufferAttribute(new Float32Array(positions), 3));
   const smoothGeom = mergeVertices(rawGeom, 1e-3);
+  taubinSmoothIndexedWedge(smoothGeom, 2, isUpper, null);
   smoothGeom.computeVertexNormals();
   return smoothGeom.toNonIndexed();
 }
+
+/**
+ * Volume-preserving 3D Taubin surface smoothing (lambda = +0.42, mu = -0.44) on welded manifold wedges.
+ * Eliminates grid-column facet artifacts and sharp staircase corners while preserving wedge volume
+ * and strictly respecting coronal incisal bounds.
+ */
+function taubinSmoothIndexedWedge(
+  geom: BufferGeometry,
+  iterations: number,
+  isUpper: boolean,
+  coronalYCap: number | null,
+): void {
+  const pos = geom.getAttribute("position") as BufferAttribute | undefined;
+  const idx = geom.getIndex();
+  if (!pos || !idx || pos.count < 6 || idx.count < 6) return;
+
+  const vCount = pos.count;
+  const triCount = Math.floor(idx.count / 3);
+  const head = new Int32Array(vCount).fill(-1);
+  const edgeTo = new Int32Array(triCount * 6);
+  const edgeNext = new Int32Array(triCount * 6);
+  let ePtr = 0;
+
+  const addDir = (u: number, v: number) => {
+    if (u === v) return;
+    for (let e = head[u]!; e !== -1; e = edgeNext[e]!) {
+      if (edgeTo[e] === v) return;
+    }
+    edgeTo[ePtr] = v;
+    edgeNext[ePtr] = head[u]!;
+    head[u] = ePtr++;
+  };
+
+  for (let t = 0; t < triCount; t++) {
+    const a = idx.getX(t * 3);
+    const b = idx.getX(t * 3 + 1);
+    const c = idx.getX(t * 3 + 2);
+    addDir(a, b); addDir(b, a);
+    addDir(b, c); addDir(c, b);
+    addDir(c, a); addDir(a, c);
+  }
+
+  const cur = new Float32Array(pos.array as Float32Array);
+  const nxt = new Float32Array(cur.length);
+  const weights = [0.42, -0.44];
+
+  for (let it = 0; it < iterations; it++) {
+    for (let step = 0; step < 2; step++) {
+      const factor = weights[step]!;
+      for (let v = 0; v < vCount; v++) {
+        let sx = 0, sy = 0, sz = 0, deg = 0;
+        for (let e = head[v]!; e !== -1; e = edgeNext[e]!) {
+          const nb = edgeTo[e]! * 3;
+          sx += cur[nb]!;
+          sy += cur[nb + 1]!;
+          sz += cur[nb + 2]!;
+          deg++;
+        }
+        const vo = v * 3;
+        if (deg < 2) {
+          nxt[vo] = cur[vo]!;
+          nxt[vo + 1] = cur[vo + 1]!;
+          nxt[vo + 2] = cur[vo + 2]!;
+          continue;
+        }
+        const inv = 1.0 / deg;
+        const nx = cur[vo]! + factor * (sx * inv - cur[vo]!);
+        let ny = cur[vo + 1]! + factor * (sy * inv - cur[vo + 1]!);
+        const nz = cur[vo + 2]! + factor * (sz * inv - cur[vo + 2]!);
+        if (coronalYCap !== null) {
+          ny = isUpper ? Math.max(coronalYCap, ny) : Math.min(coronalYCap, ny);
+        }
+        nxt[vo] = nx;
+        nxt[vo + 1] = ny;
+        nxt[vo + 2] = nz;
+      }
+      cur.set(nxt);
+    }
+  }
+
+  (pos.array as Float32Array).set(cur);
+  pos.needsUpdate = true;
+}
+
+interface FilletFrame {
+  cx: number;
+  cz: number;
+  tx: number;
+  tz: number;
+  bx: number;
+  bz: number;
+  signY: number;
+  /** Coronal height (signY * y) of the contact point. */
+  apexH: number;
+  thicknessRatio: number;
+  isAnterior: boolean;
+  /** Papilla level used only when the scan has no tooth/gum colour segmentation. */
+  hPapillaFallback: number;
+}
+
+/** 3x3 masked blur that only mixes valid cells so crown edges never droop into empty space. */
+function maskedBlur(
+  src: Float32Array,
+  valid: Uint8Array,
+  nu: number,
+  nh: number,
+  passes: number,
+): Float32Array {
+  let cur = Float32Array.from(src);
+  for (let p = 0; p < passes; p++) {
+    const nxt = Float32Array.from(cur);
+    for (let i = 0; i < nu; i++) {
+      for (let j = 0; j < nh; j++) {
+        const idx = i * nh + j;
+        if (!valid[idx]) continue;
+        let s = 0;
+        let w = 0;
+        for (let di = -1; di <= 1; di++) {
+          const ii = i + di;
+          if (ii < 0 || ii >= nu) continue;
+          for (let dj = -1; dj <= 1; dj++) {
+            const jj = j + dj;
+            if (jj < 0 || jj >= nh) continue;
+            const k = ii * nh + jj;
+            if (!valid[k]) continue;
+            const wt = di === 0 && dj === 0 ? 2 : 1;
+            s += cur[k]! * wt;
+            w += wt;
+          }
+        }
+        nxt[idx] = s / w;
+      }
+    }
+    cur = nxt;
+  }
+  return cur;
+}
+
+/**
+ * Lofts one smooth, tooth-flush gingival-embrasure fillet on the labial/buccal (`side = 1`) or
+ * palatal/lingual (`side = -1`) face of a contact:
+ *  - per height slice it finds the interdental valley, the two adjacent crown surfaces and the point
+ *    where each crown reaches the common facial level (so the fillet edge is flush with enamel),
+ *  - the top surface is a gentle concave dish between those edges (recessed, never proud of the teeth),
+ *  - it pinches to a tip at the contact point and sinks into the papilla tip (no floating gap),
+ *  - slices are lofted into one watertight solid, so there are no grid ribs, lugs or notches.
+ */
+function emitSideFillet(
+  positions: number[],
+  fr: FilletFrame,
+  side: 1 | -1,
+  dMid: number,
+  localU: number[],
+  localD: number[],
+  localH: number[],
+  localGum: number[],
+): boolean {
+  const ant = fr.isAnterior;
+  const antLab = ant && side === 1;
+  const antPal = ant && side === -1;
+  const uHalf = ant ? 2.2 : 2.6;
+  const reach = antLab ? 1.25 : (antPal ? 1.35 : 1.65);
+  const widthCap = antLab ? 0.95 : (antPal ? 1.05 : 1.45);
+  const du = 0.1;
+  const dh = 0.1;
+  const nu = Math.round((2 * uHalf) / du) + 1;
+  const hMaxF = fr.apexH - 0.1;
+  const hSpan = ant ? 5.4 : 6.4;
+  const hMinF = hMaxF - hSpan;
+  const nh = Math.round(hSpan / dh) + 1;
+  const dSplit = side * dMid - 0.35;
+
+  const dMesh = new Float32Array(nu * nh);
+  const valid = new Uint8Array(nu * nh);
+  const gum = new Uint8Array(nu * nh);
+
+  const stamp = (
+    ua: number, ha: number, da: number,
+    ub: number, hb: number, db: number,
+    g: number,
+  ): void => {
+    const steps = Math.max(2, Math.min(24, Math.ceil(Math.hypot(ub - ua, hb - ha) * 1.5)));
+    for (let s = 0; s <= steps; s++) {
+      const f = s / steps;
+      const ui = Math.round(ua + (ub - ua) * f);
+      const hj = Math.round(ha + (hb - ha) * f);
+      if (ui < 0 || ui >= nu || hj < 0 || hj >= nh) continue;
+      const dv = da + (db - da) * f;
+      const idx = ui * nh + hj;
+      if (!valid[idx] || dv > dMesh[idx]!) {
+        valid[idx] = 1;
+        dMesh[idx] = dv;
+        gum[idx] = g;
+      }
+    }
+  };
+
+  const triCount = Math.floor(localU.length / 3);
+  for (let t = 0; t < triCount; t++) {
+    const b = t * 3;
+    const d0 = side * localD[b]!;
+    const d1 = side * localD[b + 1]!;
+    const d2 = side * localD[b + 2]!;
+    if (Math.max(d0, d1, d2) < dSplit) continue;
+
+    const su0 = (localU[b]! + uHalf) / du;
+    const su1 = (localU[b + 1]! + uHalf) / du;
+    const su2 = (localU[b + 2]! + uHalf) / du;
+    const sh0 = (localH[b]! - hMinF) / dh;
+    const sh1 = (localH[b + 1]! - hMinF) / dh;
+    const sh2 = (localH[b + 2]! - hMinF) / dh;
+
+    const uStart = Math.max(0, Math.floor(Math.min(su0, su1, su2)));
+    const uEnd = Math.min(nu - 1, Math.ceil(Math.max(su0, su1, su2)));
+    const hStart = Math.max(0, Math.floor(Math.min(sh0, sh1, sh2)));
+    const hEnd = Math.min(nh - 1, Math.ceil(Math.max(sh0, sh1, sh2)));
+    if (uEnd < uStart || hEnd < hStart) continue;
+
+    const g = localGum[t] ?? 0;
+    const denom = (sh1 - sh2) * (su0 - su2) + (su2 - su1) * (sh0 - sh2);
+    if (Math.abs(denom) < 0.65) {
+      stamp(su0, sh0, d0, su1, sh1, d1, g);
+      stamp(su1, sh1, d1, su2, sh2, d2, g);
+      stamp(su2, sh2, d2, su0, sh0, d0, g);
+      if (Math.abs(denom) < 1e-7) continue;
+    }
+    const inv = 1.0 / denom;
+    for (let ui = uStart; ui <= uEnd; ui++) {
+      const du2 = ui - su2;
+      for (let hj = hStart; hj <= hEnd; hj++) {
+        const dh2 = hj - sh2;
+        const w0 = ((sh1 - sh2) * du2 + (su2 - su1) * dh2) * inv;
+        const w1 = ((sh2 - sh0) * du2 + (su0 - su2) * dh2) * inv;
+        const w2 = 1.0 - w0 - w1;
+        if (w0 >= -2e-2 && w1 >= -2e-2 && w2 >= -2e-2) {
+          const dv = w0 * d0 + w1 * d1 + w2 * d2;
+          const idx = ui * nh + hj;
+          if (!valid[idx] || dv > dMesh[idx]!) {
+            valid[idx] = 1;
+            dMesh[idx] = dv;
+            gum[idx] = g;
+          }
+        }
+      }
+    }
+  }
+
+  const dSm = maskedBlur(dMesh, valid, nu, nh, 2);
+
+  // Per-slice analysis from the contact apex downwards (continuity-guided valley tracking)
+  const uC = new Float64Array(nh);
+  const uLa = new Float64Array(nh);
+  const uRa = new Float64Array(nh);
+  const dEa = new Float64Array(nh);
+  const vDa = new Float64Array(nh);
+  const okA = new Uint8Array(nh);
+  let gumTipJ = -1;
+  let prevU = 0;
+  let havePrev = false;
+  const win = ant ? 0.95 : 1.15;
+  const iLo = Math.max(1, Math.floor((uHalf - win) / du));
+  const iHi = Math.min(nu - 2, Math.ceil((uHalf + win) / du));
+  const rn = Math.round(reach / du);
+  const minOff = Math.round(0.2 / du);
+
+  for (let j = nh - 1; j >= 0; j--) {
+    let bestI = -1;
+    let bestSc = Infinity;
+    for (let i = iLo; i <= iHi; i++) {
+      const idx = i * nh + j;
+      if (!valid[idx]) continue;
+      const u = -uHalf + i * du;
+      if (havePrev && Math.abs(u - prevU) > 0.22) continue;
+      const sc = dSm[idx]! + 0.06 * Math.abs(u - prevU) + 0.02 * Math.abs(u);
+      if (sc < bestSc) {
+        bestSc = sc;
+        bestI = i;
+      }
+    }
+    if (bestI < 0) continue;
+
+    const i0 = bestI;
+    const d0v = dSm[i0 * nh + j]!;
+    const u0 = -uHalf + i0 * du;
+    let pL = -Infinity;
+    let pR = -Infinity;
+    for (let k = minOff; k <= rn; k++) {
+      const iL = i0 - k;
+      if (iL >= 0) {
+        const idxL = iL * nh + j;
+        if (valid[idxL] && dSm[idxL]! > pL) pL = dSm[idxL]!;
+      }
+      const iR = i0 + k;
+      if (iR < nu) {
+        const idxR = iR * nh + j;
+        if (valid[idxR] && dSm[idxR]! > pR) pR = dSm[idxR]!;
+      }
+    }
+    if (!Number.isFinite(pL) || !Number.isFinite(pR)) continue;
+
+    const dCap = antLab ? d0v + 0.65 : (antPal ? d0v + 0.85 : d0v + 1.05);
+    const stepFrac = antPal
+      ? Math.min(0.65, Math.max(0, (Math.abs(pL - pR) - 0.55) * 0.85))
+      : 0;
+    const dRaw = (1 - stepFrac) * Math.min(pL, pR) + stepFrac * Math.max(pL, pR);
+    const dE = Math.min(dRaw, dCap) - (antLab ? 0.14 : (antPal ? 0.06 : 0.05));
+    let uLv = u0 - widthCap;
+    let uRv = u0 + widthCap;
+    for (let k = 1; k <= rn; k++) {
+      const iL = i0 - k;
+      if (iL < 0) break;
+      const idx = iL * nh + j;
+      if (valid[idx] && dSm[idx]! >= dE) {
+        const pIdx = (iL + 1) * nh + j;
+        const dp = valid[pIdx] ? dSm[pIdx]! : dE - 0.5;
+        const tt = Math.max(0, Math.min(1, (dE - dp) / Math.max(1e-4, dSm[idx]! - dp)));
+        uLv = Math.max(u0 - widthCap, -uHalf + (iL + 1) * du - tt * du);
+        break;
+      }
+    }
+    for (let k = 1; k <= rn; k++) {
+      const iR = i0 + k;
+      if (iR >= nu) break;
+      const idx = iR * nh + j;
+      if (valid[idx] && dSm[idx]! >= dE) {
+        const pIdx = (iR - 1) * nh + j;
+        const dp = valid[pIdx] ? dSm[pIdx]! : dE - 0.5;
+        const tt = Math.max(0, Math.min(1, (dE - dp) / Math.max(1e-4, dSm[idx]! - dp)));
+        uRv = Math.min(u0 + widthCap, -uHalf + (iR - 1) * du + tt * du);
+        break;
+      }
+    }
+
+    uC[j] = u0;
+    uLa[j] = uLv;
+    uRa[j] = uRv;
+    dEa[j] = dE;
+    vDa[j] = dE - d0v;
+    okA[j] = 1;
+    prevU = u0;
+    havePrev = true;
+
+    if (gumTipJ < 0) {
+      const gi0 = Math.max(0, i0 - 2);
+      const gi1 = Math.min(nu - 1, i0 + 2);
+      for (let gi = gi0; gi <= gi1; gi++) {
+        if (valid[gi * nh + j] && gum[gi * nh + j]) {
+          gumTipJ = j;
+          break;
+        }
+      }
+    }
+  }
+
+  // Fill gaps (slices without a valley) from the nearest valid slice above and collapse their width
+  let lastOk = -1;
+  for (let j = nh - 1; j >= 0; j--) {
+    if (okA[j]) {
+      lastOk = j;
+    } else if (lastOk >= 0) {
+      uC[j] = uC[lastOk]!;
+      uLa[j] = uC[lastOk]!;
+      uRa[j] = uC[lastOk]!;
+      dEa[j] = dEa[lastOk]!;
+      vDa[j] = 0;
+    }
+  }
+  if (lastOk < 0) return false;
+
+  const uLs = gaussianBlur1D(uLa, 1.8);
+  const uRs = gaussianBlur1D(uRa, 1.8);
+  const dEs = gaussianBlur1D(dEa, 1.8);
+  const vDs = gaussianBlur1D(vDa, 1.8);
+
+  const jTop = nh - 1;
+  let jBot = gumTipJ >= 0
+    ? (!ant && jTop - gumTipJ < Math.round(1.5 / dh) && (vDa[gumTipJ] ?? 0) > 0.25
+        ? Math.min(jTop - Math.round(1.5 / dh), gumTipJ - Math.round(0.40 / dh))
+        : gumTipJ - Math.round((ant ? 0.12 : 0.35) / dh))
+    : Math.ceil((fr.hPapillaFallback - hMinF) / dh);
+  jBot = Math.max(0, Math.min(jTop - 6, jBot));
+
+  let usable = 0;
+  for (let j = jBot; j <= jTop; j++) {
+    if (vDs[j]! > 0.12 && okA[j]) usable++;
+  }
+  if (usable < 6) return false;
+
+  // Loft slices into a watertight solid
+  const N = 17;
+  const M = jTop - jBot + 1;
+  const baseSag = antLab ? 0.14 : (antPal ? 0.09 : 0.14);
+  const sag = baseSag + (0.14 * (1.6 - Math.max(0.35, Math.min(1.6, fr.thicknessRatio)))) / 1.25;
+  const topP: number[][] = [];
+  const botP: number[][] = [];
+
+  for (let m = 0; m < M; m++) {
+    const j = jBot + m;
+    const hV = hMinF + j * dh;
+    const wF = smoothstep01((vDs[j]! - 0.06) / 0.24);
+    const aF = smoothstep01((hMaxF - hV) / (antLab ? 0.85 : (antPal ? 0.55 : 0.65)));
+    const bF = smoothstep01((hV - (hMinF + jBot * dh)) / (ant ? 0.38 : 0.52));
+    const halfW = Math.max(0, 0.5 * (uRs[j]! - uLs[j]!)) * wF * Math.pow(aF, 0.85);
+    const uMid = 0.5 * (uLs[j]! + uRs[j]!);
+    const dE = dEs[j]!;
+    const sagJ = sag + (antLab ? 0.22 * Math.max(0, vDs[j]! - 0.18) : 0);
+    const tRow: number[] = [];
+    const bRow: number[] = [];
+    for (let k = 0; k < N; k++) {
+      const s = -1 + (2 * k) / (N - 1);
+      const u = uMid + s * halfW;
+      const ci = Math.max(0, Math.min(nu - 1, Math.round((u + uHalf) / du)));
+      const cidx = ci * nh + j;
+      const dm = valid[cidx] ? dSm[cidx]! : dE - 1.2;
+      const shape = Math.pow(Math.cos(0.5 * Math.PI * s), antLab ? 1.4 : 2);
+      let dTop = dE - (antLab ? 0.10 : 0.03) - sagJ * shape;
+      dTop = Math.max(dTop, dm + 0.012);
+      let dBot = Math.min(dTop - 0.02, dm - 0.06);
+      dBot = Math.max(dBot, dTop - 2.4);
+      const dTopApex = dBot + (dTop - dBot) * Math.pow(aF, 1.15);
+      const dTopF = dBot + (dTopApex - dBot) * bF;
+      const y = fr.signY * hV;
+      tRow.push(
+        fr.cx + u * fr.tx + side * dTopF * fr.bx,
+        y,
+        fr.cz + u * fr.tz + side * dTopF * fr.bz,
+      );
+      bRow.push(
+        fr.cx + u * fr.tx + side * dBot * fr.bx,
+        y,
+        fr.cz + u * fr.tz + side * dBot * fr.bz,
+      );
+    }
+    topP.push(tRow);
+    botP.push(bRow);
+  }
+
+  const outV = [side * fr.bx, 0, side * fr.bz];
+  const tanV = [fr.tx, 0, fr.tz];
+  const upV = [0, fr.signY, 0];
+  const pushTri = (
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    cx: number, cy: number, cz: number,
+    e: number[],
+  ): void => {
+    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+    const nx = e1y * e2z - e1z * e2y;
+    const ny = e1z * e2x - e1x * e2z;
+    const nz = e1x * e2y - e1y * e2x;
+    if (nx * nx + ny * ny + nz * nz < 1e-14) return;
+    if (nx * e[0]! + ny * e[1]! + nz * e[2]! < 0) {
+      positions.push(ax, ay, az, cx, cy, cz, bx, by, bz);
+    } else {
+      positions.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    }
+  };
+  const v = (row: number[], k: number): [number, number, number] => [row[k * 3]!, row[k * 3 + 1]!, row[k * 3 + 2]!];
+  const neg = (e: number[]): number[] => [-e[0]!, -e[1]!, -e[2]!];
+
+  for (let m = 0; m < M - 1; m++) {
+    for (let k = 0; k < N - 1; k++) {
+      const t00 = v(topP[m]!, k), t01 = v(topP[m]!, k + 1), t11 = v(topP[m + 1]!, k + 1), t10 = v(topP[m + 1]!, k);
+      pushTri(...t00, ...t01, ...t11, outV);
+      pushTri(...t00, ...t11, ...t10, outV);
+      const b00 = v(botP[m]!, k), b01 = v(botP[m]!, k + 1), b11 = v(botP[m + 1]!, k + 1), b10 = v(botP[m + 1]!, k);
+      pushTri(...b00, ...b01, ...b11, neg(outV));
+      pushTri(...b00, ...b11, ...b10, neg(outV));
+    }
+    // Side walls (zero-thickness feathered edge)
+    for (const kk of [0, N - 1]) {
+      const eV = kk === 0 ? neg(tanV) : tanV;
+      const ta = v(topP[m]!, kk), tb = v(topP[m + 1]!, kk), ba = v(botP[m]!, kk), bb = v(botP[m + 1]!, kk);
+      pushTri(...ta, ...tb, ...bb, eV);
+      pushTri(...ta, ...bb, ...ba, eV);
+    }
+  }
+  // End caps
+  for (const mm of [0, M - 1]) {
+    const eV = mm === 0 ? neg(upV) : upV;
+    for (let k = 0; k < N - 1; k++) {
+      const ta = v(topP[mm]!, k), tb = v(topP[mm]!, k + 1), ba = v(botP[mm]!, k), bb = v(botP[mm]!, k + 1);
+      pushTri(...ta, ...tb, ...bb, eV);
+      pushTri(...ta, ...bb, ...ba, eV);
+    }
+  }
+  return true;
+}
+
 
 /**
  * Analytical hourglass-meniscus solid fallback used when no base mesh is provided

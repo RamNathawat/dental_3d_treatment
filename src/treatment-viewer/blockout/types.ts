@@ -72,10 +72,18 @@ export type SculptMode = "off" | "add" | "remove" | "smooth";
 
 export interface SculptConfig {
   mode: SculptMode;
-  /** Brush sphere radius in millimeters (1.0 mm – 10.0 mm). Default: 3.5 mm. */
+  /** Brush sphere radius in millimeters (0.6 mm – 8.0 mm). Default: 3.5 mm. */
   radiusMm: number;
   /** Flow strength / intensity (0.1 – 1.0). Default: 0.5. */
   strength: number;
+}
+
+/** Spatial 3D brush sample so Add / Remove / Smooth strokes apply to both interproximal wedges and surface relief. */
+export interface SculptBrushStroke {
+  readonly center: readonly [number, number, number];
+  readonly radiusMm: number;
+  readonly mode: "add" | "remove" | "smooth";
+  readonly deltaMm: number;
 }
 
 /** Suction or resin drainage hole placed on model base. */
@@ -126,6 +134,10 @@ export interface BlockoutProtocol {
    * Currently active or selected contact key for golden highlight in full-arch mode.
    */
   selectedContactKey?: string | null;
+  /**
+   * High-contrast overlay color toggle for inspecting wax against pink gingiva.
+   */
+  colorMode?: "clinical" | "contrast";
 }
 
 export const DEFAULT_BLOCKOUT_PROTOCOL: BlockoutProtocol = {

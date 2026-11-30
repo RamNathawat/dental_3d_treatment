@@ -11,6 +11,7 @@ function pressed(
     readonly pointerId?: number;
     readonly isPrimary?: boolean;
     readonly button?: number;
+    readonly shiftKey?: boolean;
   },
 ): Event {
   const event = new Event(type);
@@ -19,6 +20,7 @@ function pressed(
   Object.defineProperty(event, "pointerId", { value: spec.pointerId ?? 1 });
   Object.defineProperty(event, "isPrimary", { value: spec.isPrimary ?? true });
   Object.defineProperty(event, "button", { value: spec.button ?? 0 });
+  Object.defineProperty(event, "shiftKey", { value: spec.shiftKey ?? false });
   return event;
 }
 
@@ -125,5 +127,36 @@ describe("dragging the model round", () => {
     canvas.dispatchEvent(pressed("pointermove", { x: 150, y: 100 }));
 
     expect(onTurn).not.toHaveBeenCalled();
+  });
+
+  it("pans instead of orbiting when Shift is held during left-drag", () => {
+    const canvas = document.createElement("canvas");
+    const onTurn = vi.fn();
+    const onPan = vi.fn();
+    const onEnd = vi.fn();
+    installOrbitDrag(canvas, { onTurn, onPan, onEnd });
+
+    canvas.dispatchEvent(pressed("pointerdown", { x: 100, y: 100, shiftKey: true }));
+    canvas.dispatchEvent(pressed("pointermove", { x: 125, y: 80, shiftKey: true }));
+    canvas.dispatchEvent(pressed("pointerup", { x: 125, y: 80 }));
+
+    expect(onTurn).not.toHaveBeenCalled();
+    expect(onPan).toHaveBeenCalledWith({ x: 25, y: -20 });
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("pans on regular left-drag when Pan mode toggle is active", () => {
+    const canvas = document.createElement("canvas");
+    const onTurn = vi.fn();
+    const onPan = vi.fn();
+    const onEnd = vi.fn();
+    installOrbitDrag(canvas, { onTurn, onPan, onEnd, isPanMode: () => true });
+
+    canvas.dispatchEvent(pressed("pointerdown", { x: 50, y: 60 }));
+    canvas.dispatchEvent(pressed("pointermove", { x: 70, y: 90 }));
+    canvas.dispatchEvent(pressed("pointerup", { x: 70, y: 90 }));
+
+    expect(onTurn).not.toHaveBeenCalled();
+    expect(onPan).toHaveBeenCalledWith({ x: 20, y: 30 });
   });
 });

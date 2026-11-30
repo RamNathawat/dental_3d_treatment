@@ -22,12 +22,13 @@ import {
   Vector2,
   Vector3,
 } from "three";
-import type { SculptConfig } from "./types";
+import type { SculptBrushStroke, SculptConfig } from "./types";
 
 export interface SculptStrokeEvent {
   stageId: string;
   affectedVerticesCount: number;
   deltas: Map<number, [number, number, number]>;
+  strokes?: SculptBrushStroke[];
   isLivePreview?: boolean;
 }
 
@@ -53,11 +54,14 @@ export class WaxSculptor {
   private secondaryMesh: Mesh | null = null;
   private baseGeometry: BufferGeometry | null = null;
 
-  // Active stage deltas and undo/redo stacks
+  // Active stage deltas, spatial strokes, and undo/redo stacks
   private currentStageId = "stage-01";
   private activeDeltas = new Map<number, [number, number, number]>();
+  private spatialStrokes: SculptBrushStroke[] = [];
   private undoStack: Array<Map<number, [number, number, number]>> = [];
   private redoStack: Array<Map<number, [number, number, number]>> = [];
+  private undoStrokesStack: SculptBrushStroke[][] = [];
+  private redoStrokesStack: SculptBrushStroke[][] = [];
 
   // Modifier keys for ergonomic CAD combo controls (Alt+Draw, Shift+Smooth)
   private isSculptTabActive = false;
@@ -193,13 +197,19 @@ export class WaxSculptor {
     stageId: string,
     deltas?: Map<number, [number, number, number]>,
     preserveHistory = false,
+    strokes?: SculptBrushStroke[],
   ): void {
     const isSameStage = stageId === this.currentStageId;
     this.currentStageId = stageId;
     this.activeDeltas = deltas ? new Map(deltas) : new Map();
+    if (strokes !== undefined || !isSameStage) {
+      this.spatialStrokes = strokes ? strokes.map((s) => ({ ...s })) : [];
+    }
     if (!preserveHistory || !isSameStage) {
       this.undoStack = [];
       this.redoStack = [];
+      this.undoStrokesStack = [];
+      this.redoStrokesStack = [];
     }
   }
 
@@ -207,12 +217,22 @@ export class WaxSculptor {
     return new Map(this.activeDeltas);
   }
 
+  public getStageStrokes(): SculptBrushStroke[] {
+    return this.spatialStrokes.map((s) => ({ ...s }));
+  }
+
   public clearAllDeltas(): boolean {
-    if (this.activeDeltas.size === 0) return false;
+    if (this.activeDeltas.size === 0 && this.spatialStrokes.length === 0) return false;
     this.undoStack.push(new Map(this.activeDeltas));
-    if (this.undoStack.length > 30) this.undoStack.shift();
+    this.undoStrokesStack.push(this.spatialStrokes.map((s) => ({ ...s })));
+    if (this.undoStack.length > 30) {
+      this.undoStack.shift();
+      this.undoStrokesStack.shift();
+    }
     this.redoStack = [];
+    this.redoStrokesStack = [];
     this.activeDeltas.clear();
+    this.spatialStrokes = [];
     this.notifyStroke(false);
     return true;
   }
@@ -228,8 +248,11 @@ export class WaxSculptor {
   public undo(): boolean {
     if (this.undoStack.length === 0) return false;
     const prev = this.undoStack.pop()!;
+    const prevStrokes = this.undoStrokesStack.pop() ?? [];
     this.redoStack.push(new Map(this.activeDeltas));
+    this.redoStrokesStack.push(this.spatialStrokes.map((s) => ({ ...s })));
     this.activeDeltas = prev;
+    this.spatialStrokes = prevStrokes;
     this.notifyStroke(false);
     return true;
   }
@@ -237,8 +260,11 @@ export class WaxSculptor {
   public redo(): boolean {
     if (this.redoStack.length === 0) return false;
     const next = this.redoStack.pop()!;
+    const nextStrokes = this.redoStrokesStack.pop() ?? [];
     this.undoStack.push(new Map(this.activeDeltas));
+    this.undoStrokesStack.push(this.spatialStrokes.map((s) => ({ ...s })));
     this.activeDeltas = next;
+    this.spatialStrokes = nextStrokes;
     this.notifyStroke(false);
     return true;
   }
@@ -493,8 +519,13 @@ export class WaxSculptor {
 
       // Record undo state at start of stroke
       this.undoStack.push(new Map(this.activeDeltas));
-      if (this.undoStack.length > 30) this.undoStack.shift();
+      this.undoStrokesStack.push(this.spatialStrokes.map((s) => ({ ...s })));
+      if (this.undoStack.length > 30) {
+        this.undoStack.shift();
+        this.undoStrokesStack.shift();
+      }
       this.redoStack = [];
+      this.redoStrokesStack = [];
 
       this.isPointerDown = true;
       this.hasStrokeModified = false;
@@ -557,7 +588,8 @@ export class WaxSculptor {
       if (distSq <= radiusSq) {
         const dist = Math.sqrt(distSq);
         const f = Math.max(0, 1.0 - dist / radius);
-        const falloff = f * f; // Smooth quadratic falloff
+        // Tighter core falloff keeps added wax concentrated at the spatula tip rather than smeared in a wide ring
+        const falloff = f * f * f;
 
         affectedIndices.push(i);
         falloffs.push(falloff);
@@ -567,7 +599,50 @@ export class WaxSculptor {
       }
     }
 
-    if (affectedIndices.length === 0) return;
+    const stepAmt =
+      mode === "add"
+        ? strength * 0.24
+        : mode === "remove"
+          ? -strength * 0.48
+          : strength * 0.25;
+    const prev = this.spatialStrokes[this.spatialStrokes.length - 1];
+    const coalesceDist = Math.max(0.25, radius * 0.28);
+    if (
+      prev &&
+      prev.mode === mode &&
+      Math.hypot(
+        localCenter.x - prev.center[0],
+        localCenter.y - prev.center[1],
+        localCenter.z - prev.center[2],
+      ) < coalesceDist
+    ) {
+      this.spatialStrokes[this.spatialStrokes.length - 1] = {
+        ...prev,
+        radiusMm: Math.max(prev.radiusMm, radius),
+        deltaMm: Math.max(-2.5, Math.min(2.5, prev.deltaMm + stepAmt)),
+      };
+    } else {
+      this.spatialStrokes.push({
+        center: [
+          parseFloat(localCenter.x.toFixed(2)),
+          parseFloat(localCenter.y.toFixed(2)),
+          parseFloat(localCenter.z.toFixed(2)),
+        ],
+        radiusMm: radius,
+        mode,
+        deltaMm: stepAmt,
+      });
+    }
+
+    if (affectedIndices.length === 0) {
+      this.hasStrokeModified = true;
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - this.lastStrokeUpdateTime > 90) {
+        this.lastStrokeUpdateTime = now;
+        this.notifyStroke(true);
+      }
+      return;
+    }
 
     const avgDelta = sumDelta / affectedIndices.length;
 
@@ -576,16 +651,16 @@ export class WaxSculptor {
     for (let k = 0; k < affectedIndices.length; k++) {
       const i = affectedIndices[k]!;
       const falloff = falloffs[k]!;
-      const step = strength * falloff * 0.08;
+      const step = strength * falloff * 0.24;
 
       const d = this.activeDeltas.get(i) || [0, 0, 0];
 
       if (mode === "add") {
         d[0] = Math.min(2.5, d[0] + step);
       } else if (mode === "remove") {
-        d[0] = Math.max(-2.5, d[0] - step);
+        d[0] = Math.max(-2.5, d[0] - step * 1.4);
       } else if (mode === "smooth") {
-        const blendFactor = strength * falloff * 0.4;
+        const blendFactor = strength * falloff * 0.45;
         d[0] = d[0] * (1.0 - blendFactor) + avgDelta * blendFactor;
       }
 
@@ -610,8 +685,9 @@ export class WaxSculptor {
     if (this.onStrokeFinished) {
       this.onStrokeFinished({
         stageId: this.currentStageId,
-        affectedVerticesCount: this.activeDeltas.size,
+        affectedVerticesCount: Math.max(this.activeDeltas.size, this.spatialStrokes.length),
         deltas: new Map(this.activeDeltas),
+        strokes: this.getStageStrokes(),
         isLivePreview,
       });
     }

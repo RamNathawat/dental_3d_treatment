@@ -372,4 +372,50 @@ describe("Blockout Studio UI & Interaction", () => {
 
     studio.unmount();
   });
+
+  it("keeps inspector metrics populated across Single Gap / Full Arch switches and toggles via label clicks", () => {
+    const container = document.createElement("div");
+    const studio = new BlockoutStudio({
+      viewport: mockViewport,
+      manifest,
+      initialArch: "upper",
+    });
+    studio.mount(container);
+
+    const badge = () => container.querySelector(".bo-fit-badge")?.textContent ?? "";
+    expect(badge()).not.toContain("Scanning");
+
+    container.querySelector<HTMLButtonElement>(".bo-btn-wax-mode--single")?.click();
+    expect(badge()).not.toContain("Scanning");
+
+    container.querySelector<HTMLButtonElement>(".bo-btn-wax-mode--all")?.click();
+    expect(badge()).not.toContain("Scanning");
+
+    const markerChk = container.querySelector<HTMLInputElement>(".bo-chk-markers")!;
+    const markerLabel = markerChk.closest(".bo-toggle-row")!.querySelector<HTMLElement>(".bo-toggle-label")!;
+    expect(markerChk.checked).toBe(false);
+    markerLabel.click();
+    expect(markerChk.checked).toBe(true);
+
+    // Turning Clinical Digital Wax off must NOT hide Contact Markers
+    studio.toggleWaxOverlay(false);
+    const markersGroup = (studio as any).contactMarkersGroup as Group | null;
+    if (markersGroup) {
+      expect(markersGroup.visible).toBe(true);
+    }
+
+    // Switching away from Wax Carver must reset an active sculpt brush back to Off (Rotate)
+    studio.setActiveTab("sculpt");
+    const carveBtn = container.querySelector<HTMLButtonElement>(".bo-mode-btn[data-mode='remove']")!;
+    const offBtn = container.querySelector<HTMLButtonElement>(".bo-mode-btn[data-mode='off']")!;
+    carveBtn.click();
+    expect(carveBtn.classList.contains("bo-mode-btn--active")).toBe(true);
+    expect((studio as any).sculptor.getConfig().mode).toBe("remove");
+
+    studio.setActiveTab("blockout");
+    expect((studio as any).sculptor.getConfig().mode).toBe("off");
+    expect(offBtn.classList.contains("bo-mode-btn--active")).toBe(true);
+
+    studio.unmount();
+  });
 });

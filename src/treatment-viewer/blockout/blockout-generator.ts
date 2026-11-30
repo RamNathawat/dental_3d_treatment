@@ -20,6 +20,7 @@ import type {
   BlockoutProtocol,
   ContactFittingDiagnostic,
   ModelFittingSummary,
+  SculptBrushStroke,
   StageBlockoutResult,
 } from "./types";
 import { analyzeUndercuts, isGumVertexColor } from "./undercut-analyzer";
@@ -32,6 +33,8 @@ import {
 export interface GenerateBlockoutOptions {
   /** Skip cloning & recomputing normals on the 500k+ mergedGeometry during live UI toggles. */
   readonly skipMergedGeometry?: boolean;
+  /** Spatial Wax Carver strokes applied across interproximal wedges and tooth surfaces. */
+  readonly sculptStrokes?: ReadonlyArray<SculptBrushStroke>;
 }
 
 interface GeomPrecomputeCache {
@@ -448,11 +451,15 @@ export function generateBlockout(
     }
   }
 
-  // Component 1: Conformal Interproximal Crimson-Rose Wax (cached across UI toggles!)
+  // Component 1: Conformal Interproximal Wax (cached across UI toggles!)
   let wedgePos: Float32Array = new Float32Array(0);
   let wedgeNorm: Float32Array = new Float32Array(0);
   let wedgeCol: Float32Array = new Float32Array(0);
   let sumVolume = 0;
+
+  const isContrastColor = protocol.colorMode === "contrast";
+  const defaultWaxColor = new Color(isContrastColor ? 0x06b6d4 : 0xD83D56);
+  const highlightWaxColor = new Color(0xFACC15);
 
   if (protocol.interproximal.enabled && contacts.length > 0) {
     const focusKey = protocol.singleGapFocusKey ?? "all";
@@ -461,6 +468,7 @@ export function generateBlockout(
       focusKey,
       selected: protocol.selectedContactKey ?? null,
       thicknessMm,
+      colorMode: protocol.colorMode ?? "clinical",
       disabled: protocol.disabledContacts ?? null,
       overrides: protocol.contactOverrides ?? null,
       custom: protocol.customContacts ?? null,
@@ -480,8 +488,6 @@ export function generateBlockout(
         targetContacts = match ? [match] : contacts;
       }
 
-      const defaultWaxColor = new Color(0xD83D56);
-      const highlightWaxColor = new Color(0xFACC15);
       const meshContext = buildConformalMeshContext(baseGeometry, isUpper);
 
       const posChunks: Float32Array[] = [];
@@ -576,13 +582,73 @@ export function generateBlockout(
     }
   }
 
+  // Apply spatial `- Carve Wax` / `~ Smooth` strokes directly to interproximal red wedges
+  const carveOrSmoothStrokes = options?.sculptStrokes?.filter(
+    (s) => s.mode === "remove" || s.mode === "smooth",
+  );
+  if (carveOrSmoothStrokes && carveOrSmoothStrokes.length > 0 && wedgePos.length >= 9) {
+    const triTotal = Math.floor(wedgePos.length / 9);
+    const keepPos: number[] = [];
+    const keepNorm: number[] = [];
+    const keepCol: number[] = [];
+    for (let t = 0; t < triTotal; t++) {
+      const b = t * 9;
+      let removeCount = 0;
+      const tmpPos = [
+        wedgePos[b]!, wedgePos[b + 1]!, wedgePos[b + 2]!,
+        wedgePos[b + 3]!, wedgePos[b + 4]!, wedgePos[b + 5]!,
+        wedgePos[b + 6]!, wedgePos[b + 7]!, wedgePos[b + 8]!,
+      ];
+      for (let v = 0; v < 3; v++) {
+        const vo = v * 3;
+        const vx = tmpPos[vo]!, vy = tmpPos[vo + 1]!, vz = tmpPos[vo + 2]!;
+        let totalCarve = 0;
+        for (let si = 0; si < carveOrSmoothStrokes.length; si++) {
+          const st = carveOrSmoothStrokes[si]!;
+          const dist = Math.hypot(vx - st.center[0], vy - st.center[1], vz - st.center[2]);
+          if (dist < st.radiusMm) {
+            const f = 1.0 - dist / st.radiusMm;
+            const w = f * f;
+            if (st.mode === "remove") {
+              totalCarve += Math.abs(st.deltaMm) * w;
+            } else {
+              totalCarve += Math.abs(st.deltaMm) * 0.25 * w;
+            }
+          }
+        }
+        if (totalCarve > 0.04) {
+          const inset = Math.min(0.6, totalCarve);
+          tmpPos[vo] = vx - wedgeNorm[b + vo]! * inset;
+          tmpPos[vo + 1] = vy - wedgeNorm[b + vo + 1]! * inset;
+          tmpPos[vo + 2] = vz - wedgeNorm[b + vo + 2]! * inset;
+          if (totalCarve >= 0.14) removeCount++;
+        }
+      }
+      // Drop triangles whose majority vertices are carved away so deleted wax vanishes cleanly
+      if (removeCount < 2) {
+        for (let k = 0; k < 9; k++) {
+          keepPos.push(tmpPos[k]!);
+          keepNorm.push(wedgeNorm[b + k]!);
+          keepCol.push(wedgeCol[b + k]!);
+        }
+      }
+    }
+    wedgePos = Float32Array.from(keepPos);
+    wedgeNorm = Float32Array.from(keepNorm);
+    wedgeCol = Float32Array.from(keepCol);
+  }
+
   // Only clone 500k+ mergedGeometry when needed (Print Prep / export / full API callers)
   const mergedGeometry = options?.skipMergedGeometry ? null : baseGeometry.clone();
   const mergedPos = mergedGeometry ? mergedGeometry.getAttribute("position") : null;
 
-  // Component 2 (Gingival Green #4ade80), Component 3 (Blue Undercut #52b6f9) & Manual Wax Sculpt (#f59e0b)
+  // Component 2 (Gingival Green #4ade80), Component 3 (Blue Undercut #52b6f9) & Manual Wax Sculpt
   const needSurfaceRelief = protocol.gingival.enabled || protocol.undercut.enabled;
-  const hasSculpt = Boolean(sculptDeltas && sculptDeltas.size > 0);
+  const allSculptStrokes = options?.sculptStrokes;
+  const hasAddStroke = Boolean(allSculptStrokes?.some((s) => s.mode === "add"));
+  const hasSculpt = Boolean(
+    (sculptDeltas && sculptDeltas.size > 0) || hasAddStroke,
+  );
   let reliefPos: Float32Array = new Float32Array(0);
   let reliefNorm: Float32Array = new Float32Array(0);
   let reliefCol: Float32Array = new Float32Array(0);
@@ -643,11 +709,78 @@ export function generateBlockout(
 
       const index = baseGeometry.getIndex();
       const numTris = index ? Math.floor(index.count / 3) : Math.floor(count / 3);
+
+      // Prune isolated micro-specks (< 1.35 mm² / < 22 welded vertices) on full arches so tiny
+      // buccal developmental pits or scan-normal dimples never produce stray blue enamel dots
+      if (isFullArch && numTris > 0) {
+        const head = new Int32Array(weldCount).fill(-1);
+        const edgeTo = new Int32Array(numTris * 6);
+        const edgeNext = new Int32Array(numTris * 6);
+        const weldArea = new Float32Array(weldCount);
+        let ePtr = 0;
+        const addDirEdge = (u: number, v: number) => {
+          if (u === v) return;
+          edgeTo[ePtr] = v;
+          edgeNext[ePtr] = head[u]!;
+          head[u] = ePtr++;
+        };
+
+        for (let t = 0; t < numTris; t++) {
+          const i0 = index ? index.getX(t * 3) : t * 3;
+          const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+          const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+          const w0 = weldId[i0]!, w1 = weldId[i1]!, w2 = weldId[i2]!;
+          addDirEdge(w0, w1); addDirEdge(w1, w0);
+          addDirEdge(w1, w2); addDirEdge(w2, w1);
+          addDirEdge(w2, w0); addDirEdge(w0, w2);
+
+          if (weldVal[w0]! > 0.01 || weldVal[w1]! > 0.01 || weldVal[w2]! > 0.01) {
+            const ax = pos.getX(i1) - pos.getX(i0), ay = pos.getY(i1) - pos.getY(i0), az = pos.getZ(i1) - pos.getZ(i0);
+            const bx = pos.getX(i2) - pos.getX(i0), by = pos.getY(i2) - pos.getY(i0), bz = pos.getZ(i2) - pos.getZ(i0);
+            const cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+            const thirdArea = Math.hypot(cx, cy, cz) * (0.5 / 3.0);
+            weldArea[w0] = (weldArea[w0] ?? 0) + thirdArea;
+            weldArea[w1] = (weldArea[w1] ?? 0) + thirdArea;
+            weldArea[w2] = (weldArea[w2] ?? 0) + thirdArea;
+          }
+        }
+
+        const visitedW = new Uint8Array(weldCount);
+        const bfsQ = new Int32Array(weldCount);
+        const compNodes = new Int32Array(weldCount);
+        for (let w = 0; w < weldCount; w++) {
+          if (weldVal[w]! <= 0.015 || visitedW[w]) continue;
+          let qH = 0, qT = 0, cLen = 0;
+          let cArea = 0;
+          let cMax = 0;
+          visitedW[w] = 1;
+          bfsQ[qT++] = w;
+          while (qH < qT) {
+            const cur = bfsQ[qH++]!;
+            compNodes[cLen++] = cur;
+            cArea += weldArea[cur]!;
+            if (weldVal[cur]! > cMax) cMax = weldVal[cur]!;
+            for (let e = head[cur]!; e !== -1; e = edgeNext[e]!) {
+              const nb = edgeTo[e]!;
+              if (!visitedW[nb] && weldVal[nb]! > 0.015) {
+                visitedW[nb] = 1;
+                bfsQ[qT++] = nb;
+              }
+            }
+          }
+          if ((cLen < 22 || cArea < 1.35) && cMax < 0.55) {
+            for (let k = 0; k < cLen; k++) {
+              weldVal[compNodes[k]!] = 0;
+            }
+          }
+        }
+      }
+
       const nextVal = new Float32Array(weldCount);
       const accSum = new Float32Array(weldCount);
       const accW = new Uint16Array(weldCount);
 
-      for (let pass = 0; pass < 4; pass++) {
+      for (let pass = 0; pass < 6; pass++) {
         accSum.fill(0);
         accW.fill(0);
         for (let t = 0; t < numTris; t++) {
@@ -664,7 +797,7 @@ export function generateBlockout(
           if (weldLockedGeom[w] === 1 || accW[w]! === 0) {
             nextVal[w] = 0;
           } else {
-            nextVal[w] = 0.45 * weldVal[w]! + 0.55 * (accSum[w]! / accW[w]!);
+            nextVal[w] = 0.42 * weldVal[w]! + 0.58 * (accSum[w]! / accW[w]!);
           }
         }
         weldVal.set(nextVal);
@@ -686,7 +819,27 @@ export function generateBlockout(
       const gingBorder = cejInfo
         ? (cejInfo.hasCervicalBorder ? cejInfo.isCervicalBorder[i]! : 1)
         : 0;
-      const sculptDelta = sculptDeltas ? (sculptDeltas.get(i)?.[0] ?? 0) : 0;
+      let sculptDelta = sculptDeltas ? (sculptDeltas.get(i)?.[0] ?? 0) : 0;
+      if (allSculptStrokes && allSculptStrokes.length > 0 && sculptDelta <= 0.025) {
+        const px = pos.getX(i), py = pos.getY(i), pz = pos.getZ(i);
+        for (let si = 0; si < allSculptStrokes.length; si++) {
+          const st = allSculptStrokes[si]!;
+          const dx = px - st.center[0], dy = py - st.center[1], dz = pz - st.center[2];
+          const r2 = st.radiusMm * st.radiusMm;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < r2) {
+            const f = 1.0 - Math.sqrt(d2) / st.radiusMm;
+            const w3 = f * f * f;
+            if (st.mode === "add") {
+              sculptDelta = Math.min(2.5, sculptDelta + Math.abs(st.deltaMm) * w3);
+            } else if (st.mode === "remove") {
+              sculptDelta = Math.max(0, sculptDelta - Math.abs(st.deltaMm) * w3);
+            } else if (st.mode === "smooth") {
+              sculptDelta = Math.max(0, sculptDelta * (1 - 0.5 * f * f));
+            }
+          }
+        }
+      }
 
       // Fast skip: neither auto-component nor manual sculpt can fire on this vertex
       if (ucDisp <= 0.025 && gingBorder === 0 && sculptDelta <= 0.025) continue;
@@ -824,12 +977,64 @@ export function generateBlockout(
 
     const gingColor = new Color(0x4ade80);
     const ucColor = new Color(0x52b6f9);
-    const sculptColor = new Color(0xf59e0b);
+    const sculptColor = new Color(isContrastColor ? 0x22d3ee : 0xD83D56);
     const index = baseGeometry.getIndex();
     const numTris = index ? Math.floor(index.count / 3) : Math.floor(count / 3);
 
-    // Pre-collect matching triangle indices so typed output buffers allocate exact length
-    const rTris: number[] = [];
+    // Emit relief triangles using Marching-Triangles iso-contour clipping at T = 0.025 mm
+    // so every undercut / gingival / sculpt border curves smoothly flush with enamel (zero saw-tooth steps)
+    const T_ISO = 0.025;
+    const outRPos: number[] = [];
+    const outRNorm: number[] = [];
+    const outRCol: number[] = [];
+
+    const writeReliefVert = (
+      px: number, py: number, pz: number,
+      nx: number, ny: number, nz: number,
+      col: Color,
+    ) => {
+      outRPos.push(px, py, pz);
+      outRNorm.push(nx, ny, nz);
+      outRCol.push(col.r, col.g, col.b);
+    };
+
+    const emitActiveVert = (vi: number, col: Color) => {
+      const nx = norm.getX(vi), ny = norm.getY(vi), nz = norm.getZ(vi);
+      writeReliefVert(
+        pos.getX(vi) + dispX[vi]! + nx * 0.018,
+        pos.getY(vi) + dispY[vi]! + ny * 0.018,
+        pos.getZ(vi) + dispZ[vi]! + nz * 0.018,
+        nx, ny, nz,
+        col,
+      );
+    };
+
+    const emitCrossVert = (vAct: number, vInact: number, col: Color) => {
+      const mAct = reliefMag[vAct]!;
+      const mInact = reliefMag[vInact]!;
+      const t = Math.max(0.0, Math.min(1.0, (mAct - T_ISO) / Math.max(1e-5, mAct - mInact)));
+      const nAx = norm.getX(vAct), nAy = norm.getY(vAct), nAz = norm.getZ(vAct);
+      const nBx = norm.getX(vInact), nBy = norm.getY(vInact), nBz = norm.getZ(vInact);
+      const pAx = pos.getX(vAct) + dispX[vAct]! + nAx * 0.018;
+      const pAy = pos.getY(vAct) + dispY[vAct]! + nAy * 0.018;
+      const pAz = pos.getZ(vAct) + dispZ[vAct]! + nAz * 0.018;
+      const pBx = pos.getX(vInact) + nBx * 0.005;
+      const pBy = pos.getY(vInact) + nBy * 0.005;
+      const pBz = pos.getZ(vInact) + nBz * 0.005;
+      let nx = nAx + (nBx - nAx) * t;
+      let ny = nAy + (nBy - nAy) * t;
+      let nz = nAz + (nBz - nAz) * t;
+      const nLen = Math.hypot(nx, ny, nz) || 1.0;
+      nx /= nLen; ny /= nLen; nz /= nLen;
+      writeReliefVert(
+        pAx + (pBx - pAx) * t,
+        pAy + (pBy - pAy) * t,
+        pAz + (pBz - pAz) * t,
+        nx, ny, nz,
+        col,
+      );
+    };
+
     for (let t = 0; t < numTris; t++) {
       const i0 = index ? index.getX(t * 3) : t * 3;
       const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
@@ -838,60 +1043,50 @@ export function generateBlockout(
       const m0 = reliefMag[i0]!;
       const m1 = reliefMag[i1]!;
       const m2 = reliefMag[i2]!;
-      if (m0 <= 0.025 && m1 <= 0.025 && m2 <= 0.025) continue;
+      const b0 = m0 >= T_ISO;
+      const b1 = m1 >= T_ISO;
+      const b2 = m2 >= T_ISO;
+      const activeCount = (b0 ? 1 : 0) + (b1 ? 1 : 0) + (b2 ? 1 : 0);
+      if (activeCount === 0) continue;
+      if (activeCount === 1 && Math.max(m0, m1, m2) < 0.075) continue;
 
-      const activeCount = (m0 > 0.025 ? 1 : 0) + (m1 > 0.025 ? 1 : 0) + (m2 > 0.025 ? 1 : 0);
-      if (activeCount === 1 && Math.max(m0, m1, m2) < 0.12) continue;
+      const tDom =
+        reliefType[i0] === 3 || reliefType[i1] === 3 || reliefType[i2] === 3
+          ? 3
+          : reliefType[i0] === 2 || reliefType[i1] === 2 || reliefType[i2] === 2
+            ? 2
+            : 1;
+      const triColor =
+        tDom === 3 ? sculptColor : tDom === 2 ? ucColor : gingColor;
 
-      rTris.push(t);
+      if (activeCount === 3) {
+        emitActiveVert(i0, triColor);
+        emitActiveVert(i1, triColor);
+        emitActiveVert(i2, triColor);
+      } else if (activeCount === 1) {
+        // Rotate cyclically so `va` is the single active vertex (preserves winding)
+        const [va, vb, vc] = b0 ? [i0, i1, i2] : b1 ? [i1, i2, i0] : [i2, i0, i1];
+        emitActiveVert(va, triColor);
+        emitCrossVert(va, vb, triColor);
+        emitCrossVert(va, vc, triColor);
+      } else {
+        // activeCount === 2: rotate cyclically so `vc` is the single inactive vertex (preserves winding)
+        const [va, vb, vc] = !b2 ? [i0, i1, i2] : !b0 ? [i1, i2, i0] : [i2, i0, i1];
+        emitActiveVert(va, triColor);
+        emitActiveVert(vb, triColor);
+        emitCrossVert(vb, vc, triColor);
+
+        emitActiveVert(va, triColor);
+        emitCrossVert(vb, vc, triColor);
+        emitCrossVert(va, vc, triColor);
+      }
     }
 
-    if (rTris.length > 0) {
-      reliefPos = new Float32Array(rTris.length * 9);
-      reliefNorm = new Float32Array(rTris.length * 9);
-      reliefCol = new Float32Array(rTris.length * 9);
-      let ptr = 0;
-
-      for (let rt = 0; rt < rTris.length; rt++) {
-        const t = rTris[rt]!;
-        const i0 = index ? index.getX(t * 3) : t * 3;
-        const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
-        const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
-        const tDom =
-          reliefType[i0] === 3 || reliefType[i1] === 3 || reliefType[i2] === 3
-            ? 3
-            : reliefType[i0] === 2 || reliefType[i1] === 2 || reliefType[i2] === 2
-              ? 2
-              : 1;
-        const triColor =
-          tDom === 3 ? sculptColor : tDom === 2 ? ucColor : gingColor;
-
-        const verts = [i0, i1, i2];
-        for (let k = 0; k < 3; k++) {
-          const vi = verts[k]!;
-          const nx = norm.getX(vi);
-          const ny = norm.getY(vi);
-          const nz = norm.getZ(vi);
-          const m = reliefMag[vi]!;
-          if (m > 0.025) {
-            reliefPos[ptr] = pos.getX(vi) + dispX[vi]! + nx * 0.02;
-            reliefPos[ptr + 1] = pos.getY(vi) + dispY[vi]! + ny * 0.02;
-            reliefPos[ptr + 2] = pos.getZ(vi) + dispZ[vi]! + nz * 0.02;
-          } else {
-            reliefPos[ptr] = pos.getX(vi) - nx * 0.03;
-            reliefPos[ptr + 1] = pos.getY(vi) - ny * 0.03;
-            reliefPos[ptr + 2] = pos.getZ(vi) - nz * 0.03;
-          }
-          reliefNorm[ptr] = nx;
-          reliefNorm[ptr + 1] = ny;
-          reliefNorm[ptr + 2] = nz;
-          reliefCol[ptr] = triColor.r;
-          reliefCol[ptr + 1] = triColor.g;
-          reliefCol[ptr + 2] = triColor.b;
-          ptr += 3;
-        }
-      }
-      sumVolume += rTris.length * 0.015;
+    if (outRPos.length > 0) {
+      reliefPos = new Float32Array(outRPos);
+      reliefNorm = new Float32Array(outRNorm);
+      reliefCol = new Float32Array(outRCol);
+      sumVolume += (outRPos.length / 9) * 0.015;
     }
 
     if (mergedGeometry && mergedPos) {

@@ -688,19 +688,56 @@ export function analyzeUndercuts(
         depth = minEsc;
       }
 
-      // Restrict crown undercuts to Titan-calibrated cervical height envelope:
-      // tighter (~2.0 mm) on anterior facial enamel so front incisors don't turn 50% blue,
-      // and ~2.6 mm (up to 3.4 mm for deep >0.85 mm pockets) on posterior/lingual walls.
-      if (hasToothGumSegmentation) {
+      // Restrict crown undercuts to biomechanical aligner cervical envelope on segmented full arches:
+      // Clear aligners elastically flex over normal free-facial/lingual cervical convexity and require
+      // anterior labial & posterior cervical contact for retention and torque, while blocking out deep
+      // interproximal/cervical tray-locking overhangs.
+      if (hasToothGumSegmentation && isFullArch) {
         const dGum = distToGumMm[i]!;
         const x = pos.getX(i), z = pos.getZ(i);
         const rx = x - midX, rz = z - focalZ;
         const rHypot = Math.hypot(rx, rz);
         const radDot = rHypot > 1e-3 ? (vNorm.x * rx + vNorm.z * rz) / rHypot : 0;
-        const ang = Math.atan2(rx, rz);
-        const isAntFacial = isFullArch && Math.abs(ang) < 0.55 && radDot > 0.25;
+        const absAng = Math.abs(Math.atan2(rx, rz));
+        const proximalFactor = 1.0 - Math.min(1.0, Math.abs(radDot));
 
-        const maxCejBand = isAntFacial ? 2.05 : (depth > 0.85 ? 3.4 : 2.6);
+        // 1. Free-surface physiological aligner spring-back allowance
+        let flexAllowance = 0;
+        let maxCejBand = 2.25;
+        if (absAng < 0.62 && radDot > 0.18) {
+          // Anterior labial crown face (incisors & canines): clear aligners seat along an anterior rotational arc
+          // and require full labial cervical contact for torque & retention — suppress proclination artifacts (< 1.5 mm)
+          const facialness = Math.min(1.0, (radDot - 0.18) / 0.45);
+          flexAllowance = 0.35 + 1.25 * facialness;
+          maxCejBand = 0.75 + 1.05 * proximalFactor;
+        } else if (absAng < 0.60 && radDot < -0.25) {
+          // Anterior lingual/palatal cingulum slope
+          const lingualness = Math.min(1.0, (-radDot - 0.25) / 0.55);
+          flexAllowance = 0.45 * lingualness;
+          maxCejBand = 1.25 + 0.75 * proximalFactor;
+        } else if (Math.abs(radDot) > 0.35) {
+          // Posterior free buccal / Curve-of-Wilson lingual crown convexity
+          const freeWall = (Math.abs(radDot) - 0.35) / 0.65;
+          const isMandibularLingual = !isUpper && radDot < -0.35;
+          flexAllowance = (isMandibularLingual ? 0.34 : 0.26) * freeWall;
+          maxCejBand = (isMandibularLingual ? 1.55 : 1.75) + 0.75 * proximalFactor;
+        } else {
+          // Interproximal & line-angle undercut pockets
+          maxCejBand = depth > 0.85 ? 2.55 : 2.15;
+        }
+
+        depth = Math.max(0, depth - flexAllowance);
+
+        const fadeStart = maxCejBand * 0.62;
+        if (dGum >= maxCejBand) {
+          depth = 0;
+        } else if (dGum > fadeStart) {
+          const factor = 1.0 - (dGum - fadeStart) / (maxCejBand - fadeStart);
+          depth *= factor * factor;
+        }
+      } else if (hasToothGumSegmentation) {
+        const dGum = distToGumMm[i]!;
+        const maxCejBand = depth > 0.85 ? 3.4 : 2.6;
         const fadeStart = maxCejBand * 0.68;
         if (dGum >= maxCejBand) {
           depth = 0;

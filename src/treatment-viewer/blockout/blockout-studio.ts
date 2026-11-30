@@ -36,6 +36,7 @@ import type { CaseManifest } from "../stage-manifest";
 import { loadStageGeometries } from "../model-loader";
 import type {
   BlockoutProtocol,
+  SculptBrushStroke,
   SculptMode,
   StageBlockoutResult,
 } from "./types";
@@ -101,11 +102,12 @@ export class BlockoutStudio {
 
   // Cache of processed stages for the current arch
   private stageResults = new Map<number, StageBlockoutResult>();
-  // Distinct sculpt deltas per stage
+  // Distinct sculpt deltas & spatial strokes per stage
   private stageSculptDeltas = new Map<
     number,
     Map<number, [number, number, number]>
   >();
+  private stageSculptStrokes = new Map<number, SculptBrushStroke[]>();
 
   // 3D Objects in Viewport Scene
   private threeScene: Scene | null = null;
@@ -340,6 +342,14 @@ export class BlockoutStudio {
       this.setMinimized(false);
     }
     this.sculptor?.setSculptTabActive(tab === "sculpt");
+    if (tab !== "sculpt" && this.sculptor) {
+      this.sculptor.setConfig({ mode: "off" });
+      this.panelEl
+        ?.querySelectorAll<HTMLButtonElement>(".bo-mode-btn")
+        .forEach((b) => {
+          b.classList.toggle("bo-mode-btn--active", b.dataset["mode"] === "off");
+        });
+    }
     this.updateActiveTabPanes();
     if (this.onTabChangeCallback) {
       this.onTabChangeCallback(tab);
@@ -357,8 +367,7 @@ export class BlockoutStudio {
       this.waxMesh.visible = this.showWaxOverlay;
     }
     if (this.contactMarkersGroup) {
-      this.contactMarkersGroup.visible =
-        this.showWaxOverlay && this.showContactMarkers;
+      this.contactMarkersGroup.visible = this.showContactMarkers;
     }
     if (this.embrasureSilhouettesGroup) {
       this.embrasureSilhouettesGroup.visible =
@@ -383,8 +392,7 @@ export class BlockoutStudio {
     this.showContactMarkers =
       typeof show === "boolean" ? show : !this.showContactMarkers;
     if (this.contactMarkersGroup) {
-      this.contactMarkersGroup.visible =
-        this.showWaxOverlay && this.showContactMarkers;
+      this.contactMarkersGroup.visible = this.showContactMarkers;
     }
     this.syncOverlayCheckboxes();
     return this.showContactMarkers;
@@ -398,11 +406,11 @@ export class BlockoutStudio {
       this.contactMarkersGroup.children.forEach((obj) => {
         const marker = obj as Mesh;
         if (marker.userData?.contactKey === key) {
-          (marker.material as MeshStandardMaterial).color.set(0xfacc15);
-          (marker.material as MeshStandardMaterial).emissive.set(0xd97706);
+          (marker.material as MeshStandardMaterial).color.set(0x38bdf8);
+          (marker.material as MeshStandardMaterial).emissive.set(0x0284c7);
         } else {
-          (marker.material as MeshStandardMaterial).color.set(0xe58189);
-          (marker.material as MeshStandardMaterial).emissive.set(0x9d414a);
+          (marker.material as MeshStandardMaterial).color.set(0xfacc15);
+          (marker.material as MeshStandardMaterial).emissive.set(0xca8a04);
         }
       });
     }
@@ -487,6 +495,7 @@ export class BlockoutStudio {
     this.protocol.insertionAxis.y = this.isUpper ? -1 : 1;
     this.stageResults.clear();
     this.stageSculptDeltas.clear();
+    this.stageSculptStrokes.clear();
     if (this.waxMesh && this.waxMesh.parent) {
       this.waxMesh.parent.remove(this.waxMesh);
     }
@@ -540,10 +549,14 @@ export class BlockoutStudio {
       {
         onStrokeFinished: (evt: SculptStrokeEvent) => {
           this.stageSculptDeltas.set(this.currentStageIndex, evt.deltas);
+          if (evt.strokes) {
+            this.stageSculptStrokes.set(this.currentStageIndex, evt.strokes);
+          }
           this.recomputeCurrentBlockout();
           this.updateUndoRedoButtons();
         },
         onOrbitLockChange: (locked: boolean) => {
+          this.viewport.setCameraLocked?.(locked);
           const controls = this.viewport.getControls
             ? this.viewport.getControls()
             : null;
@@ -595,6 +608,7 @@ export class BlockoutStudio {
         },
       },
     );
+    this.sculptor.setConfig({ radiusMm: 1.6, strength: 0.65 });
     this.sculptor.setSculptTabActive(this.activeTab === "sculpt");
   }
 
@@ -638,6 +652,7 @@ export class BlockoutStudio {
     let result = this.stageResults.get(this.currentStageIndex);
     if (!result) {
       const deltas = this.stageSculptDeltas.get(this.currentStageIndex);
+      const strokes = this.stageSculptStrokes.get(this.currentStageIndex);
       result = generateBlockout(
         baseGeom,
         this.isUpper,
@@ -645,7 +660,7 @@ export class BlockoutStudio {
         stageNum,
         stageId,
         deltas,
-        { skipMergedGeometry: true },
+        { skipMergedGeometry: true, sculptStrokes: strokes },
       );
       this.stageResults.set(this.currentStageIndex, result);
     }
@@ -677,6 +692,7 @@ export class BlockoutStudio {
     const stageNum = this.currentStageIndex + 1;
     const stageId = `stage-${String(stageNum).padStart(2, "0")}`;
     const deltas = this.stageSculptDeltas.get(this.currentStageIndex);
+    const strokes = this.stageSculptStrokes.get(this.currentStageIndex);
 
     const result = generateBlockout(
       baseGeom,
@@ -685,7 +701,7 @@ export class BlockoutStudio {
       stageNum,
       stageId,
       deltas,
-      { skipMergedGeometry: true },
+      { skipMergedGeometry: true, sculptStrokes: strokes },
     );
     this.stageResults.set(this.currentStageIndex, result);
     this.applyResultTo3D(result);
@@ -754,11 +770,10 @@ export class BlockoutStudio {
     }
 
     if (
-      this.showWaxOverlay &&
       result.fittingSummary?.contacts &&
       result.fittingSummary.contacts.length > 0
     ) {
-      const markerGeom = new SphereGeometry(0.24, 16, 16);
+      const markerGeom = new SphereGeometry(0.46, 16, 16);
       const activeFocus =
         this.selectedContactKey || (this.isUpper ? "11-21" : "41-31");
 
@@ -768,14 +783,19 @@ export class BlockoutStudio {
         );
         const isSelected = c.contactKey === activeFocus;
         const markerMat = new MeshStandardMaterial({
-          color: isSelected ? 0xfacc15 : 0xe58189,
-          emissive: isSelected ? 0xd97706 : isCustom ? 0xf43f5e : 0x9d414a,
-          emissiveIntensity: isSelected ? 1.0 : isCustom ? 1.0 : 0.8,
+          color: isSelected ? 0x38bdf8 : isCustom ? 0xfb7185 : 0xfacc15,
+          emissive: isSelected ? 0x0284c7 : isCustom ? 0xe11d48 : 0xca8a04,
+          emissiveIntensity: isSelected ? 1.0 : 0.9,
           roughness: 0.2,
           metalness: 0.1,
+          transparent: true,
+          opacity: 0.94,
+          depthTest: false,
+          depthWrite: false,
         });
 
         const marker = new Mesh(markerGeom, markerMat);
+        marker.renderOrder = 1000;
         marker.position.set(
           c.contactPoint[0],
           c.contactPoint[1],
@@ -789,8 +809,7 @@ export class BlockoutStudio {
         };
         this.contactMarkersGroup.add(marker);
       }
-      this.contactMarkersGroup.visible =
-        this.showWaxOverlay && this.showContactMarkers;
+      this.contactMarkersGroup.visible = this.showContactMarkers;
     } else {
       this.contactMarkersGroup.visible = false;
     }
@@ -895,7 +914,12 @@ export class BlockoutStudio {
     if (this.sculptor && layerMesh) {
       this.sculptor.setTargetMesh(layerMesh, result.stageId);
       this.sculptor.setSecondaryMesh(this.waxMesh);
-      this.sculptor.setStageDeltas(result.stageId, result.sculptDeltas, true);
+      this.sculptor.setStageDeltas(
+        result.stageId,
+        result.sculptDeltas,
+        true,
+        this.stageSculptStrokes.get(this.currentStageIndex),
+      );
     }
 
     this.updateMetricsDisplay(result);
@@ -1290,8 +1314,11 @@ export class BlockoutStudio {
     });
 
     try {
-      // Clear downstream stage caches so they regenerate with approved protocol
-      for (let i = 1; i < totalStages; i++) {
+      const srcIdx = this.currentStageIndex;
+      const refStrokes = this.stageSculptStrokes.get(srcIdx);
+      // Clear downstream stage caches so they regenerate with approved protocol (+ current stage's spatial sculpt edits)
+      for (let i = 0; i < totalStages; i++) {
+        if (i === srcIdx) continue;
         const pct = `${((i + 1) / totalStages) * 100}%`;
         const text = `Processing Stage ${i + 1} of ${totalStages}...`;
         progressBars?.forEach((b) => (b.style.width = pct));
@@ -1300,6 +1327,12 @@ export class BlockoutStudio {
         // Small yield so browser UI stays responsive
         await new Promise((r) => setTimeout(r, 40));
 
+        if (refStrokes && refStrokes.length > 0) {
+          this.stageSculptStrokes.set(i, refStrokes.map((s) => ({ ...s })));
+        } else {
+          this.stageSculptStrokes.delete(i);
+        }
+        this.stageSculptDeltas.delete(i);
         // Note: For full batch slicing, stage geometries are processed using the approved protocol
         this.stageResults.delete(i);
       }
@@ -1333,7 +1366,7 @@ export class BlockoutStudio {
       stageIdx + 1,
       `stage-${String(stageIdx + 1).padStart(2, "0")}`,
       this.stageSculptDeltas.get(stageIdx),
-      { skipMergedGeometry: false },
+      { skipMergedGeometry: false, sculptStrokes: this.stageSculptStrokes.get(stageIdx) },
     );
     this.stageResults.set(stageIdx, full);
     return full;
@@ -1377,6 +1410,7 @@ export class BlockoutStudio {
         const stageNum = i + 1;
         const stageId = `stage-${String(stageNum).padStart(2, "0")}`;
         const deltas = this.stageSculptDeltas.get(i);
+        const strokes = this.stageSculptStrokes.get(i);
         let stageGeom: BufferGeometry | null = null;
 
         if (i === this.currentStageIndex) {
@@ -1404,7 +1438,7 @@ export class BlockoutStudio {
           stageNum,
           stageId,
           deltas,
-          { skipMergedGeometry: false },
+          { skipMergedGeometry: false, sculptStrokes: strokes },
         );
         if (i === this.currentStageIndex) {
           this.stageResults.set(i, res);
@@ -1547,41 +1581,35 @@ export class BlockoutStudio {
           <!-- Collapsible 3D Wax Fit & Contact Inspector -->
           <details class="bo-section bo-fitting-details" style="background: rgba(14, 165, 233, 0.05); border: 1px solid rgba(14, 165, 233, 0.25); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
             <summary style="font-weight: 600; font-size: 13px; color: #38bdf8; cursor: pointer; display: flex; align-items: center; justify-content: space-between; list-style: none;">
-              <span>🔍 3D Model &amp; Contact Inspector</span>
+              <span>🔍 Contact Joints &amp; Tuning</span>
               <span class="bo-fit-badge" style="font-size: 11px; background: #0284c7; color: white; padding: 2px 8px; border-radius: 10px; font-weight: 500;">Scanning...</span>
             </summary>
             <div style="margin-top: 10px; font-size: 12px; line-height: 1.5; color: #cbd5e1;">
-              <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px;">
-                <div style="background: rgba(15, 23, 42, 0.7); padding: 6px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.05);">
-                  <div style="font-size: 10px; color: #94a3b8; text-transform: uppercase;">Model 3D Extents</div>
-                  <div class="bo-model-bounds" style="font-family: monospace; font-size: 10px; color: #f8fafc; word-break: break-all;">-</div>
-                </div>
-                <div style="background: rgba(15, 23, 42, 0.7); padding: 6px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.05);">
-                  <div style="font-size: 10px; color: #94a3b8; text-transform: uppercase;">Wax 3D Extents</div>
-                  <div class="bo-wax-bounds" style="font-family: monospace; font-size: 10px; color: #38bdf8; word-break: break-all;">-</div>
-                </div>
+              <div hidden style="display: none;">
+                <div class="bo-model-bounds">-</div>
+                <div class="bo-wax-bounds">-</div>
+                <strong class="bo-contacts-sealed">- / -</strong>
               </div>
               <div style="display: flex; justify-content: space-between; padding: 5px 8px; background: rgba(15, 23, 42, 0.5); border-radius: 4px; margin-bottom: 8px; font-size: 11px;">
-                <span>Wax Volume: <strong class="bo-wax-volume" style="color: #38bdf8;">- mm³</strong></span>
-                <span>Interdental Fit: <strong class="bo-contacts-sealed" style="color: #4ade80;">- / -</strong></span>
+                <span>Est. Wax Volume: <strong class="bo-wax-volume" style="color: #38bdf8;">- mm³</strong></span>
+                <span style="color: #94a3b8;">Click row to highlight</span>
               </div>
               <div style="max-height: 140px; overflow-y: auto; background: rgba(15, 23, 42, 0.85); border-radius: 4px; padding: 4px 6px; border: 1px solid rgba(255,255,255,0.08);">
                 <table style="width: 100%; border-collapse: collapse; font-size: 10px; font-family: monospace;">
                   <thead>
                     <tr style="color: #94a3b8; text-align: left; border-bottom: 1px solid rgba(255,255,255,0.12);">
-                      <th style="padding: 2px 4px;">Contact</th>
-                      <th style="padding: 2px 4px;">Span</th>
-                      <th style="padding: 2px 4px;">Apex Y</th>
-                      <th style="padding: 2px 4px;">Fit</th>
+                      <th style="padding: 2px 4px;">Joint</th>
+                      <th style="padding: 2px 4px;">Embrasure</th>
+                      <th style="padding: 2px 4px;">Status</th>
                     </tr>
                   </thead>
                   <tbody class="bo-contacts-table-body">
-                    <tr><td colspan="4" style="text-align: center; color: #64748b; padding: 6px;">Analyzing contact fits...</td></tr>
+                    <tr><td colspan="3" style="text-align: center; color: #64748b; padding: 6px;">Detecting contact joints...</td></tr>
                   </tbody>
                 </table>
               </div>
               <div class="bo-contacts-tip-container" style="display: flex; align-items: center; justify-content: space-between; margin-top: 6px; font-size: 10px; color: #94a3b8;">
-                <span>💡 Drag spheres in 3D to tune • Dbl-click to reset</span>
+                <span>💡 Turn on Contact Markers to drag joints in 3D • Dbl-click to reset</span>
                 <button type="button" class="bo-btn-copy-coords" style="display: none; background: rgba(250,204,21,0.15); border: 1px solid rgba(250,204,21,0.3); color: #fde047; border-radius: 3px; font-size: 9px; padding: 2px 6px; cursor: pointer;">📋 Copy Coords</button>
               </div>
             </div>
@@ -1596,6 +1624,13 @@ export class BlockoutStudio {
                 <span class="bo-slider"></span>
               </label>
               <span class="bo-toggle-label">Clinical Digital Wax</span>
+            </div>
+            <div class="bo-toggle-row">
+              <label class="bo-switch">
+                <input type="checkbox" class="bo-chk-contrast-wax" ${this.protocol.colorMode === "contrast" ? "checked" : ""}>
+                <span class="bo-slider"></span>
+              </label>
+              <span class="bo-toggle-label">High-Contrast Wax View (Cyan)</span>
             </div>
             <div class="bo-toggle-row">
               <label class="bo-switch">
@@ -1723,17 +1758,17 @@ export class BlockoutStudio {
             <div class="bo-range-group" style="margin-top: 12px;">
               <div class="bo-range-meta">
                 <span>Brush Radius</span>
-                <span class="bo-range-val bo-val-radius">3.5 mm</span>
+                <span class="bo-range-val bo-val-radius">1.6 mm</span>
               </div>
-              <input type="range" class="bo-range-input bo-range-radius" min="1.0" max="8.0" step="0.5" value="3.5">
+              <input type="range" class="bo-range-input bo-range-radius" min="0.6" max="5.0" step="0.2" value="1.6">
             </div>
 
             <div class="bo-range-group">
               <div class="bo-range-meta">
                 <span>Carving Strength</span>
-                <span class="bo-range-val bo-val-strength">50%</span>
+                <span class="bo-range-val bo-val-strength">65%</span>
               </div>
-              <input type="range" class="bo-range-input bo-range-strength" min="0.1" max="1.0" step="0.05" value="0.5">
+              <input type="range" class="bo-range-input bo-range-strength" min="0.1" max="1.0" step="0.05" value="0.65">
             </div>
 
             <div class="bo-undo-row">
@@ -1925,6 +1960,15 @@ export class BlockoutStudio {
       this.toggleWaxOverlay(chkWax.checked);
     });
 
+    const chkContrastWax = this.panelEl.querySelector<HTMLInputElement>(
+      ".bo-chk-contrast-wax",
+    );
+    chkContrastWax?.addEventListener("change", () => {
+      this.protocol.colorMode = chkContrastWax.checked ? "contrast" : "clinical";
+      this.stageResults.clear();
+      this.recomputeCurrentBlockout();
+    });
+
     const chkMarkers =
       this.panelEl.querySelector<HTMLInputElement>(".bo-chk-markers");
     chkMarkers?.addEventListener("change", () => {
@@ -1958,16 +2002,33 @@ export class BlockoutStudio {
     const btnModeAll = this.panelEl.querySelector<HTMLButtonElement>(
       ".bo-btn-wax-mode--all",
     );
+    // Make text labels inside overlay rows clickable to toggle their switch
+    this.panelEl
+      .querySelectorAll<HTMLElement>(".bo-toggle-label")
+      .forEach((lbl) => {
+        lbl.style.cursor = "pointer";
+        lbl.addEventListener("click", () => {
+          const row = lbl.closest(".bo-toggle-row");
+          const input = row?.querySelector<HTMLInputElement>(
+            "input[type='checkbox']",
+          );
+          if (input) {
+            input.checked = !input.checked;
+            input.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        });
+      });
+
     btnModeSingle?.addEventListener("click", () => {
       this.protocol.singleGapFocusKey =
         this.selectedContactKey || (this.isUpper ? "11-21" : "41-31");
-      this.recomputeCurrentBlockout();
       this.renderUI();
+      this.recomputeCurrentBlockout();
     });
     btnModeAll?.addEventListener("click", () => {
       this.protocol.singleGapFocusKey = "all";
-      this.recomputeCurrentBlockout();
       this.renderUI();
+      this.recomputeCurrentBlockout();
     });
 
     const rngProx =
@@ -2406,12 +2467,11 @@ export class BlockoutStudio {
               : `${c.spanMm.toFixed(1)}mm`;
             const fitText = isTuned
               ? `<span style="color: #facc15; font-weight: 600;" title="User calibrated: [${c.contactPoint.map((v) => v.toFixed(1)).join(", ")}]">★ Tuned</span>`
-              : `<span style="color: #e58189;">✓ ${c.clearanceMm !== undefined ? c.clearanceMm.toFixed(2) + "mm" : "0.35mm"}</span>`;
+              : `<span style="color: #4ade80;">✓ Auto</span>`;
             return `
             <tr class="bo-contact-row bo-contact-row-${c.contactKey}" data-contact-key="${c.contactKey}" style="cursor: pointer; transition: background 0.15s ease; border-bottom: 1px solid rgba(255,255,255,0.05); ${isSelected ? "background: rgba(56, 189, 248, 0.18); border-left: 3px solid #38bdf8;" : isTuned ? "background: rgba(250, 204, 21, 0.08);" : ""}">
-              <td style="padding: 2px 4px; color: ${isSelected ? "#38bdf8" : isTuned ? "#fde047" : "#f8fafc"}; font-weight: ${isSelected ? "700" : "normal"};" title="${c.label} (Click to inspect silhouette, drag sphere in 3D to tune)">${c.contactKey}${isTuned ? " ★" : ""}</td>
+              <td style="padding: 2px 4px; color: ${isSelected ? "#38bdf8" : isTuned ? "#fde047" : "#f8fafc"}; font-weight: ${isSelected ? "700" : "normal"};" title="${c.label} (Click to inspect, drag marker in 3D to tune)">${c.contactKey}${isTuned ? " ★" : ""}</td>
               <td style="padding: 2px 4px;">${dimSpan}</td>
-              <td class="bo-contact-apex" style="padding: 2px 4px; color: #38bdf8;">${c.apexY.toFixed(1)}</td>
               <td class="bo-contact-fit" style="padding: 2px 4px;">${fitText}</td>
             </tr>
           `;

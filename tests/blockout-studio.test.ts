@@ -15,6 +15,10 @@ import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { analyzeUndercuts } from "../src/treatment-viewer/blockout/undercut-analyzer";
 import { generateBlockout } from "../src/treatment-viewer/blockout/blockout-generator";
+import {
+  buildConformalMeshContext,
+  createWaxWedgeGeometry,
+} from "../src/treatment-viewer/blockout/wax-wedge-generator";
 import { WaxSculptor } from "../src/treatment-viewer/blockout/wax-sculptor";
 import { capPlanarOpenings } from "../src/viewer/cap-planar";
 import { pruneCrossPalateTriangles } from "../src/treatment-viewer/model-loader";
@@ -295,6 +299,55 @@ describe("Milestone 4: Automated Undercut & Blockout Workflow", () => {
 
       shortcutSculptor.dispose();
       sculptor.dispose();
+    });
+
+    it("carves red interproximal wedge triangles with remove strokes and switches to cyan contrast view", () => {
+      // Build two adjacent synthetic spheres with an interproximal embrasure at X=0
+      const g1 = new SphereGeometry(3.2, 24, 24);
+      g1.translate(-3.4, 2, 16);
+      const g2 = new SphereGeometry(3.2, 24, 24);
+      g2.translate(3.4, 2, 16);
+      const twoTeeth = mergeGeometries([g1.toNonIndexed(), g2.toNonIndexed()], false)!;
+      twoTeeth.computeVertexNormals();
+
+      const baseProto: BlockoutProtocol = {
+        ...defaultProtocol,
+        gingival: { ...defaultProtocol.gingival, enabled: false },
+        undercut: { ...defaultProtocol.undercut, enabled: false },
+        customContacts: [{ key: "c-mid", position: [0, 2, 16] }],
+      };
+
+      const baseline = generateBlockout(twoTeeth, false, baseProto, 1, "stage-01");
+      expect(baseline.interproximalGeometry).not.toBeNull();
+      const baseCount = baseline.interproximalGeometry!.getAttribute("position").count;
+      expect(baseCount).toBeGreaterThan(0);
+
+      // Aim carve brush stroke directly at an outer surface vertex of the interproximal wax
+      const posAttr = baseline.interproximalGeometry!.getAttribute("position")!;
+      const carveCenter: [number, number, number] = [
+        posAttr.getX(0),
+        posAttr.getY(0),
+        posAttr.getZ(0),
+      ];
+
+      const carved = generateBlockout(
+        twoTeeth,
+        false,
+        { ...baseProto, colorMode: "contrast" },
+        1,
+        "stage-01",
+        undefined,
+        { sculptStrokes: [{ center: carveCenter, radiusMm: 1.6, mode: "remove", deltaMm: 0.6 }] },
+      );
+
+      expect(carved.interproximalGeometry).not.toBeNull();
+      const carvedCount = carved.interproximalGeometry!.getAttribute("position").count;
+      expect(carvedCount).toBeLessThan(baseCount);
+
+      // Contrast mode renders wax in bright cyan (blue > red) instead of clinical crimson
+      const waxCol = carved.waxGeometry!.getAttribute("color")!;
+      expect(waxCol.count).toBeGreaterThan(0);
+      expect(waxCol.getZ(0)).toBeGreaterThan(waxCol.getX(0));
     });
   });
 
@@ -750,6 +803,145 @@ describe("Milestone 4: Automated Undercut & Blockout Workflow", () => {
       }
       expect(gumDepthCount).toBe(0);
       expect(crownDepthCount).toBeGreaterThan(5);
+    });
+
+    it("fills palatal embrasures cleanly on labially stepped/crowded anterior contacts without crossing incisal apex", () => {
+      // Simulate proclined central incisor (21) stepped +1.35 mm labially ahead of lateral incisor (22) on an upper arch
+      const central = new CylinderGeometry(3.8, 3.0, 8.5, 28, 12, false);
+      central.scale(1.0, 1.0, 0.72);
+      central.translate(-3.1, 4.2, 25.35);
+
+      const lateral = new CylinderGeometry(3.2, 2.5, 8.0, 28, 12, false);
+      lateral.scale(1.0, 1.0, 0.72);
+      lateral.translate(2.9, 4.4, 24.0);
+
+      const gumBase = new BoxGeometry(16, 4.5, 10, 8, 4, 8);
+      gumBase.translate(0, 9.2, 24.2);
+
+      const tagColor = (g: BufferGeometry, r: number, gr: number, b: number) => {
+        const nonIdx = g.toNonIndexed();
+        const cnt = nonIdx.getAttribute("position").count;
+        const col = new Float32Array(cnt * 3);
+        for (let i = 0; i < cnt; i++) {
+          col[i * 3] = r;
+          col[i * 3 + 1] = gr;
+          col[i * 3 + 2] = b;
+        }
+        nonIdx.setAttribute("color", new BufferAttribute(col, 3));
+        return nonIdx;
+      };
+
+      const archGeom = mergeGeometries(
+        [
+          tagColor(central, 0.92, 0.91, 0.88),
+          tagColor(lateral, 0.92, 0.91, 0.88),
+          tagColor(gumBase, 0.78, 0.25, 0.32),
+        ],
+        false,
+      )!;
+      archGeom.computeVertexNormals();
+
+      const ctx = buildConformalMeshContext(archGeom, true);
+      expect(ctx).not.toBeNull();
+
+      const apexY = 1.6;
+      const steppedContact = {
+        id: "c-21-22",
+        index: 0,
+        contactKey: "21-22",
+        label: "21-22",
+        toothA: 21,
+        toothB: 22,
+        position: [0.0, apexY, 24.7] as [number, number, number],
+        normal: [1, 0, 0] as [number, number, number],
+        clearanceMm: 0.35,
+        spanMm: 6.5,
+        apexY,
+        baseY: 6.2,
+        buccalWidthMm: 1.8,
+        lingualWidthMm: 2.4,
+      };
+
+      const wedge = createWaxWedgeGeometry(steppedContact, true, {
+        meshContext: ctx,
+        thicknessMm: 0.60,
+      });
+      const wPos = wedge.getAttribute("position");
+      expect(wPos.count).toBeGreaterThan(90);
+
+      let palatalVerts = 0;
+      let minY = Infinity;
+      for (let i = 0; i < wPos.count; i++) {
+        const y = wPos.getY(i);
+        const z = wPos.getZ(i);
+        if (y < minY) minY = y;
+        if (z < 24.3) palatalVerts++;
+      }
+      expect(palatalVerts).toBeGreaterThan(24);
+      expect(minY).toBeGreaterThanOrEqual(apexY - 0.05);
+    });
+
+    it("keeps normal proclined anterior facial enamel clean on segmented full arches and prunes stray micro-specks", () => {
+      // Build a segmented full-arch model (spanX = 44 mm > 28 mm):
+      // - Left & right posterior teeth at X = +-20, Z = 0
+      // - Mildly proclined central incisor at X = 0, Z = 26 with ~0.32 mm natural cervical convexity
+      const leftMolar = new CylinderGeometry(4.5, 4.4, 8, 20, 8, false);
+      leftMolar.translate(-20, 4, 0);
+      const rightMolar = new CylinderGeometry(4.5, 4.4, 8, 20, 8, false);
+      rightMolar.translate(20, 4, 0);
+      const centralIncisor = new CylinderGeometry(3.8, 3.5, 8, 24, 12, false);
+      centralIncisor.translate(0, 4, 26);
+
+      const gum = new BoxGeometry(48, 5, 36, 12, 4, 12);
+      gum.translate(0, -2.5, 12);
+
+      const colorize = (g: BufferGeometry, r: number, gr: number, b: number) => {
+        const ni = g.toNonIndexed();
+        const cnt = ni.getAttribute("position").count;
+        const c = new Float32Array(cnt * 3);
+        for (let i = 0; i < cnt; i++) {
+          c[i * 3] = r;
+          c[i * 3 + 1] = gr;
+          c[i * 3 + 2] = b;
+        }
+        ni.setAttribute("color", new BufferAttribute(c, 3));
+        return ni;
+      };
+
+      const fullArch = mergeGeometries(
+        [
+          colorize(leftMolar, 0.91, 0.90, 0.87),
+          colorize(rightMolar, 0.91, 0.90, 0.87),
+          colorize(centralIncisor, 0.91, 0.90, 0.87),
+          colorize(gum, 0.78, 0.25, 0.32),
+        ],
+        false,
+      )!;
+      fullArch.computeVertexNormals();
+
+      const res = generateBlockout(
+        fullArch,
+        false,
+        {
+          ...defaultProtocol,
+          interproximal: { ...defaultProtocol.interproximal, enabled: false },
+          gingival: { ...defaultProtocol.gingival, enabled: false },
+          undercut: { enabled: true, maxDepthMm: 0.25, draftAngleDeg: 2.0, perTooth: {} },
+        },
+        1,
+      );
+
+      // Verify zero facial undercut hood above the 1.1 mm cervical collar on the front face of the central incisor
+      let highFacialWaxVerts = 0;
+      if (res.waxGeometry) {
+        const wp = res.waxGeometry.getAttribute("position");
+        for (let i = 0; i < wp.count; i++) {
+          if (wp.getZ(i) > 28.5 && wp.getY(i) > 1.2) {
+            highFacialWaxVerts++;
+          }
+        }
+      }
+      expect(highFacialWaxVerts).toBe(0);
     });
   });
 });

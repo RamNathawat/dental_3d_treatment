@@ -6,10 +6,14 @@
 export interface OrbitDragHandlers {
   /** How far the pointer has dragged since the last report, in pixels. */
   onTurn(drag: { readonly x: number; readonly y: number }): void;
+  /** Optional flat screen-space pan handler (used when Shift is held or Pan mode is active). */
+  onPan?(drag: { readonly x: number; readonly y: number }): void;
   /** The drag is over — call it a turn, and whatever it changed is worth remembering. */
   onEnd(): void;
   /** If returns true, camera rotation is locked. */
   isLocked?(): boolean;
+  /** If returns true, primary drag pans flat across the screen instead of turning. */
+  isPanMode?(): boolean;
 }
 
 /**
@@ -24,8 +28,12 @@ export function installOrbitDrag(
   canvas: HTMLCanvasElement,
   handlers: OrbitDragHandlers,
 ): void {
-  let dragging: { readonly pointerId: number; x: number; y: number } | null =
-    null;
+  let dragging: {
+    readonly pointerId: number;
+    readonly panning: boolean;
+    x: number;
+    y: number;
+  } | null = null;
   let turned = false;
 
   canvas.addEventListener("pointerdown", (event) => {
@@ -43,6 +51,7 @@ export function installOrbitDrag(
 
     dragging = {
       pointerId: event.pointerId,
+      panning: Boolean((event as PointerEvent).shiftKey || handlers.isPanMode?.()),
       x: event.clientX,
       y: event.clientY,
     };
@@ -59,11 +68,18 @@ export function installOrbitDrag(
       x: event.clientX - dragging.x,
       y: event.clientY - dragging.y,
     };
+    const isPanning = Boolean(
+      (event as PointerEvent).shiftKey || dragging.panning || handlers.isPanMode?.(),
+    );
     dragging = { ...dragging, x: event.clientX, y: event.clientY };
 
     if (drag.x === 0 && drag.y === 0) return;
     turned = true;
-    handlers.onTurn(drag);
+    if (isPanning && handlers.onPan) {
+      handlers.onPan(drag);
+    } else {
+      handlers.onTurn(drag);
+    }
   });
 
   const release = (event: PointerEvent): void => {

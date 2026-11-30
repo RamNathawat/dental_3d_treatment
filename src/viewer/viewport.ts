@@ -93,6 +93,8 @@ export interface Viewport {
   getControls?(): any;
   setCameraLocked?(locked: boolean): void;
   getCameraLocked?(): boolean;
+  setPanMode?(enabled: boolean): void;
+  getPanMode?(): boolean;
   /** Projects a 3D coordinate in scan space to 2D canvas pixel coordinates. */
   projectPoint?(
     point: { x: number; y: number; z: number },

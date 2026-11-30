@@ -692,12 +692,20 @@ export function createTreatmentApp(
   );
   cadCamResetBtn.title = "Reset and frame dental models in frontal smile position";
 
+  const cadCamPanBtn = makeBtn("Pan", () => {
+    const next = !viewport.getPanMode?.();
+    viewport.setPanMode?.(next);
+    cadCamPanBtn.classList.toggle("tv-cam-btn--active", next);
+  }, "tv-cam-btn");
+  cadCamPanBtn.title = "Toggle flat Pan/Move mode (or hold Shift + Drag anytime)";
+
   const cadViewButtonsEl = div("tv-cad-view-dock__buttons", [
     cadCamFrontBtn,
     cadCamBackBtn,
     cadCamLeftBtn,
     cadCamRightBtn,
     cadCamBottomBtn,
+    cadCamPanBtn,
     cadCamResetBtn,
   ]);
 
@@ -908,11 +916,19 @@ export function createTreatmentApp(
   );
   camResetBtn.title = "Reset view to frontal smile position";
 
+  const camPanBtn = makeBtn("Pan", () => {
+    const next = !viewport.getPanMode?.();
+    viewport.setPanMode?.(next);
+    camPanBtn.classList.toggle("tv-cam-btn--active", next);
+  }, "tv-cam-btn");
+  camPanBtn.title = "Toggle flat Pan/Move mode (or hold Shift + Drag anytime)";
+
   const cameraDockEl = div("tv-camera-dock", [
     camFrontBtn,
     camBottomBtn,
     camBackBtn,
     camTopBtn,
+    camPanBtn,
     camResetBtn,
   ]);
 
