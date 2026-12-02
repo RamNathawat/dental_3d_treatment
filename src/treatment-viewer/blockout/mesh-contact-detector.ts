@@ -683,8 +683,8 @@ export function detectMeshContacts(
     readonly dropMm: number;
   }
 
-  const upperDrops = [2.2, 2.3, 2.3, 1.8, 1.6, 1.7, 1.6, 1.6];
-  const lowerDrops = [1.8, 2.0, 2.1, 1.8, 1.6, 1.7, 1.6, 1.6];
+  const upperDrops = [1.3, 1.4, 1.5, 1.1, 0.9, 0.9, 0.9, 0.9];
+  const lowerDrops = [1.1, 1.2, 1.3, 1.0, 0.85, 0.85, 0.85, 0.85];
   const drops = isUpper ? upperDrops : lowerDrops;
 
   function resolvePairMeta(side: "right" | "left", slotIdx: number) {

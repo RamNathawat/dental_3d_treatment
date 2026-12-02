@@ -123,6 +123,7 @@ export class BlockoutStudio {
   private silhouettes: EmbrasureSilhouette[] = [];
 
   // Draggable Contact Markers Interaction
+  private isAddingContactMode = false;
   private activeDraggedMarker: Mesh | null = null;
   private hoveredMarker: Mesh | null = null;
   private markerRaycaster = new Raycaster();
@@ -166,25 +167,23 @@ export class BlockoutStudio {
       ? this.viewport.getThreeCamera()
       : null;
 
-    // Satin-gloss dental CAD blockout material (neutral sheen so crimson, green, and blue stay true)
+    // Glossy wet lab-wax material (tight clearcoat specular highlights like 3Shape/exocad)
     this.waxMaterial = new MeshPhysicalMaterial({
       color: new Color(0xffffff),
       vertexColors: true,
-      roughness: 0.30,
+      roughness: 0.14,
       metalness: 0.02,
-      clearcoat: 0.38,
-      clearcoatRoughness: 0.24,
-      sheen: 0.16,
-      sheenRoughness: 0.40,
-      sheenColor: new Color(0xffffff),
+      clearcoat: 0.90,
+      clearcoatRoughness: 0.08,
+      sheen: 0.0,
       transparent: false,
       opacity: 1.0,
       side: DoubleSide,
       depthTest: true,
       depthWrite: true,
       polygonOffset: true,
-      polygonOffsetFactor: -1.0,
-      polygonOffsetUnits: -2.0,
+      polygonOffsetFactor: -0.5,
+      polygonOffsetUnits: -1.0,
     });
   }
 
@@ -1139,11 +1138,51 @@ export class BlockoutStudio {
     const camera = this.viewport.getThreeCamera
       ? this.viewport.getThreeCamera()
       : this.threeCamera;
-    if (
-      !camera ||
-      !this.contactMarkersGroup ||
-      !this.contactMarkersGroup.visible
-    )
+    if (!camera) return;
+
+    // Click-to-place new custom contact marker on the 3D jaw mesh
+    if (this.isAddingContactMode) {
+      this.markerRaycaster.setFromCamera(this.markerPointerPos, camera);
+      const layerMesh = this.viewport.getLayerMesh
+        ? this.viewport.getLayerMesh(this.getLayerId())
+        : null;
+      if (layerMesh) {
+        const meshHits = this.markerRaycaster.intersectObject(layerMesh, false);
+        if (meshHits.length > 0 && meshHits[0]) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+
+          const pt = meshHits[0].point.clone();
+          layerMesh.worldToLocal(pt);
+
+          const existing = this.protocol.customContacts ?? [];
+          const archTag: "upper" | "lower" = this.isUpper ? "upper" : "lower";
+          const prefix = this.isUpper ? "UC" : "LC";
+          let nextIdx = existing.filter((c) => c.arch === archTag).length + 1;
+          while (existing.some((c) => c.key === `${prefix}${nextIdx}`)) nextIdx++;
+          const key = `${prefix}${nextIdx}`;
+          const pos: [number, number, number] = [
+            parseFloat(pt.x.toFixed(2)),
+            parseFloat(pt.y.toFixed(2)),
+            parseFloat(pt.z.toFixed(2)),
+          ];
+
+          this.protocol.customContacts = [
+            ...existing,
+            { key, position: pos, label: `Custom ${this.isUpper ? "Upper" : "Lower"} ${nextIdx}`, arch: archTag },
+          ];
+          this.setAddingContactMode(false);
+          this.selectedContactKey = key;
+          this.stageResults.clear();
+          this.recomputeCurrentBlockout();
+          return;
+        }
+      }
+      return;
+    }
+
+    if (!this.contactMarkersGroup || !this.contactMarkersGroup.visible)
       return;
 
     this.markerRaycaster.setFromCamera(this.markerPointerPos, camera);
@@ -1262,9 +1301,22 @@ export class BlockoutStudio {
 
     if (hits.length > 0 && hits[0]) {
       const marker = hits[0].object as Mesh;
-      const key = marker.userData?.contactKey;
-      if (
-        key &&
+      const key = marker.userData?.contactKey as string | undefined;
+      if (!key) return;
+
+      const isCustom = Boolean(
+        this.protocol.customContacts?.some((c) => c.key === key),
+      );
+      if (isCustom) {
+        this.protocol.customContacts = (
+          this.protocol.customContacts ?? []
+        ).filter((c) => c.key !== key);
+        if (this.protocol.contactOverrides?.[key]) {
+          delete this.protocol.contactOverrides[key];
+        }
+        this.stageResults.clear();
+        this.recomputeCurrentBlockout();
+      } else if (
         this.protocol.contactOverrides &&
         this.protocol.contactOverrides[key]
       ) {
@@ -1275,6 +1327,29 @@ export class BlockoutStudio {
         this.stageResults.clear();
         this.recomputeCurrentBlockout();
       }
+    }
+  }
+
+  private setAddingContactMode(enabled: boolean): void {
+    this.isAddingContactMode = enabled;
+    if (enabled && !this.showContactMarkers) {
+      this.toggleContactMarkers(true);
+    }
+    this.container
+      ?.querySelectorAll<HTMLButtonElement>(".bo-btn-add-contact")
+      .forEach((btn) => {
+        btn.textContent = enabled ? "Click Gap on 3D... (Cancel)" : "+ Add Marker";
+        btn.style.background = enabled
+          ? "rgba(250,204,21,0.22)"
+          : "rgba(14,165,233,0.18)";
+        btn.style.borderColor = enabled
+          ? "rgba(250,204,21,0.6)"
+          : "rgba(56,189,248,0.45)";
+        btn.style.color = enabled ? "#fde047" : "#38bdf8";
+      });
+    const domEl = this.markerBoundTarget ?? this.getCanvasDomElement();
+    if (domEl) {
+      domEl.style.cursor = enabled ? "crosshair" : "default";
     }
   }
 
@@ -1608,9 +1683,12 @@ export class BlockoutStudio {
                   </tbody>
                 </table>
               </div>
-              <div class="bo-contacts-tip-container" style="display: flex; align-items: center; justify-content: space-between; margin-top: 6px; font-size: 10px; color: #94a3b8;">
-                <span>💡 Turn on Contact Markers to drag joints in 3D • Dbl-click to reset</span>
-                <button type="button" class="bo-btn-copy-coords" style="display: none; background: rgba(250,204,21,0.15); border: 1px solid rgba(250,204,21,0.3); color: #fde047; border-radius: 3px; font-size: 9px; padding: 2px 6px; cursor: pointer;">📋 Copy Coords</button>
+              <div class="bo-contacts-tip-container" style="display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 6px; font-size: 10px; color: #94a3b8;">
+                <span>💡 Drag markers in 3D • Dbl-click to reset/remove</span>
+                <div style="display: flex; gap: 4px; flex-shrink: 0;">
+                  <button type="button" class="bo-btn-add-contact" style="background: rgba(14,165,233,0.18); border: 1px solid rgba(56,189,248,0.45); color: #38bdf8; border-radius: 3px; font-size: 10px; font-weight: 600; padding: 2px 7px; cursor: pointer;">+ Add Marker</button>
+                  <button type="button" class="bo-btn-copy-coords" style="display: none; background: rgba(250,204,21,0.15); border: 1px solid rgba(250,204,21,0.3); color: #fde047; border-radius: 3px; font-size: 9px; padding: 2px 6px; cursor: pointer;">📋 Copy Coords</button>
+                </div>
               </div>
             </div>
           </details>
@@ -1678,6 +1756,13 @@ export class BlockoutStudio {
                 <span class="bo-range-val bo-val-prox">${this.protocol.interproximal.thicknessMm.toFixed(2)} mm</span>
               </div>
               <input type="range" class="bo-range-input bo-range-prox" min="0.1" max="1.5" step="0.05" value="${this.protocol.interproximal.thicknessMm}">
+            </div>
+            <div class="bo-toggle-row" style="margin-top: 8px;">
+              <label class="bo-switch">
+                <input type="checkbox" class="bo-chk-bridge-spaces" ${this.protocol.interproximal.bridgeSpaces ? "checked" : ""}>
+                <span class="bo-slider"></span>
+              </label>
+              <span class="bo-toggle-label">Gap Filler (Bridge Diastemas)</span>
             </div>
           </div>
 
@@ -2041,6 +2126,15 @@ export class BlockoutStudio {
       this.scheduleRecomputeDebounced();
     });
 
+    const chkBridgeSpaces = this.panelEl.querySelector<HTMLInputElement>(
+      ".bo-chk-bridge-spaces",
+    );
+    chkBridgeSpaces?.addEventListener("change", () => {
+      this.protocol.interproximal.bridgeSpaces = chkBridgeSpaces.checked;
+      this.stageResults.clear();
+      this.recomputeCurrentBlockout();
+    });
+
     // Component 2: Gingival
     const chkGing =
       this.panelEl.querySelector<HTMLInputElement>(".bo-chk-ging");
@@ -2176,6 +2270,15 @@ export class BlockoutStudio {
       this.renderHolesList();
       this.recomputeCurrentBlockout();
     });
+
+    // Add Custom Contact Marker
+    this.panelEl
+      .querySelectorAll<HTMLButtonElement>(".bo-btn-add-contact")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.setAddingContactMode(!this.isAddingContactMode);
+        });
+      });
 
     // Copy Tuned Contact Coordinates
     this.panelEl

@@ -429,6 +429,7 @@ export function generateBlockout(
 
   if (protocol.customContacts && protocol.customContacts.length > 0) {
     for (const cc of protocol.customContacts) {
+      if (cc.arch && cc.arch !== (isUpper ? "upper" : "lower")) continue;
       if (protocol.disabledContacts?.[cc.key]) continue;
       const override = protocol.contactOverrides?.[cc.key];
       const pt: [number, number, number] = override
@@ -464,10 +465,12 @@ export function generateBlockout(
   if (protocol.interproximal.enabled && contacts.length > 0) {
     const focusKey = protocol.singleGapFocusKey ?? "all";
     const thicknessMm = protocol.interproximal.thicknessMm ?? 0.60;
+    const bridgeSpaces = Boolean(protocol.interproximal.bridgeSpaces);
     const overridesKey = JSON.stringify({
       focusKey,
       selected: protocol.selectedContactKey ?? null,
       thicknessMm,
+      bridgeSpaces,
       colorMode: protocol.colorMode ?? "clinical",
       disabled: protocol.disabledContacts ?? null,
       overrides: protocol.contactOverrides ?? null,
@@ -528,6 +531,7 @@ export function generateBlockout(
           concavityMm: 0.25,
           maxSpanMm: isAnt ? 0.48 : (isMolar ? 0.85 : 0.64),
           thicknessMm,
+          bridgeSpaces,
           meshContext,
           isUserTuned,
         });

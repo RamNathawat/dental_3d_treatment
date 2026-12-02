@@ -121,6 +121,7 @@ export interface BlockoutProtocol {
     key: string;
     position: [number, number, number];
     label?: string;
+    arch?: "upper" | "lower";
   }>;
   /**
    * Contacts disabled or deleted by the user.
