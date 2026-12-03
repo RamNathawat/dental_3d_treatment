@@ -379,12 +379,34 @@ function createConformalMeniscusSolid(
   // Stores exact sub-voxel squared distances to tooth & gum triangles in the narrow band
   // before running Felzenszwalb-Huttenlocher EDT, eliminating binary voxel stair-stepping.
   const thicknessRatio = Math.max(0.35, Math.min(1.65, (options.thicknessMm ?? 0.60) / 0.60));
-  const apexH = signY * cy;
+  const baseApexH = signY * cy;
+  let apexH = baseApexH;
+  if (options.bridgeSpaces) {
+    let maxHLeft = -Infinity;
+    let maxHRight = -Infinity;
+    for (let t = 0; t < locTriCount; t++) {
+      if (hasLocalGum && localGum[t] === 1) continue;
+      const b = t * 3;
+      for (let k = 0; k < 3; k++) {
+        const uv = localU[b + k]!;
+        const hv = localH[b + k]!;
+        if (uv < -0.25 && uv >= -2.4 && hv > maxHLeft) maxHLeft = hv;
+        if (uv > 0.25 && uv <= 2.4 && hv > maxHRight) maxHRight = hv;
+      }
+    }
+    if (maxHLeft > -Infinity && maxHRight > -Infinity) {
+      const shorterCrownTop = Math.min(maxHLeft, maxHRight);
+      const clinicalBridgeCap = shorterCrownTop - (isAnterior ? 1.15 : 1.35);
+      if (clinicalBridgeCap > apexH) {
+        apexH = clinicalBridgeCap;
+      }
+    }
+  }
   const uHalf = isAnterior ? 1.95 : 2.55;
   const dPad = 1.0;
   const hSpan = isAnterior ? 4.8 : 5.6;
   const hMaxBox = apexH + 0.10;
-  const hMinBox = apexH - hSpan;
+  const hMinBox = baseApexH - hSpan;
   let dAllMin = dMin, dAllMax = dMax;
   for (let t = 0; t < locTriCount; t++) {
     const b = t * 3;
@@ -689,9 +711,9 @@ function createConformalMeniscusSolid(
     }
   }
 
-  // Smooth contour curves across height hi (5 passes) to eliminate horizontal slice ripples
+  // Smooth contour curves across height hi (6 passes) for a C2-smooth analytical Bezier patch
   const smoothH = (arr: Float32Array) => {
-    for (let pass = 0; pass < 5; pass++) {
+    for (let pass = 0; pass < 6; pass++) {
       const tmp = Float32Array.from(arr);
       for (let hi = 1; hi < nh - 1; hi++) {
         arr[hi] = 0.25 * tmp[hi - 1]! + 0.5 * tmp[hi]! + 0.25 * tmp[hi + 1]!;
@@ -708,8 +730,65 @@ function createConformalMeniscusSolid(
   const triFlareSpan = isAnterior ? 1.85 : 2.10;
   // Responsive to Wax Thickness slider (0.10 - 1.50 mm; 0.60 mm = flush/recessed clinical standard)
   const meniscusSag = Math.max(-0.12, 0.14 + 0.24 * (1.0 - thicknessRatio));
-  const widthScale = Math.max(0.72, Math.min(1.15, 0.72 + 0.28 * thicknessRatio));
+  const latFactor = isAnterior && !options.bridgeSpaces ? 0.90 : 1.0;
+  const widthScale = Math.max(0.70, Math.min(1.15, (0.72 + 0.28 * thicknessRatio) * latFactor));
   const draftStep = vs * 0.085;
+
+  // Compute 1D center Bezier control curves (dMid_B[hi], dMid_L[hi]) so the outer face is a single crease-free surface
+  const dMid_B = new Float32Array(nh);
+  const dMid_L = new Float32Array(nh);
+  for (let hi = 0; hi < nh; hi++) {
+    const chordMidB = 0.5 * (dL_B[hi]! + dR_B[hi]!);
+    const chordMidL = 0.5 * (dL_L[hi]! + dR_L[hi]!);
+    let midB = chordMidB - meniscusSag;
+    let midL = chordMidL + meniscusSag;
+
+    if (hasLocalGum) {
+      let gCenterB = -Infinity;
+      let gCenterL = Infinity;
+      for (let ui = 1; ui < nu - 1; ui++) {
+        const u = uStartBox + ui * vs;
+        if (Math.abs(u) > 0.50) continue;
+        const uOff = ui * strideU;
+        for (let di = nd - 2; di >= dMidIdx; di--) {
+          if (gumMask[uOff + di * strideD + hi]) {
+            const dv = dMinBox + di * vs;
+            if (dv > gCenterB) gCenterB = dv;
+            break;
+          }
+        }
+        for (let di = 1; di <= dMidIdx; di++) {
+          if (gumMask[uOff + di * strideD + hi]) {
+            const dv = dMinBox + di * vs;
+            if (dv < gCenterL) gCenterL = dv;
+            break;
+          }
+        }
+      }
+      if (gCenterB > -Infinity) {
+        const targetB = Math.min(chordMidB + 0.03 * thicknessRatio, gCenterB + 0.12);
+        if (targetB > midB) midB = targetB;
+      }
+      if (gCenterL < Infinity) {
+        const targetL = Math.max(chordMidL - 0.03 * thicknessRatio, gCenterL - 0.12);
+        if (targetL < midL) midL = targetL;
+      }
+    }
+    dMid_B[hi] = midB;
+    dMid_L[hi] = midL;
+  }
+  smoothH(dMid_B);
+  smoothH(dMid_L);
+
+  // Apply ~5 deg clinical insertion-axis draft smoothly to the 1D Bezier control curves
+  for (let hi = nh - 2; hi >= 0; hi--) {
+    dL_B[hi] = Math.max(dL_B[hi]!, dL_B[hi + 1]! - draftStep);
+    dR_B[hi] = Math.max(dR_B[hi]!, dR_B[hi + 1]! - draftStep);
+    dMid_B[hi] = Math.max(dMid_B[hi]!, dMid_B[hi + 1]! - draftStep);
+    dL_L[hi] = Math.min(dL_L[hi]!, dL_L[hi + 1]! + draftStep);
+    dR_L[hi] = Math.min(dR_L[hi]!, dR_L[hi + 1]! + draftStep);
+    dMid_L[hi] = Math.min(dMid_L[hi]!, dMid_L[hi + 1]! + draftStep);
+  }
 
   // Precompute occlusal-fossa exclusion mask: air voxels sitting between buccal & lingual cusps over solid tooth
   const isOcclusalPit = new Uint8Array(totalVoxels);
@@ -734,7 +813,6 @@ function createConformalMeniscusSolid(
           if (!isAir[idx]) continue;
           const dv = dMinBox + di * vs;
           if (dv > dTMin + 0.30 && dv < dTMax - 0.30) {
-            // Confirm tooth exists below this air voxel
             for (let hk = hi - 1; hk >= Math.max(0, hi - 14); hk--) {
               const bIdx = uOff + di * strideD + hk;
               if (toothMask[bIdx] || (!hasLocalGum && solidMask[bIdx])) {
@@ -748,62 +826,6 @@ function createConformalMeniscusSolid(
     }
   }
 
-  // Per-(ui, hi) outer gum contour, smoothed in 2D (ui, hi) to eliminate horizontal specular waves
-  const dGumBGrid = new Float32Array(nu * nh).fill(-Infinity);
-  const dGumLGrid = new Float32Array(nu * nh).fill(Infinity);
-  if (hasLocalGum) {
-    for (let ui = 0; ui < nu; ui++) {
-      const uOff = ui * strideU;
-      for (let hi = 0; hi < nh; hi++) {
-        let gB = -Infinity;
-        for (let di = nd - 2; di >= dMidIdx; di--) {
-          if (gumMask[uOff + di * strideD + hi]) {
-            gB = dMinBox + di * vs;
-            break;
-          }
-        }
-        let gL = Infinity;
-        for (let di = 1; di <= dMidIdx; di++) {
-          if (gumMask[uOff + di * strideD + hi]) {
-            gL = dMinBox + di * vs;
-            break;
-          }
-        }
-        dGumBGrid[ui * nh + hi] = gB;
-        dGumLGrid[ui * nh + hi] = gL;
-      }
-    }
-    const smoothGrid2D = (grid: Float32Array, isMaxSide: boolean) => {
-      const tmp = new Float32Array(grid.length);
-      for (let pass = 0; pass < 4; pass++) {
-        tmp.set(grid);
-        for (let ui = 1; ui < nu - 1; ui++) {
-          for (let hi = 1; hi < nh - 1; hi++) {
-            const c = tmp[ui * nh + hi]!;
-            if (isMaxSide ? c <= -1e8 : c >= 1e8) continue;
-            let sum = c * 2.0;
-            let w = 2.0;
-            const nbrs = [
-              tmp[(ui - 1) * nh + hi]!,
-              tmp[(ui + 1) * nh + hi]!,
-              tmp[ui * nh + hi - 1]!,
-              tmp[ui * nh + hi + 1]!,
-            ];
-            for (const n of nbrs) {
-              if (isMaxSide ? n > -1e8 : n < 1e8) {
-                sum += n;
-                w += 1.0;
-              }
-            }
-            grid[ui * nh + hi] = sum / w;
-          }
-        }
-      }
-    };
-    smoothGrid2D(dGumBGrid, true);
-    smoothGrid2D(dGumLGrid, false);
-  }
-
   for (let ui = 0; ui < nu; ui++) {
     const u = uStartBox + ui * vs;
     const uOff = ui * strideU;
@@ -815,10 +837,6 @@ function createConformalMeniscusSolid(
       const dOff = uOff + di * strideD;
       const tSide = Math.max(0, Math.min(1, (di - (dMidIdx - 2)) / 4));
       const papFloor = hasLocalGum ? (papL * (1 - tSide) + papB * tSide) - 0.16 : hMinBox;
-
-      // Track monotonic downward insertion-axis draft from apexH -> papFloor
-      let runDraftB = -Infinity;
-      let runDraftL = Infinity;
 
       for (let hi = nh - 1; hi >= 0; hi--) {
         const idx = dOff + hi;
@@ -840,36 +858,13 @@ function createConformalMeniscusSolid(
         const uMaxH = (uR_L[hi]! * (1 - tSide) + uR_B[hi]! * tSide) * triTaper * widthScale;
         const spanU = Math.max(0.18, uMaxH - uMinH);
         const tU = Math.max(0, Math.min(1, (u - uMinH) / spanU));
+        const oneMinusT = 1.0 - tU;
 
-        const sag = meniscusSag * 4.0 * tU * (1.0 - tU);
-        const bellU = Math.min(1.0, 5.0 * tU * (1.0 - tU));
-        const dChordB = dL_B[hi]! + tU * (dR_B[hi]! - dL_B[hi]!);
-        const dChordL = dL_L[hi]! + tU * (dR_L[hi]! - dL_L[hi]!);
-        let dBridgeB = dChordB - sag;
-        let dBridgeL = dChordL + sag;
-
-        if (hasLocalGum && bellU > 0.01) {
-          const gB = dGumBGrid[ui * nh + hi]!;
-          const maxToothB = dChordB + 0.04 * thicknessRatio;
-          if (gB > -Infinity) {
-            const targetB = Math.min(maxToothB, gB + 0.12);
-            if (targetB > dBridgeB) dBridgeB = dBridgeB + (targetB - dBridgeB) * bellU;
-          }
-          const gL = dGumLGrid[ui * nh + hi]!;
-          const minToothL = dChordL - 0.04 * thicknessRatio;
-          if (gL < Infinity) {
-            const targetL = Math.max(minToothL, gL - 0.12);
-            if (targetL < dBridgeL) dBridgeL = dBridgeL + (targetL - dBridgeL) * bellU;
-          }
-        }
-
-        // Enforce ~5° clinical insertion-axis draft below height of contour
-        if (h >= papFloor) {
-          runDraftB = Math.max(dBridgeB, runDraftB - draftStep);
-          runDraftL = Math.min(dBridgeL, runDraftL + draftStep);
-          dBridgeB = runDraftB;
-          dBridgeL = runDraftL;
-        }
+        // Evaluate C2-smooth quadratic Bezier outer surface across [uMinH, uMaxH]
+        const dCtrlB = 2.0 * dMid_B[hi]! - 0.5 * (dL_B[hi]! + dR_B[hi]!);
+        const dCtrlL = 2.0 * dMid_L[hi]! - 0.5 * (dL_L[hi]! + dR_L[hi]!);
+        const dBridgeB = oneMinusT * oneMinusT * dL_B[hi]! + 2.0 * oneMinusT * tU * dCtrlB + tU * tU * dR_B[hi]!;
+        const dBridgeL = oneMinusT * oneMinusT * dL_L[hi]! + 2.0 * oneMinusT * tU * dCtrlL + tU * tU * dR_L[hi]!;
 
         // Distance inside the taut tooth-to-tooth bridge (positive inside, negative outside)
         const inBridgeD = Math.min(dBridgeB - d, d - dBridgeL);
@@ -903,7 +898,7 @@ function createConformalMeniscusSolid(
     }
   }
 
-  smoothScalarField3D(phi, nu, nd, nh, 2);
+  smoothScalarField3D(phi, nu, nd, nh, 3);
 
   const smoothGeom = extractSurfaceNetsGeometry(
     phi, nu, nd, nh,
@@ -913,7 +908,7 @@ function createConformalMeniscusSolid(
   if (!smoothGeom) return null;
 
   pruneSmallComponents(smoothGeom, 24);
-  taubinSmoothIndexedWedge(smoothGeom, 5, isUpper, cy);
+  taubinSmoothIndexedWedge(smoothGeom, 12, isUpper, cy);
   smoothGeom.computeVertexNormals();
   return smoothGeom.toNonIndexed();
 }

@@ -824,7 +824,7 @@ export function generateBlockout(
         ? (cejInfo.hasCervicalBorder ? cejInfo.isCervicalBorder[i]! : 1)
         : 0;
       let sculptDelta = sculptDeltas ? (sculptDeltas.get(i)?.[0] ?? 0) : 0;
-      if (allSculptStrokes && allSculptStrokes.length > 0 && sculptDelta <= 0.025) {
+      if (allSculptStrokes && allSculptStrokes.length > 0 && !(sculptDeltas && sculptDeltas.has(i))) {
         const px = pos.getX(i), py = pos.getY(i), pz = pos.getZ(i);
         for (let si = 0; si < allSculptStrokes.length; si++) {
           const st = allSculptStrokes[si]!;
@@ -833,9 +833,9 @@ export function generateBlockout(
           const d2 = dx * dx + dy * dy + dz * dz;
           if (d2 < r2) {
             const f = 1.0 - Math.sqrt(d2) / st.radiusMm;
-            const w3 = f * f * f;
+            const w3 = f * f * (3.0 - 2.0 * f);
             if (st.mode === "add") {
-              sculptDelta = Math.min(2.5, sculptDelta + Math.abs(st.deltaMm) * w3);
+              sculptDelta = Math.min(3.0, sculptDelta + Math.abs(st.deltaMm) * w3);
             } else if (st.mode === "remove") {
               sculptDelta = Math.max(0, sculptDelta - Math.abs(st.deltaMm) * w3);
             } else if (st.mode === "smooth") {

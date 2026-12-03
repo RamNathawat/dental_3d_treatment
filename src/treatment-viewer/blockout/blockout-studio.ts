@@ -167,14 +167,14 @@ export class BlockoutStudio {
       ? this.viewport.getThreeCamera()
       : null;
 
-    // Glossy wet lab-wax material (tight clearcoat specular highlights like 3Shape/exocad)
+    // Creamy satin lab-wax material (soft studio specular matching client reference)
     this.waxMaterial = new MeshPhysicalMaterial({
       color: new Color(0xffffff),
       vertexColors: true,
-      roughness: 0.14,
+      roughness: 0.28,
       metalness: 0.02,
-      clearcoat: 0.90,
-      clearcoatRoughness: 0.08,
+      clearcoat: 0.30,
+      clearcoatRoughness: 0.22,
       sheen: 0.0,
       transparent: false,
       opacity: 1.0,

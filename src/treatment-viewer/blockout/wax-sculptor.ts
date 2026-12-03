@@ -588,8 +588,8 @@ export class WaxSculptor {
       if (distSq <= radiusSq) {
         const dist = Math.sqrt(distSq);
         const f = Math.max(0, 1.0 - dist / radius);
-        // Tighter core falloff keeps added wax concentrated at the spatula tip rather than smeared in a wide ring
-        const falloff = f * f * f;
+        // Smoothstep mound falloff builds rounded volumetric wax piles rather than thin painted rings
+        const falloff = f * f * (3.0 - 2.0 * f);
 
         affectedIndices.push(i);
         falloffs.push(falloff);
@@ -601,9 +601,9 @@ export class WaxSculptor {
 
     const stepAmt =
       mode === "add"
-        ? strength * 0.24
+        ? strength * 0.48
         : mode === "remove"
-          ? -strength * 0.48
+          ? -strength * 0.55
           : strength * 0.25;
     const prev = this.spatialStrokes[this.spatialStrokes.length - 1];
     const coalesceDist = Math.max(0.25, radius * 0.28);
@@ -619,7 +619,7 @@ export class WaxSculptor {
       this.spatialStrokes[this.spatialStrokes.length - 1] = {
         ...prev,
         radiusMm: Math.max(prev.radiusMm, radius),
-        deltaMm: Math.max(-2.5, Math.min(2.5, prev.deltaMm + stepAmt)),
+        deltaMm: Math.max(-3.0, Math.min(3.0, prev.deltaMm + stepAmt)),
       };
     } else {
       this.spatialStrokes.push({
@@ -651,14 +651,14 @@ export class WaxSculptor {
     for (let k = 0; k < affectedIndices.length; k++) {
       const i = affectedIndices[k]!;
       const falloff = falloffs[k]!;
-      const step = strength * falloff * 0.24;
+      const step = strength * falloff * 0.48;
 
       const d = this.activeDeltas.get(i) || [0, 0, 0];
 
       if (mode === "add") {
-        d[0] = Math.min(2.5, d[0] + step);
+        d[0] = Math.min(3.0, d[0] + step);
       } else if (mode === "remove") {
-        d[0] = Math.max(-2.5, d[0] - step * 1.4);
+        d[0] = Math.max(-3.0, d[0] - step * 1.15);
       } else if (mode === "smooth") {
         const blendFactor = strength * falloff * 0.45;
         d[0] = d[0] * (1.0 - blendFactor) + avgDelta * blendFactor;
