@@ -117,9 +117,22 @@ export async function POST(
     try {
       const adminClient = createAdminClient();
       const dbClient = adminClient || supabase;
+      const { data: existingRow } = await dbClient
+        .from("cases")
+        .select("doctor_notes")
+        .eq("id", caseId)
+        .single();
+      const existingNotes =
+        existingRow?.doctor_notes && typeof existingRow.doctor_notes === "object"
+          ? existingRow.doctor_notes
+          : {};
+      const mergedDbNotes = {
+        ...existingNotes,
+        ...notesWithDate,
+      };
       const { error: dbErr } = await dbClient
         .from("cases")
-        .update({ doctor_notes: notesWithDate })
+        .update({ doctor_notes: mergedDbNotes })
         .eq("id", caseId);
       if (!dbErr) dbUpdateSucceeded = true;
       else console.warn("Could not update doctor_notes in cases table:", dbErr.message);

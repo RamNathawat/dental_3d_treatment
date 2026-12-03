@@ -210,6 +210,16 @@ export class WaxSculptor {
       this.redoStack = [];
       this.undoStrokesStack = [];
       this.redoStrokesStack = [];
+      // Seed undo history from persisted spatial strokes so Undo works across saved sessions
+      if (this.spatialStrokes.length > 0) {
+        const startIdx = Math.max(0, this.spatialStrokes.length - 30);
+        for (let k = startIdx; k < this.spatialStrokes.length; k++) {
+          this.undoStack.push(new Map());
+          this.undoStrokesStack.push(
+            this.spatialStrokes.slice(0, k).map((s) => ({ ...s })),
+          );
+        }
+      }
     }
   }
 

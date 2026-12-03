@@ -403,6 +403,11 @@ export async function initTreatmentViewer(): Promise<void> {
               if (dbNotes && (!storedHasNotes || !storedManifest.doctorNotes)) {
                 storedManifest.doctorNotes = dbNotes;
               }
+              const savedBlockout =
+                (notesObj as any)?.blockoutProtocol ?? (dbNotes as any)?.blockoutProtocol;
+              if (savedBlockout && typeof savedBlockout === "object") {
+                storedManifest.blockoutProtocol = savedBlockout;
+              }
               if (!storedManifest.patientId && caseRecord.patient_id) {
                 storedManifest.patientId = caseRecord.patient_id;
               }

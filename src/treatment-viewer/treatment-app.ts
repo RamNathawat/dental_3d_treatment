@@ -721,6 +721,50 @@ export function createTreatmentApp(
     cadViewToggleBtn.title = isCadViewDockCollapsed ? "Expand camera views" : "Collapse camera views";
   });
 
+  const cadResetBtn = makeBtn(
+    "Reset",
+    async () => {
+      if (!blockoutStudioInstance) return;
+      cadResetBtn.textContent = "Resetting…";
+      cadResetBtn.disabled = true;
+      try {
+        await blockoutStudioInstance.resetProtocol();
+        cadResetBtn.textContent = "✓ Reset";
+      } catch {
+        cadResetBtn.textContent = "Reset";
+      } finally {
+        cadResetBtn.disabled = false;
+        setTimeout(() => {
+          cadResetBtn.textContent = "Reset";
+        }, 2000);
+      }
+    },
+    "tv-cad-tool-btn",
+  );
+  cadResetBtn.title = "Reset all blockout edits, markers, and sculpt strokes to defaults";
+
+  const cadSaveBtn = makeBtn(
+    "Save",
+    async () => {
+      if (!blockoutStudioInstance) return;
+      cadSaveBtn.textContent = "Saving…";
+      cadSaveBtn.disabled = true;
+      try {
+        const mode = await blockoutStudioInstance.saveProtocol();
+        cadSaveBtn.textContent = mode === "cloud" ? "✓ Saved" : "✓ Saved (Local)";
+      } catch {
+        cadSaveBtn.textContent = "Save";
+      } finally {
+        cadSaveBtn.disabled = false;
+        setTimeout(() => {
+          cadSaveBtn.textContent = "Save";
+        }, 2000);
+      }
+    },
+    "tv-cad-tool-btn",
+  );
+  cadSaveBtn.title = "Save blockout protocol, markers, and sculpt edits";
+
   const cadThemeToggleBtn = makeBtn(
     isDarkMode ? "Light" : "Dark",
     () => toggleTheme(),
@@ -741,6 +785,8 @@ export function createTreatmentApp(
       cadWorkspaceTabsEl,
     ]),
     div("tv-cad-top-bar__right", [
+      cadResetBtn,
+      cadSaveBtn,
       cadThemeToggleBtn,
     ]),
   ]);

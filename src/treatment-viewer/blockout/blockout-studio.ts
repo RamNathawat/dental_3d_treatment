@@ -34,11 +34,12 @@ import type { Viewport } from "../../viewer/viewport";
 import { computeAnatomicalColors } from "../../viewer/three-viewport";
 import type { CaseManifest } from "../stage-manifest";
 import { loadStageGeometries } from "../model-loader";
-import type {
-  BlockoutProtocol,
-  SculptBrushStroke,
-  SculptMode,
-  StageBlockoutResult,
+import {
+  DEFAULT_BLOCKOUT_PROTOCOL,
+  type BlockoutProtocol,
+  type SculptBrushStroke,
+  type SculptMode,
+  type StageBlockoutResult,
 } from "./types";
 import { generateBlockout } from "./blockout-generator";
 import { WaxSculptor, type SculptStrokeEvent } from "./wax-sculptor";
@@ -144,6 +145,8 @@ export class BlockoutStudio {
   private isPlaying = false;
   private playIntervalId: ReturnType<typeof setInterval> | null = null;
   private sliderDebounceId: ReturnType<typeof setTimeout> | null = null;
+  private persistDebounceId: ReturnType<typeof setTimeout> | null = null;
+  private hasMountedHydration = false;
 
   private onExitCallback?: () => void;
   private onStageChangeCallback?: (stageIndex: number) => void;
@@ -155,6 +158,8 @@ export class BlockoutStudio {
     this.manifest = options.manifest;
     this.isUpper = options.initialArch ? options.initialArch === "upper" : true;
     this.currentStageIndex = options.initialStageIndex ?? 0;
+    this.hydrateSavedProtocol();
+    this.hasMountedHydration = true;
     this.onExitCallback = options.onExit;
     this.onStageChangeCallback = options.onStageChange;
     this.onArchChangeCallback = options.onArchChange;
@@ -704,6 +709,170 @@ export class BlockoutStudio {
     );
     this.stageResults.set(this.currentStageIndex, result);
     this.applyResultTo3D(result);
+    if (this.hasMountedHydration) {
+      this.schedulePersistProtocol();
+    }
+  }
+
+  private hydrateSavedProtocol(): void {
+    const caseId = this.manifest.caseId;
+    let saved: any = this.manifest.blockoutProtocol ?? null;
+    if (!saved && typeof window !== "undefined" && caseId) {
+      try {
+        const raw = localStorage.getItem(`dental_blockout_${caseId}`);
+        if (raw) saved = JSON.parse(raw);
+      } catch {}
+    }
+    if (!saved || typeof saved !== "object") return;
+
+    this.protocol = {
+      ...this.protocol,
+      ...saved,
+      insertionAxis: { ...this.protocol.insertionAxis, ...(saved.insertionAxis || {}) },
+      interproximal: { ...this.protocol.interproximal, ...(saved.interproximal || {}) },
+      gingival: { ...this.protocol.gingival, ...(saved.gingival || {}) },
+      undercut: {
+        ...this.protocol.undercut,
+        ...(saved.undercut || {}),
+        perTooth: { ...this.protocol.undercut.perTooth, ...(saved.undercut?.perTooth || {}) },
+      },
+      printPrep: { ...this.protocol.printPrep, ...(saved.printPrep || {}) },
+    };
+    if (saved.sculptStrokesByStage && typeof saved.sculptStrokesByStage === "object") {
+      for (const [k, v] of Object.entries(saved.sculptStrokesByStage)) {
+        const idx = Number(k);
+        if (!Number.isNaN(idx) && Array.isArray(v)) {
+          this.stageSculptStrokes.set(idx, v as SculptBrushStroke[]);
+        }
+      }
+    }
+  }
+
+  private buildSerializableProtocol(): Record<string, unknown> {
+    const sculptStrokesByStage: Record<string, SculptBrushStroke[]> = {};
+    this.stageSculptStrokes.forEach((strokes, idx) => {
+      if (strokes.length > 0) {
+        sculptStrokesByStage[String(idx)] = strokes;
+      }
+    });
+    return {
+      ...this.protocol,
+      sculptStrokesByStage,
+    };
+  }
+
+  private schedulePersistProtocol(): void {
+    if (this.persistDebounceId !== null) clearTimeout(this.persistDebounceId);
+    this.persistDebounceId = setTimeout(() => {
+      void this.persistProtocolNow();
+    }, 1000);
+  }
+
+  public async saveProtocol(): Promise<"cloud" | "local"> {
+    if (this.persistDebounceId !== null) {
+      clearTimeout(this.persistDebounceId);
+      this.persistDebounceId = null;
+    }
+    return this.persistProtocolNow();
+  }
+
+  public async resetProtocol(): Promise<"cloud" | "local"> {
+    if (this.persistDebounceId !== null) {
+      clearTimeout(this.persistDebounceId);
+      this.persistDebounceId = null;
+    }
+
+    this.protocol = {
+      ...DEFAULT_BLOCKOUT_PROTOCOL,
+      insertionAxis: { ...DEFAULT_BLOCKOUT_PROTOCOL.insertionAxis },
+      interproximal: { ...DEFAULT_BLOCKOUT_PROTOCOL.interproximal },
+      gingival: { ...DEFAULT_BLOCKOUT_PROTOCOL.gingival },
+      undercut: { ...DEFAULT_BLOCKOUT_PROTOCOL.undercut, perTooth: {} },
+      printPrep: { ...DEFAULT_BLOCKOUT_PROTOCOL.printPrep, drainHoles: [] },
+    };
+    this.stageSculptDeltas.clear();
+    this.stageSculptStrokes.clear();
+    this.stageResults.clear();
+    this.selectedContactKey = null;
+    this.manifest.blockoutProtocol = undefined;
+
+    const stageId = `stage-${String(this.currentStageIndex + 1).padStart(2, "0")}`;
+    this.sculptor?.setStageDeltas(stageId, undefined, false, []);
+    this.updateUndoRedoButtons();
+    this.syncOverlayCheckboxes();
+    this.renderToothChart();
+    this.renderHolesList();
+    this.recomputeCurrentBlockout();
+
+    // Sync sliders/toggles in DOM if mounted
+    if (this.panelEl) {
+      const setChk = (sel: string, val: boolean) => {
+        const el = this.panelEl?.querySelector<HTMLInputElement>(sel);
+        if (el) el.checked = val;
+      };
+      setChk(".bo-chk-prox", this.protocol.interproximal.enabled);
+      setChk(".bo-chk-bridge-spaces", this.protocol.interproximal.bridgeSpaces);
+      setChk(".bo-chk-ging", this.protocol.gingival.enabled);
+      setChk(".bo-chk-uc", this.protocol.undercut.enabled);
+
+      const rngProx = this.panelEl.querySelector<HTMLInputElement>(".bo-range-prox");
+      if (rngProx) rngProx.value = String(this.protocol.interproximal.thicknessMm);
+      const valProx = this.panelEl.querySelector(".bo-val-prox");
+      if (valProx) valProx.textContent = `${this.protocol.interproximal.thicknessMm.toFixed(2)} mm`;
+
+      const rngGing = this.panelEl.querySelector<HTMLInputElement>(".bo-range-ging");
+      if (rngGing) rngGing.value = String(this.protocol.gingival.reliefMm);
+      const valGing = this.panelEl.querySelector(".bo-val-ging");
+      if (valGing) valGing.textContent = `${this.protocol.gingival.reliefMm.toFixed(2)} mm`;
+
+      const rngUc = this.panelEl.querySelector<HTMLInputElement>(".bo-range-uc");
+      if (rngUc) rngUc.value = String(this.protocol.undercut.maxDepthMm);
+      const valUc = this.panelEl.querySelector(".bo-val-uc");
+      if (valUc) valUc.textContent = `${this.protocol.undercut.maxDepthMm.toFixed(2)} mm`;
+    }
+
+    const caseId = this.manifest.caseId;
+    if (caseId && typeof window !== "undefined") {
+      try {
+        localStorage.removeItem(`dental_blockout_${caseId}`);
+      } catch {}
+    }
+    if (caseId && typeof fetch === "function") {
+      try {
+        const res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/blockout`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ blockoutProtocol: null }),
+        });
+        if (res.ok) return "cloud";
+      } catch {}
+    }
+    return "local";
+  }
+
+  private async persistProtocolNow(): Promise<"cloud" | "local"> {
+    const caseId = this.manifest.caseId;
+    if (!caseId) return "local";
+    const payload = this.buildSerializableProtocol();
+    this.manifest.blockoutProtocol = payload;
+
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.setItem(`dental_blockout_${caseId}`, JSON.stringify(payload));
+      } catch {}
+    }
+
+    if (typeof fetch === "function") {
+      try {
+        const res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/blockout`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ blockoutProtocol: payload }),
+        });
+        if (res.ok) return "cloud";
+      } catch {}
+    }
+    return "local";
   }
 
   private applyResultTo3D(result: StageBlockoutResult): void {
@@ -919,6 +1088,7 @@ export class BlockoutStudio {
         true,
         this.stageSculptStrokes.get(this.currentStageIndex),
       );
+      this.updateUndoRedoButtons();
     }
 
     this.updateMetricsDisplay(result);
@@ -1411,6 +1581,8 @@ export class BlockoutStudio {
         // Note: For full batch slicing, stage geometries are processed using the approved protocol
         this.stageResults.delete(i);
       }
+
+      await this.persistProtocolNow();
 
       progressLabels?.forEach((l) => {
         l.textContent = `✓ Protocol applied to all ${totalStages} transitional stages!`;

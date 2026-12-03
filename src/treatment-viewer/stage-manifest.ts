@@ -114,6 +114,8 @@ export interface CaseManifest {
   readonly upperStagesCount?: number;
   /** Number of lower arch stages/trays manufactured */
   readonly lowerStagesCount?: number;
+  /** Persisted Blockout Studio protocol (Option 1: lightweight JSON in Postgres) */
+  blockoutProtocol?: Record<string, unknown>;
   /** Total physical aligner trays manufactured (upper + lower) */
   readonly totalAligners?: number;
   /** Whether upper and lower arch have an unequal number of stages */
