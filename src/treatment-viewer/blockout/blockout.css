@@ -42,8 +42,8 @@
 /* Floating Restore Pill (when panel is minimized) */
 .bo-expand-pill {
   position: absolute;
-  top: 66px;
-  right: 18px;
+  top: 12px;
+  right: 16px;
   z-index: 55;
   display: none;
   align-items: center;
@@ -1327,26 +1327,107 @@
 }
 
 @media (max-width: 768px) {
+  .bo-bottom-dock {
+    bottom: 10px;
+    padding: 5px 10px;
+    gap: 6px;
+    z-index: 56;
+  }
+
   .tv-cad-top-bar {
     padding: 0 8px;
     height: 50px;
+    gap: 6px;
   }
-  .tv-cad-top-bar__chip,
-  .tv-cad-tool-btn:not(.tv-cad-tool-btn--accent) {
+  .tv-cad-top-bar__left,
+  .tv-cad-top-bar__center,
+  .tv-cad-top-bar__right {
+    gap: 5px;
+  }
+  .tv-cad-top-bar .tv-cad-top-bar__btn--progression,
+  .tv-cad-top-bar .tv-cad-top-bar__chip,
+  .tv-cad-top-bar .tv-cad-tabs-pill {
+    display: none !important;
+  }
+  .tv-cad-top-bar__btn--back {
+    padding: 6px 8px;
+    flex-shrink: 0;
+  }
+  .tv-cad-top-bar__btn--back span {
     display: none;
   }
-  .tv-app--blockout-mode .tv-main-container,
-  .tv-app--blockout-mode .tv-stage {
+  .tv-cad-arch-pill {
+    padding: 2px;
+    flex-shrink: 0;
+  }
+  .tv-cad-arch-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .tv-cad-tool-btn {
+    padding: 5px 8px;
+    font-size: 11px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .tv-app--blockout-mode .tv-main-container {
     top: 50px !important;
-    height: calc(100vh - 50px) !important;
+    height: calc(100dvh - 50px) !important;
+  }
+  .tv-app--blockout-mode .tv-stage {
+    top: 0 !important;
+    height: 100% !important;
   }
   .tv-app--blockout-mode .bo-studio-panel {
     top: auto;
     left: 8px;
     right: 8px;
-    bottom: 8px;
-    max-height: 68vh;
+    bottom: 62px;
+    max-height: 46vh;
   }
+  .bo-expand-pill {
+    top: 10px;
+    right: 10px;
+    padding: 7px 12px;
+  }
+
+  .bo-mobile-steps {
+    display: inline-flex;
+  }
+}
+
+/* Mobile Step Dots / Pills in Panel Header */
+.bo-mobile-steps {
+  display: none;
+  align-items: center;
+  gap: 4px;
+  background: var(--tv-surface-1);
+  border: 1px solid var(--tv-border);
+  border-radius: 9999px;
+  padding: 2px;
+  margin-right: 6px;
+}
+
+.bo-mobile-step-btn {
+  border: none;
+  background: transparent;
+  color: var(--tv-text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.15s ease;
+}
+
+.bo-mobile-step-btn--active {
+  background: var(--tv-gold);
+  color: #0b1120;
 }
 
 /* ── Collapsible Left Camera Orientation Dock ──────────────────────────────── */

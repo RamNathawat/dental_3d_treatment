@@ -1797,6 +1797,11 @@ export class BlockoutStudio {
           <h2 class="bo-title">Undercut &amp; Blockout Studio</h2>
           <span class="bo-panel-mode-label">Step 1: Undercut Survey &amp; Blockout</span>
         </div>
+        <div class="bo-mobile-steps" aria-label="Studio Steps">
+          <button type="button" class="bo-mobile-step-btn bo-mobile-step-btn--active" data-tab="blockout" title="Step 1: Blockout">1</button>
+          <button type="button" class="bo-mobile-step-btn" data-tab="sculpt" title="Step 2: Wax Carver">2</button>
+          <button type="button" class="bo-mobile-step-btn" data-tab="prep" title="Step 3: Print Prep">3</button>
+        </div>
         <button type="button" class="bo-btn-minimize" title="Minimize Tools panel">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -2203,13 +2208,57 @@ export class BlockoutStudio {
 
     // Internal Tabs if present
     this.panelEl
-      .querySelectorAll<HTMLButtonElement>(".bo-tab")
+      .querySelectorAll<HTMLButtonElement>(".bo-tab, .bo-mobile-step-btn")
       .forEach((tab) => {
         tab.addEventListener("click", () => {
           const t = tab.dataset["tab"] as "blockout" | "sculpt" | "prep";
           if (t) this.setActiveTab(t);
         });
       });
+
+    // Horizontal touch swipe between Steps 1 -> 2 -> 3 on mobile bottom sheet
+    let swipeStartX = 0;
+    let swipeStartY = 0;
+    let swipeIgnored = false;
+    this.panelEl.addEventListener(
+      "touchstart",
+      (e: TouchEvent) => {
+        const touch = e.touches[0];
+        if (e.touches.length !== 1 || !touch) {
+          swipeIgnored = true;
+          return;
+        }
+        const target = e.target as HTMLElement | null;
+        swipeIgnored = Boolean(
+          target?.closest("input[type='range'], select, textarea"),
+        );
+        swipeStartX = touch.clientX;
+        swipeStartY = touch.clientY;
+      },
+      { passive: true },
+    );
+    this.panelEl.addEventListener(
+      "touchend",
+      (e: TouchEvent) => {
+        const touch = e.changedTouches[0];
+        if (swipeIgnored || e.changedTouches.length !== 1 || !touch) return;
+        const dx = touch.clientX - swipeStartX;
+        const dy = touch.clientY - swipeStartY;
+        if (Math.abs(dx) < 55 || Math.abs(dx) <= Math.abs(dy) * 1.5) return;
+        const steps: Array<"blockout" | "sculpt" | "prep"> = [
+          "blockout",
+          "sculpt",
+          "prep",
+        ];
+        const idx = steps.indexOf(this.activeTab);
+        const nextIdx = dx < 0 ? Math.min(2, idx + 1) : Math.max(0, idx - 1);
+        const nextTab = steps[nextIdx];
+        if (nextTab && nextIdx !== idx) {
+          this.setActiveTab(nextTab);
+        }
+      },
+      { passive: true },
+    );
 
     // Overlays
     const chkWax = this.panelEl.querySelector<HTMLInputElement>(".bo-chk-wax");
@@ -2612,6 +2661,15 @@ export class BlockoutStudio {
       .forEach((btn) => {
         btn.classList.toggle(
           "bo-tab--active",
+          btn.dataset["tab"] === this.activeTab,
+        );
+      });
+
+    this.panelEl
+      .querySelectorAll<HTMLButtonElement>(".bo-mobile-step-btn")
+      .forEach((btn) => {
+        btn.classList.toggle(
+          "bo-mobile-step-btn--active",
           btn.dataset["tab"] === this.activeTab,
         );
       });

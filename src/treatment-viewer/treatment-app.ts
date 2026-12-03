@@ -627,7 +627,8 @@ export function createTreatmentApp(
   }
 
   // ── Left Floating Collapsible CAD Camera View Toolbar ──────────────────────
-  let isCadViewDockCollapsed = false;
+  let isCadViewDockCollapsed =
+    typeof window !== "undefined" && window.innerWidth <= 768;
   const cadViewToggleBtn = document.createElement("button");
   cadViewToggleBtn.type = "button";
   cadViewToggleBtn.className = "tv-cad-view-dock__toggle";
@@ -714,6 +715,10 @@ export function createTreatmentApp(
     cadViewButtonsEl,
   ]);
   cadViewDockEl.hidden = true; // Shown when Blockout/CAD mode is active
+  if (isCadViewDockCollapsed) {
+    cadViewDockEl.classList.add("tv-cad-view-dock--collapsed");
+    cadViewToggleBtn.title = "Expand camera views";
+  }
 
   cadViewToggleBtn.addEventListener("click", () => {
     isCadViewDockCollapsed = !isCadViewDockCollapsed;

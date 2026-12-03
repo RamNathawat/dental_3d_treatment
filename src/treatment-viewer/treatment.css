@@ -1705,10 +1705,12 @@ body {
   align-items: center;
   justify-content: center;
   gap: 1rem;
+  padding: 20px;
+  text-align: center;
   background: rgba(245, 242, 235, 0.75);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  z-index: 40;
+  z-index: 58;
   transition: opacity 0.2s ease;
 }
 
@@ -1733,6 +1735,10 @@ body {
   font-weight: 600;
   letter-spacing: -0.01em;
   color: #1e293b;
+  text-align: center;
+  max-width: min(320px, 86vw);
+  line-height: 1.45;
+  padding: 0 12px;
 }
 
 /* Progress Bar in Loading Overlay */
@@ -3820,6 +3826,20 @@ body {
 
   .tv-notes-backdrop {
     z-index: 94 !important;
+  }
+
+  .tv-status {
+    top: 12px;
+    max-width: calc(100vw - 24px);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 0.75rem;
+    padding: 0.35rem 0.75rem;
+  }
+
+  .tv-loading__text {
+    font-size: 0.82rem;
   }
 }
 
