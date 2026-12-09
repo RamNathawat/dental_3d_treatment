@@ -11,6 +11,7 @@ declare global {
   interface Window {
     __dentalTreatmentApp?: TreatmentAppHandle | null;
     __initDentalTreatmentViewer?: () => Promise<void>;
+    __dentalIsDoctorSession?: boolean;
   }
 }
 
@@ -427,7 +428,8 @@ export async function initTreatmentViewer(): Promise<void> {
                 storedManifest.patientSex = caseRecord.patient_sex;
               }
 
-              const app = createTreatmentApp(root!, { caseManifest: storedManifest, initialMode });
+              const isDoctorSession = typeof window !== "undefined" ? Boolean(window.__dentalIsDoctorSession) : false;
+              const app = createTreatmentApp(root!, { caseManifest: storedManifest, initialMode, isDoctorSession });
               if (typeof window !== "undefined") {
                 window.__dentalTreatmentApp = app;
               }
@@ -506,7 +508,8 @@ export async function initTreatmentViewer(): Promise<void> {
           }
         }
 
-        const app = createTreatmentApp(root!, { caseManifest: dynamicManifest, initialMode });
+        const isDoctorSession = typeof window !== "undefined" ? Boolean(window.__dentalIsDoctorSession) : false;
+        const app = createTreatmentApp(root!, { caseManifest: dynamicManifest, initialMode, isDoctorSession });
         if (typeof window !== "undefined") {
           window.__dentalTreatmentApp = app;
         }

@@ -70,12 +70,22 @@ export interface UndercutConfig {
 /** 3D Sculpt Tool (Digital Wax Carver) state (Component 4). */
 export type SculptMode = "off" | "add" | "remove" | "smooth";
 
+/**
+ * Brush boundary containment mode:
+ * - "smart": Automatically confines Add/Carve/Smooth wax to the detected undercut silhouette
+ *   and active interproximal embrasure pocket, preventing circular overspill onto flat labial enamel.
+ * - "freeform": Classic unconstrained circular 3D spatula brush.
+ */
+export type SculptBoundaryMode = "smart" | "freeform";
+
 export interface SculptConfig {
   mode: SculptMode;
   /** Brush sphere radius in millimeters (0.6 mm – 8.0 mm). Default: 3.5 mm. */
   radiusMm: number;
   /** Flow strength / intensity (0.1 – 1.0). Default: 0.5. */
   strength: number;
+  /** Undercut boundary containment mode. Default: "smart". */
+  boundaryMode?: SculptBoundaryMode;
 }
 
 /** Spatial 3D brush sample so Add / Remove / Smooth strokes apply to both interproximal wedges and surface relief. */
@@ -84,6 +94,45 @@ export interface SculptBrushStroke {
   readonly radiusMm: number;
   readonly mode: "add" | "remove" | "smooth";
   readonly deltaMm: number;
+  /** Local-space view direction from hit point toward camera (ensures Carve only indents front-facing walls). */
+  readonly normal?: readonly [number, number, number];
+  /** When true, stroke is bounded to detected undercuts & active interproximal pocket. */
+  readonly smartBounded?: boolean;
+  /** Contact key locked during a smart interproximal pocket stroke (e.g. "11-21"). */
+  readonly lockedContactKey?: string;
+}
+
+/** Clinical arch geometry context supplied to WaxSculptor for Smart Undercut Boundary containment. */
+export interface SculptBoundaryContext {
+  /** Per-vertex undercut depth in mm from analyzeUndercuts(). */
+  readonly undercutDepths: Float32Array;
+  /** Optional per-vertex gum classification (1 = gum, 0 = tooth/unsegmented). */
+  readonly isGumVertex?: Uint8Array;
+  /** Arch orientation (true = upper, false = lower). */
+  readonly isUpper: boolean;
+  /** Active interproximal contact pockets for embrasure corridor locking. */
+  readonly contacts: ReadonlyArray<{
+    readonly contactKey: string;
+    readonly contactPoint: readonly [number, number, number];
+    readonly normal?: readonly [number, number, number];
+    readonly apexY: number;
+    readonly baseY: number;
+    readonly spanMm: number;
+    readonly clearanceMm?: number;
+  }>;
+  /** Contact keys that currently have an active rendered interproximal wax wedge. */
+  readonly hasInterproximalWedgeKeys?: ReadonlySet<string>;
+  /** Optional arch frame for occlusal/incisal protection. */
+  readonly archFrame?: {
+    readonly midX: number;
+    readonly focalZ: number;
+    readonly maxSpanAngle: number;
+    readonly isFullArch: boolean;
+    readonly smoothPeak: Float32Array;
+    readonly minY: number;
+    readonly maxY: number;
+    readonly modelHeight: number;
+  };
 }
 
 /** Suction or resin drainage hole placed on model base. */
@@ -191,9 +240,17 @@ export interface StageBlockoutResult {
   readonly stageNumber: number;
   /** Original base model geometry. */
   readonly baseGeometry: BufferGeometry;
-  /** Discrete digital wax overlay geometry (rendered in wax red). */
+  /** Discrete digital wax overlay geometry (combined fallback for tests & export). */
   waxGeometry: BufferGeometry | null;
-  /** Conformal interproximal wax wedges (Component 1) baked into STL export. */
+  /** Independent GPU layer: Step 1 Interproximal wax wedges (with vertex colors). */
+  interproximalOverlayGeometry?: BufferGeometry | null;
+  /** Independent GPU layer: Component 2 Gingival Margin Relief (green CEJ collar). */
+  gingivalGeometry?: BufferGeometry | null;
+  /** Independent GPU layer: Component 3 Dentition Undercuts (blue survey fill). */
+  undercutGeometry?: BufferGeometry | null;
+  /** Independent GPU layer: Step 2 Volumetric manual sculpt wax solids. */
+  sculptOverlayGeometry?: BufferGeometry | null;
+  /** Conformal interproximal wax wedges + volumetric sculpt solids baked into STL export. */
   interproximalGeometry?: BufferGeometry | null;
   /** Final merged, watertight base + surface-relief geometry ready for STL slicing. */
   mergedGeometry: BufferGeometry | null;

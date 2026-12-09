@@ -12,6 +12,7 @@ function pressed(
     readonly isPrimary?: boolean;
     readonly button?: number;
     readonly shiftKey?: boolean;
+    readonly pointerType?: string;
   },
 ): Event {
   const event = new Event(type);
@@ -21,6 +22,7 @@ function pressed(
   Object.defineProperty(event, "isPrimary", { value: spec.isPrimary ?? true });
   Object.defineProperty(event, "button", { value: spec.button ?? 0 });
   Object.defineProperty(event, "shiftKey", { value: spec.shiftKey ?? false });
+  Object.defineProperty(event, "pointerType", { value: spec.pointerType ?? "mouse" });
   return event;
 }
 
@@ -158,5 +160,37 @@ describe("dragging the model round", () => {
 
     expect(onTurn).not.toHaveBeenCalled();
     expect(onPan).toHaveBeenCalledWith({ x: 20, y: 30 });
+  });
+
+  it("rotates on 1-finger touch drag and yields immediately when a 2nd finger lands for 2-finger pan", () => {
+    const canvas = document.createElement("canvas");
+    const onTurn = vi.fn();
+    const onPan = vi.fn();
+    const onEnd = vi.fn();
+    installOrbitDrag(canvas, { onTurn, onPan, onEnd });
+
+    // Single finger drag rotates
+    canvas.dispatchEvent(pressed("pointerdown", { x: 100, y: 100, pointerId: 10, pointerType: "touch" }));
+    canvas.dispatchEvent(pressed("pointermove", { x: 120, y: 105, pointerId: 10, pointerType: "touch" }));
+    expect(onTurn).toHaveBeenCalledWith({ x: 20, y: 5 });
+
+    // Second finger lands -> stops 1-finger rotate immediately so 2-finger pan/zoom takes over
+    canvas.dispatchEvent(
+      pressed("pointerdown", { x: 180, y: 100, pointerId: 11, isPrimary: false, pointerType: "touch" }),
+    );
+    expect(onEnd).toHaveBeenCalledTimes(1);
+
+    onTurn.mockClear();
+    canvas.dispatchEvent(pressed("pointermove", { x: 140, y: 120, pointerId: 10, pointerType: "touch" }));
+    expect(onTurn).not.toHaveBeenCalled();
+    expect(onPan).not.toHaveBeenCalled();
+
+    // Lift both fingers cleanly -> next 1-finger drag rotates again
+    canvas.dispatchEvent(pressed("pointerup", { x: 140, y: 120, pointerId: 10, pointerType: "touch" }));
+    canvas.dispatchEvent(pressed("pointerup", { x: 180, y: 100, pointerId: 11, isPrimary: false, pointerType: "touch" }));
+
+    canvas.dispatchEvent(pressed("pointerdown", { x: 200, y: 200, pointerId: 12, pointerType: "touch" }));
+    canvas.dispatchEvent(pressed("pointermove", { x: 215, y: 200, pointerId: 12, pointerType: "touch" }));
+    expect(onTurn).toHaveBeenCalledWith({ x: 15, y: 0 });
   });
 });

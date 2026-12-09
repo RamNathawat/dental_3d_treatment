@@ -23,6 +23,9 @@ export interface IngestResult {
   upperStages?: number;
   lowerStages?: number;
   totalAligners?: number;
+  templateCount?: number;
+  upperTemplates?: number;
+  lowerTemplates?: number;
   isUnequal?: boolean;
   archType?: "both" | "upper" | "lower";
   hasUpper?: boolean;
@@ -718,22 +721,98 @@ export function parseStageFromPath(rawPath: string): number | null {
 }
 
 /**
- * Normalizes 0-based stages (e.g. 0, 1, 2... or a standalone stage 0) to 1-based indexing.
+ * Detects whether a file path inside an archive represents a passive attachment
+ * template stage (e.g. `01 Template/...`, `templates/...`, `Template.stl`)
+ * rather than a sequential movement aligner stage.
+ * Note: `"00 segmented"` / `"raw_segmented"` are initial segmented scans, not templates.
  */
-export function normalizeZeroBasedStages(stagesMap: Map<number, ArchStageFiles>): void {
-  if (stagesMap.has(0)) {
-    const keys = Array.from(stagesMap.keys()).sort((a, b) => a - b);
-    if (keys.length === 1 && keys[0] === 0) {
-      const entry = stagesMap.get(0)!;
-      stagesMap.delete(0);
-      stagesMap.set(1, entry);
-    } else {
-      const entries = Array.from(stagesMap.entries()).sort((a, b) => b[0] - a[0]);
-      stagesMap.clear();
-      for (const [k, v] of entries) {
-        stagesMap.set(k + 1, v);
-      }
-    }
+export function isTemplateArchivePath(rawPath: string): boolean {
+  const normalized = rawPath.replace(/\\/g, "/");
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.length === 0) return false;
+
+  const baseName = parts[parts.length - 1] || "";
+  const baseLower = baseName.toLowerCase();
+  if (!baseLower.endsWith(".obj") && !baseLower.endsWith(".stl") && !baseLower.endsWith(".glb")) {
+    return false;
+  }
+
+  for (let i = parts.length - 2; i >= 0; i--) {
+    const dl = parts[i]!.toLowerCase().trim();
+    if (dl === "00 segmented" || dl === "raw_segmented") return false;
+    if (dl.includes("template")) return true;
+  }
+
+  if (baseLower.includes("template")) return true;
+  return false;
+}
+
+/**
+ * Normalizes 0-based stage indices when stage 00 is encountered:
+ * - If stage 0 AND stage >= 1 both exist (e.g. `obj/00` template alongside `01..N` aligners),
+ *   extracts stage 0 as the template entry and preserves `1..N` as the aligner stages.
+ * - Otherwise, if only standalone stage 0 exists, remaps it to stage 1.
+ */
+export function normalizeZeroBasedStages(stagesMap: Map<number, ArchStageFiles>): ArchStageFiles | null {
+  if (!stagesMap.has(0)) return null;
+
+  const keys = Array.from(stagesMap.keys()).sort((a, b) => a - b);
+  if (keys.length === 1 && keys[0] === 0) {
+    const entry = stagesMap.get(0)!;
+    stagesMap.delete(0);
+    stagesMap.set(1, entry);
+    return null;
+  }
+
+  const hasPositiveStage = keys.some((k) => k >= 1);
+  if (hasPositiveStage) {
+    const templateEntry = stagesMap.get(0) || null;
+    stagesMap.delete(0);
+    return templateEntry;
+  }
+
+  const entries = Array.from(stagesMap.entries()).sort((a, b) => b[0] - a[0]);
+  stagesMap.clear();
+  for (const [k, v] of entries) {
+    stagesMap.set(k + 1, v);
+  }
+  return null;
+}
+
+function appendArchComponent(entry: ArchStageFiles, rawName: string, content: Uint8Array): void {
+  const baseName = rawName.split("/").pop()!.toLowerCase();
+  if (baseName === "gum.obj" || baseName.includes("gingiva")) {
+    entry.gum = content;
+  } else if (baseName.startsWith("tooth") || baseName.includes("teeth")) {
+    entry.teeth.push(content);
+  } else if (baseName.startsWith("attachment")) {
+    entry.attachments = entry.attachments || [];
+    entry.attachments.push(content);
+  } else if (baseName.startsWith("label")) {
+    entry.labels = entry.labels || [];
+    entry.labels.push(content);
+  } else {
+    entry.combined = content;
+  }
+}
+
+async function withRequestTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Timeout after ${Math.round(timeoutMs / 1000)}s while ${label}`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -811,6 +890,8 @@ export async function processDentalZipInBrowser(
 
     const upperStages = new Map<number, ArchStageFiles>();
     const lowerStages = new Map<number, ArchStageFiles>();
+    let upperTemplateEntry: ArchStageFiles | null = null;
+    let lowerTemplateEntry: ArchStageFiles | null = null;
 
     // ── 1. Process Upper Arch ZIP if provided ─────────────────────────────────
     if (upperFile) {
@@ -823,28 +904,21 @@ export async function processDentalZipInBrowser(
         const lowerName = rawName.toLowerCase();
         if (!lowerName.endsWith(".obj") && !lowerName.endsWith(".stl")) continue;
 
+        if (isTemplateArchivePath(rawName)) {
+          if (!upperTemplateEntry) {
+            upperTemplateEntry = { teeth: [], attachments: [], labels: [] };
+          }
+          appendArchComponent(upperTemplateEntry, rawName, content);
+          continue;
+        }
+
         const stageNum = parseStageFromPath(rawName);
         if (stageNum === null) continue;
 
         if (!upperStages.has(stageNum)) {
           upperStages.set(stageNum, { teeth: [], attachments: [], labels: [] });
         }
-        const entry = upperStages.get(stageNum)!;
-        const baseName = rawName.split("/").pop()!.toLowerCase();
-
-        if (baseName === "gum.obj" || baseName.includes("gingiva")) {
-          entry.gum = content;
-        } else if (baseName.startsWith("tooth") || baseName.includes("teeth")) {
-          entry.teeth.push(content);
-        } else if (baseName.startsWith("attachment")) {
-          entry.attachments = entry.attachments || [];
-          entry.attachments.push(content);
-        } else if (baseName.startsWith("label")) {
-          entry.labels = entry.labels || [];
-          entry.labels.push(content);
-        } else {
-          entry.combined = content;
-        }
+        appendArchComponent(upperStages.get(stageNum)!, rawName, content);
       }
 
       // Fallback for unnumbered solid models or single-mesh upper archives (e.g. "Upper.stl")
@@ -863,12 +937,7 @@ export async function processDentalZipInBrowser(
         if (hasComponents) {
           const entry: ArchStageFiles = { teeth: [], attachments: [], labels: [] };
           for (const [rawName, content] of meshEntries) {
-            const baseName = rawName.split("/").pop()!.toLowerCase();
-            if (baseName === "gum.obj" || baseName.includes("gingiva")) entry.gum = content;
-            else if (baseName.startsWith("tooth")) entry.teeth.push(content);
-            else if (baseName.startsWith("attachment")) { entry.attachments = entry.attachments || []; entry.attachments.push(content); }
-            else if (baseName.startsWith("label")) { entry.labels = entry.labels || []; entry.labels.push(content); }
-            else entry.combined = content;
+            appendArchComponent(entry, rawName, content);
           }
           upperStages.set(1, entry);
         } else if (meshEntries.length > 0) {
@@ -878,7 +947,10 @@ export async function processDentalZipInBrowser(
         }
       }
 
-      normalizeZeroBasedStages(upperStages);
+      const zeroUpperTemplate = normalizeZeroBasedStages(upperStages);
+      if (zeroUpperTemplate && !upperTemplateEntry) {
+        upperTemplateEntry = zeroUpperTemplate;
+      }
     }
 
     // ── 2. Process Lower Arch ZIP if provided ─────────────────────────────────
@@ -892,28 +964,21 @@ export async function processDentalZipInBrowser(
         const lowerName = rawName.toLowerCase();
         if (!lowerName.endsWith(".obj") && !lowerName.endsWith(".stl")) continue;
 
+        if (isTemplateArchivePath(rawName)) {
+          if (!lowerTemplateEntry) {
+            lowerTemplateEntry = { teeth: [], attachments: [], labels: [] };
+          }
+          appendArchComponent(lowerTemplateEntry, rawName, content);
+          continue;
+        }
+
         const stageNum = parseStageFromPath(rawName);
         if (stageNum === null) continue;
 
         if (!lowerStages.has(stageNum)) {
           lowerStages.set(stageNum, { teeth: [], attachments: [], labels: [] });
         }
-        const entry = lowerStages.get(stageNum)!;
-        const baseName = rawName.split("/").pop()!.toLowerCase();
-
-        if (baseName === "gum.obj" || baseName.includes("gingiva")) {
-          entry.gum = content;
-        } else if (baseName.startsWith("tooth") || baseName.includes("teeth")) {
-          entry.teeth.push(content);
-        } else if (baseName.startsWith("attachment")) {
-          entry.attachments = entry.attachments || [];
-          entry.attachments.push(content);
-        } else if (baseName.startsWith("label")) {
-          entry.labels = entry.labels || [];
-          entry.labels.push(content);
-        } else {
-          entry.combined = content;
-        }
+        appendArchComponent(lowerStages.get(stageNum)!, rawName, content);
       }
 
       // Fallback for unnumbered solid models or single-mesh lower archives (e.g. "Shyama LOWER.stl")
@@ -932,12 +997,7 @@ export async function processDentalZipInBrowser(
         if (hasComponents) {
           const entry: ArchStageFiles = { teeth: [], attachments: [], labels: [] };
           for (const [rawName, content] of meshEntries) {
-            const baseName = rawName.split("/").pop()!.toLowerCase();
-            if (baseName === "gum.obj" || baseName.includes("gingiva")) entry.gum = content;
-            else if (baseName.startsWith("tooth")) entry.teeth.push(content);
-            else if (baseName.startsWith("attachment")) { entry.attachments = entry.attachments || []; entry.attachments.push(content); }
-            else if (baseName.startsWith("label")) { entry.labels = entry.labels || []; entry.labels.push(content); }
-            else entry.combined = content;
+            appendArchComponent(entry, rawName, content);
           }
           lowerStages.set(1, entry);
         } else if (meshEntries.length > 0) {
@@ -947,7 +1007,10 @@ export async function processDentalZipInBrowser(
         }
       }
 
-      normalizeZeroBasedStages(lowerStages);
+      const zeroLowerTemplate = normalizeZeroBasedStages(lowerStages);
+      if (zeroLowerTemplate && !lowerTemplateEntry) {
+        lowerTemplateEntry = zeroLowerTemplate;
+      }
     }
 
     // ── 3. Fallback: Process single combined ZIP if provided ──────────────────
@@ -1003,6 +1066,17 @@ export async function processDentalZipInBrowser(
           else continue;
         }
 
+        if (isTemplateArchivePath(rawName)) {
+          if (isUpper) {
+            if (!upperTemplateEntry) upperTemplateEntry = { teeth: [], attachments: [], labels: [] };
+            appendArchComponent(upperTemplateEntry, rawName, content);
+          } else {
+            if (!lowerTemplateEntry) lowerTemplateEntry = { teeth: [], attachments: [], labels: [] };
+            appendArchComponent(lowerTemplateEntry, rawName, content);
+          }
+          continue;
+        }
+
         const stageNum = parseStageFromPath(rawName);
         if (stageNum === null) continue;
 
@@ -1010,22 +1084,7 @@ export async function processDentalZipInBrowser(
         if (!targetMap.has(stageNum)) {
           targetMap.set(stageNum, { teeth: [], attachments: [], labels: [] });
         }
-        const entry = targetMap.get(stageNum)!;
-        const baseName = rawName.split("/").pop()!.toLowerCase();
-
-        if (baseName === "gum.obj" || baseName.includes("gingiva")) {
-          entry.gum = content;
-        } else if (baseName.startsWith("tooth") || baseName.includes("teeth")) {
-          entry.teeth.push(content);
-        } else if (baseName.startsWith("attachment")) {
-          entry.attachments = entry.attachments || [];
-          entry.attachments.push(content);
-        } else if (baseName.startsWith("label")) {
-          entry.labels = entry.labels || [];
-          entry.labels.push(content);
-        } else {
-          entry.combined = content;
-        }
+        appendArchComponent(targetMap.get(stageNum)!, rawName, content);
       }
 
       if (upperStages.size === 0 && lowerStages.size === 0) {
@@ -1041,8 +1100,10 @@ export async function processDentalZipInBrowser(
         }
       }
 
-      normalizeZeroBasedStages(upperStages);
-      normalizeZeroBasedStages(lowerStages);
+      const zeroUpperT = normalizeZeroBasedStages(upperStages);
+      if (zeroUpperT && !upperTemplateEntry) upperTemplateEntry = zeroUpperT;
+      const zeroLowerT = normalizeZeroBasedStages(lowerStages);
+      if (zeroLowerT && !lowerTemplateEntry) lowerTemplateEntry = zeroLowerT;
     }
 
     // In edit mode: preserve models from the arch that was NOT re-uploaded,
@@ -1178,11 +1239,42 @@ export async function processDentalZipInBrowser(
     const isUnequal = hasUpper && hasLower && upperCount > 0 && lowerCount > 0 && upperCount !== lowerCount;
     const totalAligners = upperCount + lowerCount;
 
+    const noteCounts = doctorNotes?.aligner_counts;
+    const detectedUpperTemplates = upperTemplateEntry ? 1 : 0;
+    const detectedLowerTemplates = lowerTemplateEntry ? 1 : 0;
+    const isRefinementFlag = Boolean(doctorNotes?.is_refinement);
+
+    let upperTemplates = noteCounts?.upper_templates as number | undefined;
+    let lowerTemplates = noteCounts?.lower_templates as number | undefined;
+    let templateCount = noteCounts?.templates as number | undefined;
+
+    if (templateCount == null) {
+      if (detectedUpperTemplates > 0 || detectedLowerTemplates > 0) {
+        upperTemplates = detectedUpperTemplates;
+        lowerTemplates = detectedLowerTemplates;
+        templateCount = detectedUpperTemplates + detectedLowerTemplates;
+      } else if (isRefinementFlag) {
+        upperTemplates = 0;
+        lowerTemplates = 0;
+        templateCount = 0;
+      } else {
+        upperTemplates = hasUpper ? 1 : 0;
+        lowerTemplates = hasLower ? 1 : 0;
+        templateCount = upperTemplates + lowerTemplates;
+      }
+    } else {
+      upperTemplates = upperTemplates ?? (hasUpper ? Math.min(1, templateCount) : 0);
+      lowerTemplates = lowerTemplates ?? (hasLower ? Math.max(0, templateCount - upperTemplates) : 0);
+    }
+
     const alignerCountsObj = {
       upper: upperCount,
       lower: lowerCount,
       total: totalAligners,
       is_unequal: isUnequal,
+      templates: templateCount,
+      upper_templates: upperTemplates,
+      lower_templates: lowerTemplates,
     };
 
     const archDescription =
@@ -1381,9 +1473,8 @@ export async function processDentalZipInBrowser(
     const totalSteps = Math.max(1, (upperStages.size + lowerStages.size));
 
     // ── 3. High-Speed Pipelined Conversion & Streaming Cloud Upload Pool ─────
-    // As each stage is converted into a GLB Blob, it is immediately streamed to
-    // Supabase storage in the background across 6 parallel upload workers, cutting
-    // upload wait time by ~50% compared to sequential 2-phase conversion.
+    // Uses 3 concurrent uploads with per-attempt timeouts & backoff retries so slow
+    // or congested laptop Wi-Fi / hotspot connections never hang indefinitely at ~61%.
     interface StageUploadTask {
       stageNum: number;
       arch: "Upper" | "Lower";
@@ -1392,12 +1483,58 @@ export async function processDentalZipInBrowser(
       blob: Blob;
     }
 
-    const MAX_CONCURRENT_UPLOADS = 6;
+    const MAX_CONCURRENT_UPLOADS = 3;
+    const MAX_QUEUED_BLOBS = 6;
+    const UPLOAD_ATTEMPT_TIMEOUT_MS = 45000;
+    const MAX_UPLOAD_ATTEMPTS = 6;
     const uploadQueue: StageUploadTask[] = [];
     let conversionDone = false;
     let completedUploads = 0;
     let uploadError: Error | null = null;
     let waitingResolvers: (() => void)[] = [];
+    let maxReportedPct = 25;
+    let maxActiveUploads = MAX_CONCURRENT_UPLOADS;
+    let activeUploads = 0;
+    let inSerialFallback = false;
+
+    const isTransientNetworkError = (msg?: string): boolean => {
+      if (!msg) return true;
+      const lower = msg.toLowerCase();
+      return (
+        lower.includes("failed to fetch") ||
+        lower.includes("load failed") ||
+        lower.includes("network") ||
+        lower.includes("timed out") ||
+        lower.includes("timeout") ||
+        lower.includes("aborted") ||
+        lower.includes("econnreset") ||
+        lower.includes("err_connection") ||
+        lower.includes("502") ||
+        lower.includes("503") ||
+        lower.includes("504") ||
+        lower.includes("429")
+      );
+    };
+
+    const waitForOnlineIfOffline = async (): Promise<void> => {
+      if (typeof navigator === "undefined" || navigator.onLine !== false) return;
+      if (typeof window === "undefined") return;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          window.removeEventListener("online", done);
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, 20000);
+        window.addEventListener("online", done, { once: true });
+      });
+    };
+
+    const reportMonotonicProgress = (msg: string, pct: number): void => {
+      const clamped = Math.max(maxReportedPct, Math.min(99, pct));
+      maxReportedPct = clamped;
+      onProgress(msg, clamped);
+    };
 
     function notifyUploadWorkers(): void {
       const resolvers = waitingResolvers;
@@ -1410,6 +1547,14 @@ export async function processDentalZipInBrowser(
     const uploadWorker = async () => {
       while (true) {
         if (signal?.aborted || uploadError) break;
+
+        if (activeUploads >= maxActiveUploads) {
+          await new Promise<void>((resolve) => {
+            waitingResolvers.push(resolve);
+          });
+          if (signal?.aborted) break;
+          continue;
+        }
 
         let task: StageUploadTask | undefined;
         if (uploadQueue.length > 0) {
@@ -1426,23 +1571,57 @@ export async function processDentalZipInBrowser(
 
         if (!task || signal?.aborted) continue;
 
+        activeUploads++;
         let uploadSucceeded = false;
         let lastUploadError: { message?: string } | null = null;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          if (signal?.aborted) break;
-          const { error: uploadErr } = await supabase.storage
-            .from("treatment-models")
-            .upload(task.storagePath, task.blob, {
-              contentType: "model/gltf-binary",
-              cacheControl: "3600, must-revalidate",
-              upsert: true,
-            });
-          if (!uploadErr) {
-            uploadSucceeded = true;
-            break;
+        try {
+          for (let attempt = 0; attempt < MAX_UPLOAD_ATTEMPTS; attempt++) {
+            if (signal?.aborted) break;
+            if (attempt > 0) {
+              await waitForOnlineIfOffline();
+              if (signal?.aborted) break;
+            }
+            try {
+              const { error: uploadErr } = await withRequestTimeout(
+                supabase.storage
+                  .from("treatment-models")
+                  .upload(task.storagePath, task.blob, {
+                    contentType: "model/gltf-binary",
+                    cacheControl: "3600, must-revalidate",
+                    upsert: true,
+                  }),
+                UPLOAD_ATTEMPT_TIMEOUT_MS,
+                `uploading ${task.filename}`,
+              );
+              if (!uploadErr) {
+                uploadSucceeded = true;
+                break;
+              }
+              lastUploadError = uploadErr;
+            } catch (attemptErr: any) {
+              lastUploadError = {
+                message: attemptErr instanceof Error ? attemptErr.message : String(attemptErr),
+              };
+            }
+
+            if (isTransientNetworkError(lastUploadError?.message)) {
+              if (maxActiveUploads > 1) {
+                maxActiveUploads = 1;
+                inSerialFallback = true;
+              }
+              reportMonotonicProgress(
+                `Network hiccup on ${task.arch} stage ${task.stageNum} — retrying 1-by-1 (${attempt + 1}/${MAX_UPLOAD_ATTEMPTS})...`,
+                maxReportedPct,
+              );
+            }
+
+            const backoffMs =
+              Math.min(10000, 750 * Math.pow(2, attempt)) + Math.floor(Math.random() * 350);
+            await new Promise((resolve) => setTimeout(resolve, backoffMs));
           }
-          lastUploadError = uploadErr;
-          await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+        } finally {
+          activeUploads = Math.max(0, activeUploads - 1);
+          notifyUploadWorkers();
         }
 
         if (signal?.aborted) break;
@@ -1457,9 +1636,11 @@ export async function processDentalZipInBrowser(
 
         completedUploads++;
         const targetTotal = Math.max(1, actualTasksEnqueued || totalSteps);
-        const progressPct = 25 + Math.round((completedUploads / targetTotal) * 68);
-        onProgress(
-          `Optimizing & streaming 3D models (${completedUploads}/${targetTotal} ready)...`,
+        const progressPct = 25 + Math.round((completedUploads / targetTotal) * 69);
+        reportMonotonicProgress(
+          inSerialFallback
+            ? `Uploading 3D models safely 1-by-1 (${completedUploads}/${targetTotal} complete)...`
+            : `Uploading 3D models (${completedUploads}/${targetTotal} complete)...`,
           Math.min(94, progressPct),
         );
       }
@@ -1492,7 +1673,7 @@ export async function processDentalZipInBrowser(
         }
 
         const convPercent = 25 + Math.round((completedSteps / totalSteps) * 35);
-        onProgress(`Processing Stage ${stageNum} ${arch} arch...`, Math.min(85, convPercent));
+        reportMonotonicProgress(`Processing Stage ${stageNum} ${arch} arch...`, Math.min(85, convPercent));
 
         const jawGeoms: THREE.BufferGeometry[] = [];
         const toothGeoms: THREE.BufferGeometry[] = [];
@@ -1671,6 +1852,11 @@ export async function processDentalZipInBrowser(
         const filename = `${cleanPatientName} ${arch} jaw - ${pad} - Model.glb`;
         const storagePath = `${caseId}/${filename}`;
 
+        // Backpressure guard: prevent laptop browsers from queuing too many large blobs concurrently
+        while (uploadQueue.length >= MAX_QUEUED_BLOBS && !signal?.aborted && !uploadError) {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+
         // Stream immediately into the background upload queue
         actualTasksEnqueued++;
         uploadQueue.push({
@@ -1796,13 +1982,36 @@ export async function processDentalZipInBrowser(
       type: "application/json",
     });
 
-    await supabase.storage
-      .from("treatment-models")
-      .upload(`${caseId}/manifest.json`, manifestBlob, {
-        contentType: "application/json",
-        cacheControl: "0",
-        upsert: true,
-      });
+    let manifestUploaded = false;
+    let lastManifestError: string | undefined;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (signal?.aborted) throw new DOMException("Upload cancelled by user", "AbortError");
+      if (attempt > 0) await waitForOnlineIfOffline();
+      try {
+        const { error: manifestErr } = await withRequestTimeout(
+          supabase.storage
+            .from("treatment-models")
+            .upload(`${caseId}/manifest.json`, manifestBlob, {
+              contentType: "application/json",
+              cacheControl: "0",
+              upsert: true,
+            }),
+          25000,
+          "uploading case manifest.json",
+        );
+        if (!manifestErr) {
+          manifestUploaded = true;
+          break;
+        }
+        lastManifestError = manifestErr.message;
+      } catch (err: any) {
+        lastManifestError = err instanceof Error ? err.message : String(err);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 750 * Math.pow(2, attempt)));
+    }
+    if (!manifestUploaded) {
+      throw new Error(`Failed uploading case manifest.json: ${lastManifestError || "Storage error"}`);
+    }
 
     onProgress("Treatment case uploaded and ready!", 100);
     return {
@@ -1813,6 +2022,9 @@ export async function processDentalZipInBrowser(
       upperStages: upperCount,
       lowerStages: lowerCount,
       totalAligners,
+      templateCount,
+      upperTemplates,
+      lowerTemplates,
       isUnequal,
       archType,
       hasUpper,
@@ -1840,6 +2052,8 @@ export interface DentalZipMetadata {
   totalStages: number;
   hasUpper: boolean;
   hasLower: boolean;
+  templateCount: number;
+  hasDetectedTemplates: boolean;
   summary: string;
 }
 
@@ -1939,6 +2153,36 @@ export async function extractDentalZipMetadata(
     let hasUpper = explicitArch === "upper";
     let hasLower = explicitArch === "lower";
     const stages = new Set<number>();
+    let hasUpperTemplate = false;
+    let hasLowerTemplate = false;
+    let hasGenericTemplate = false;
+
+    const recordArchivePath = (pathKey: string) => {
+      const pk = pathKey.toLowerCase();
+      if (isTemplateArchivePath(pathKey)) {
+        if (pk.includes("upper") || pk.includes("maxill") || explicitArch === "upper") {
+          hasUpperTemplate = true;
+        } else if (pk.includes("lower") || pk.includes("mandib") || explicitArch === "lower") {
+          hasLowerTemplate = true;
+        } else {
+          hasGenericTemplate = true;
+        }
+        return;
+      }
+      const stageNum = parseStageFromPath(pathKey);
+      if (stageNum !== null) {
+        stages.add(stageNum);
+        if (stageNum === 0) {
+          if (pk.includes("upper") || pk.includes("maxill") || explicitArch === "upper") {
+            hasUpperTemplate = true;
+          } else if (pk.includes("lower") || pk.includes("mandib") || explicitArch === "lower") {
+            hasLowerTemplate = true;
+          } else {
+            hasGenericTemplate = true;
+          }
+        }
+      }
+    };
 
     // 1. Primary Priority: Check the actual file name dropped by the user (e.g. "Niya_Upper.zip" -> "Niya")
     const outerClean = cleanPatientNameFromFilename(file.name);
@@ -1946,7 +2190,7 @@ export async function extractDentalZipMetadata(
       detectedName = outerClean;
     }
 
-    // 2. Scan entry keys to detect stages, arch types, and inner archives
+    // 2. Scan entry keys to detect stages, arch types, templates, and inner archives
     for (const rawKey of entryKeys) {
       const k = rawKey.replace(/\\/g, "/");
       const lk = k.toLowerCase();
@@ -1968,17 +2212,35 @@ export async function extractDentalZipMetadata(
           const innerEntries = fflate.unzipSync(rawEntry);
           for (const rawIk of Object.keys(innerEntries)) {
             const ik = rawIk.replace(/\\/g, "/");
-            const stageNum = parseStageFromPath(ik);
-            if (stageNum !== null) stages.add(stageNum === 0 ? 1 : stageNum);
+            recordArchivePath(ik);
           }
         } catch {
           // ignore inner zip parse errors
         }
       } else {
-        const stageNum = parseStageFromPath(k);
-        if (stageNum !== null) stages.add(stageNum === 0 ? 1 : stageNum);
+        recordArchivePath(k);
       }
     }
+
+    // Normalize 00 template out of treatment stages when >= 1 stages exist
+    const hasPositiveStage = Array.from(stages).some((n) => n >= 1);
+    if (stages.has(0)) {
+      if (hasPositiveStage) {
+        stages.delete(0);
+      } else {
+        stages.delete(0);
+        stages.add(1);
+        hasUpperTemplate = false;
+        hasLowerTemplate = false;
+        hasGenericTemplate = false;
+      }
+    }
+
+    const templateCount =
+      (hasUpperTemplate ? 1 : 0) +
+      (hasLowerTemplate ? 1 : 0) +
+      (!hasUpperTemplate && !hasLowerTemplate && hasGenericTemplate ? 1 : 0);
+    const hasDetectedTemplates = templateCount > 0;
 
     // 3. Secondary Fallback: Only check top-level folder names if outer file name was generic (e.g. "upper.zip")
     // Filters out CAD folders like "00 Segmented", "01 Segmented", "Stage 00", "Models", etc.
@@ -2057,7 +2319,9 @@ export async function extractDentalZipMetadata(
       totalStages,
       hasUpper,
       hasLower,
-      summary: `${totalStages} Stages · ${archLabel}`,
+      templateCount,
+      hasDetectedTemplates,
+      summary: `${totalStages} Stages${templateCount > 0 ? ` + ${templateCount} Template${templateCount > 1 ? "s" : ""}` : ""} · ${archLabel}`,
     };
   } catch (err) {
     console.warn("Could not extract zip metadata:", err);
@@ -2067,6 +2331,8 @@ export async function extractDentalZipMetadata(
       totalStages: 1,
       hasUpper: explicitArch === "upper",
       hasLower: explicitArch === "lower",
+      templateCount: 0,
+      hasDetectedTemplates: false,
       summary: "1 Stage",
     };
   }

@@ -834,9 +834,125 @@ export function detectMeshContacts(
     const midJointX = 0.5 * (pBx + pLx);
     const midJointZ = 0.5 * (pBz + pLz);
 
-    // Contact Y placed at anatomical occlusal/incisal third below local saddle crest
-    const localCrestY = signY * hCrestFine[e.k]!;
-    const apexY = isUpper ? (localCrestY + e.dropMm) : (localCrestY - e.dropMm);
+    // Measure local interdental gap & adjacent crown/papilla heights dynamically
+    // so open diastemas never bury apexY below the gingival papilla crest.
+    const leftToothPtsU: number[] = [];
+    const leftToothPtsH: number[] = [];
+    const rightToothPtsU: number[] = [];
+    const rightToothPtsH: number[] = [];
+    const localGumHs: number[] = [];
+
+    for (let i = 0; i < nPts; i++) {
+      const dx = vx[i]! - midJointX;
+      if (dx > 6.5 || dx < -6.5) continue;
+      const dz = vz[i]! - midJointZ;
+      if (dz > 6.5 || dz < -6.5) continue;
+      const u = dx * jointTx + dz * jointTz;
+      if (u > 4.2 || u < -4.2) continue;
+      const d = dx * axisBx + dz * axisBz;
+      if (d > 5.8 || d < -5.8) continue;
+
+      const h = vh[i]!;
+      if (useToothMask && vIsTooth[i] === 0) {
+        if (Math.abs(u) <= 1.0 && Math.abs(d) <= 4.2) {
+          localGumHs.push(h);
+        }
+      } else {
+        if (u < -0.05) {
+          leftToothPtsU.push(u);
+          leftToothPtsH.push(h);
+        } else if (u > 0.05) {
+          rightToothPtsU.push(u);
+          rightToothPtsH.push(h);
+        }
+      }
+    }
+
+    const localCrestH = hCrestFine[e.k]!;
+    let apexH = localCrestH - e.dropMm;
+    let measuredClearanceMm = 0.35;
+
+    if (leftToothPtsH.length >= 6 && rightToothPtsH.length >= 6) {
+      const hTopL = percentileFromArray(leftToothPtsH, 0.98);
+      const hTopR = percentileFromArray(rightToothPtsH, 0.98);
+      const shorterTopH = Math.min(hTopL, hTopR);
+      const gumCrestH =
+        localGumHs.length >= 4
+          ? percentileFromArray(localGumHs, 0.95)
+          : Math.min(localCrestH, shorterTopH - 2.6);
+
+      // Single-pass O(N) minimum tooth-to-tooth clearance across exposed mid-crown slices
+      let minGapMm = Infinity;
+      const sliceH0 = gumCrestH + 0.25;
+      const sliceH1 = shorterTopH - 0.45;
+      const sliceSpan = sliceH1 - sliceH0;
+      if (sliceSpan > 0.25) {
+        const nGapBins = 14;
+        const binMaxUL = new Float64Array(nGapBins).fill(-Infinity);
+        const binMinUR = new Float64Array(nGapBins).fill(Infinity);
+        const invSpan = nGapBins / sliceSpan;
+        for (let i = 0; i < leftToothPtsH.length; i++) {
+          const hv = leftToothPtsH[i]!;
+          if (hv < sliceH0 || hv > sliceH1) continue;
+          const bi = Math.min(nGapBins - 1, Math.max(0, Math.floor((hv - sliceH0) * invSpan)));
+          const uv = leftToothPtsU[i]!;
+          if (uv > binMaxUL[bi]!) binMaxUL[bi] = uv;
+        }
+        for (let i = 0; i < rightToothPtsH.length; i++) {
+          const hv = rightToothPtsH[i]!;
+          if (hv < sliceH0 || hv > sliceH1) continue;
+          const bi = Math.min(nGapBins - 1, Math.max(0, Math.floor((hv - sliceH0) * invSpan)));
+          const uv = rightToothPtsU[i]!;
+          if (uv < binMinUR[bi]!) binMinUR[bi] = uv;
+        }
+        for (let bi = 0; bi < nGapBins; bi++) {
+          if (binMaxUL[bi]! > -Infinity && binMinUR[bi]! < Infinity) {
+            const g = Math.max(0.0, binMinUR[bi]! - binMaxUL[bi]! - 0.10);
+            if (g < minGapMm) minGapMm = g;
+          }
+        }
+      }
+
+      if (Number.isFinite(minGapMm)) {
+        measuredClearanceMm = parseFloat(Math.max(0.15, Math.min(3.8, minGapMm)).toFixed(2));
+      }
+
+      const exposedH = Math.max(0.0, shorterTopH - gumCrestH);
+      const maxSafeH = shorterTopH - (e.isAnterior ? 1.55 : 1.50);
+
+      if (Number.isFinite(minGapMm) && minGapMm >= 0.42 && exposedH >= 1.0) {
+        // Genuine open gap / diastema: place contact at ~48-50% of exposed interdental crown
+        // (proximal height-of-contour / marginal ridge level), never buried in gums and
+        // never intruding onto cusp tips or incisal edges.
+        const minSafeH = gumCrestH + Math.min(1.10, exposedH * 0.35);
+        const halfExposedH = gumCrestH + exposedH * 0.48;
+        const openTargetH = Math.min(maxSafeH, Math.max(minSafeH, halfExposedH));
+        if (openTargetH > apexH) {
+          apexH = openTargetH;
+        }
+      } else if (useToothMask && localGumHs.length >= 4 && exposedH >= 1.2) {
+        // Closed contact: keep interproximal wax conservatively in the gingival embrasure
+        // (especially on thin lower incisors where aligners must grip the incisal 65-70% of the crown).
+        if (e.isAnterior) {
+          const closedAntCap = Math.min(
+            shorterTopH - (isUpper ? 1.90 : 2.15),
+            gumCrestH + exposedH * (isUpper ? 0.40 : 0.35),
+          );
+          if (apexH > closedAntCap) {
+            apexH = closedAntCap;
+          }
+        }
+        // If narrow saddle slice dipped below the papilla crest, lift gently above gumline.
+        if (apexH < gumCrestH + 0.38) {
+          const liftedClosedH = Math.min(maxSafeH, gumCrestH + Math.min(1.05, exposedH * 0.32));
+          if (liftedClosedH > apexH) {
+            apexH = liftedClosedH;
+          }
+        }
+      }
+    }
+
+    const apexY = signY * apexH;
     const papillaDrop = e.isAnterior ? 2.2 : 1.8;
     const baseY = isUpper ? (apexY + papillaDrop) : (apexY - papillaDrop);
 
@@ -864,7 +980,7 @@ export function detectMeshContacts(
         0,
         parseFloat(jointTz.toFixed(4)),
       ],
-      clearanceMm: 0.35,
+      clearanceMm: measuredClearanceMm,
       spanMm: parseFloat((e.isAnterior ? 6.5 : 8.5).toFixed(1)),
       apexY: parseFloat(apexY.toFixed(2)),
       baseY: parseFloat(baseY.toFixed(2)),

@@ -72,6 +72,8 @@ export interface WaxWedgeOptions {
   baseGeometry?: BufferGeometry;
   /** True when contact position was manually dragged/overridden by the clinician. */
   isUserTuned?: boolean;
+  /** Skip redundant local gap snapping when caller already aligned the contact corridor. */
+  skipGapSnap?: boolean;
 }
 
 /**
@@ -233,6 +235,348 @@ function percentileSorted(sorted: Float64Array, p: number): number {
   return sorted[lo]! * (1 - frac) + sorted[hi]! * frac;
 }
 
+/** Result of snapping a contact point into the cleanest unobstructed local interdental corridor. */
+export interface SnappedGapResult {
+  readonly position: [number, number, number];
+  readonly normal: [number, number, number];
+  readonly isOpenGap: boolean;
+  readonly gapWidthMm: number;
+  readonly snapped: boolean;
+}
+
+/**
+ * Dynamically aligns a contact point (auto-detected, dragged, or custom-placed) to the
+ * cleanest unobstructed interdental slit between its two neighboring teeth.
+ *
+ * - Immune to asymmetric palatal/lingual gum bumps that can twist the contact axis.
+ * - Automatically centers (X, Z) midway between the two proximal tooth walls.
+ * - Optionally lifts Y to the anatomical mid-crown / embrasure target when dropped on gums.
+ */
+export function snapContactToLocalGap(
+  point: readonly [number, number, number],
+  hintNormal: readonly [number, number, number] | undefined,
+  meshCtx: ConformalMeshContext,
+  options?: {
+    readonly isCustomOrDragged?: boolean;
+    readonly snapYIfBuried?: boolean;
+    readonly isAnterior?: boolean;
+    readonly maxHorizontalNudgeMm?: number;
+  },
+): SnappedGapResult {
+  const isUpper = meshCtx.isUpper;
+  const signY = isUpper ? -1.0 : 1.0;
+  const [cx, cy, cz] = point;
+
+  const fallbackNormal: [number, number, number] =
+    hintNormal && Math.hypot(hintNormal[0], hintNormal[2]) > 1e-4
+      ? [
+          hintNormal[0] / Math.hypot(hintNormal[0], hintNormal[2]),
+          0,
+          hintNormal[2] / Math.hypot(hintNormal[0], hintNormal[2]),
+        ]
+      : [1, 0, 0];
+
+  const searchRad = 6.2;
+  const spanX = Math.max(1.0, meshCtx.maxX - meshCtx.minX);
+  const spanZ = Math.max(1.0, meshCtx.maxZ - meshCtx.minZ);
+  const gx0 = Math.max(0, Math.floor(((cx - searchRad - meshCtx.minX) / spanX) * meshCtx.gridCols));
+  const gx1 = Math.min(meshCtx.gridCols - 1, Math.floor(((cx + searchRad - meshCtx.minX) / spanX) * meshCtx.gridCols));
+  const gz0 = Math.max(0, Math.floor(((cz - searchRad - meshCtx.minZ) / spanZ) * meshCtx.gridRows));
+  const gz1 = Math.min(meshCtx.gridRows - 1, Math.floor(((cz + searchRad - meshCtx.minZ) / spanZ) * meshCtx.gridRows));
+
+  const triCoords = meshCtx.triCoords;
+  const triIsGum = meshCtx.triIsGum;
+  const hasGum = Boolean(triIsGum);
+  const searchRadSq = searchRad * searchRad;
+  // Adaptive triangle stride on ultra-dense meshes keeps bucket collection <0.2ms
+  const triStep = meshCtx.triCount > 80_000 ? Math.max(1, Math.floor(meshCtx.triCount / 60_000)) : 1;
+
+  const tX: number[] = [];
+  const tH: number[] = [];
+  const tZ: number[] = [];
+  const gH: number[] = [];
+
+  for (let gz = gz0; gz <= gz1; gz++) {
+    for (let gx = gx0; gx <= gx1; gx++) {
+      const bucket = meshCtx.buckets[gz * meshCtx.gridCols + gx]!;
+      for (let bi = 0; bi < bucket.length; bi += triStep) {
+        const triIdx = bucket[bi]!;
+        const base = triIdx * 9;
+        const px = triCoords[base]!;
+        const py = triCoords[base + 1]!;
+        const pz = triCoords[base + 2]!;
+        const dx = px - cx;
+        const dz = pz - cz;
+        const dSq = dx * dx + dz * dz;
+        if (dSq > searchRadSq) continue;
+        const ph = signY * py;
+        if (hasGum && triIsGum![triIdx] === 1) {
+          if (dSq <= 2.4 * 2.4) gH.push(ph);
+        } else {
+          tX.push(px);
+          tH.push(ph);
+          tZ.push(pz);
+        }
+      }
+    }
+  }
+
+  if (tX.length < 24) {
+    return {
+      position: [cx, cy, cz],
+      normal: fallbackNormal,
+      isOpenGap: false,
+      gapWidthMm: 0,
+      snapped: false,
+    };
+  }
+
+  const sortedTH = Float64Array.from(tH).sort();
+  const crownTopH = percentileSorted(sortedTH, 0.98);
+  const gumCrestH =
+    gH.length >= 6
+      ? percentileSorted(Float64Array.from(gH).sort(), 0.92)
+      : crownTopH - 3.6;
+
+  // Baseline tangent from 2D PCA of local crown enamel vertices (immune to asymmetric gum bumps)
+  const pcaMinH = Math.max(gumCrestH + 0.05, crownTopH - 4.0);
+  let meanX = 0;
+  let meanZ = 0;
+  let nPca = 0;
+  for (let i = 0; i < tX.length; i++) {
+    if (tH[i]! >= pcaMinH) {
+      meanX += tX[i]!;
+      meanZ += tZ[i]!;
+      nPca++;
+    }
+  }
+
+  // Fallback radial tangent perpendicular to outward arch vector
+  let outX = cx - meshCtx.midX;
+  let outZ = cz - meshCtx.focalZ;
+  const outLen = Math.hypot(outX, outZ) || 1;
+  outX /= outLen;
+  outZ /= outLen;
+  let t0x = outZ;
+  let t0z = -outX;
+
+  if (nPca >= 16) {
+    meanX /= nPca;
+    meanZ /= nPca;
+    let cxx = 0, czz = 0, cxz = 0;
+    for (let i = 0; i < tX.length; i++) {
+      if (tH[i]! >= pcaMinH) {
+        const dx = tX[i]! - meanX;
+        const dz = tZ[i]! - meanZ;
+        cxx += dx * dx;
+        czz += dz * dz;
+        cxz += dx * dz;
+      }
+    }
+    const diff = cxx - czz;
+    const disc = Math.sqrt(diff * diff + 4 * cxz * cxz);
+    const l1 = 0.5 * (cxx + czz + disc);
+    const l2 = 0.5 * (cxx + czz - disc);
+    // Use PCA major axis when local tooth cluster is elongated along the arch
+    if (l1 > l2 * 1.22) {
+      let vx = cxz;
+      let vz = l1 - cxx;
+      if (Math.hypot(vx, vz) < 1e-6) {
+        vx = l1 - czz;
+        vz = cxz;
+      }
+      const vLen = Math.hypot(vx, vz) || 1;
+      t0x = vx / vLen;
+      t0z = vz / vLen;
+    }
+  }
+
+  // Keep consistent orientation with hintNormal when available and not a custom placeholder
+  const isCustomOrDragged = Boolean(options?.isCustomOrDragged);
+  if (hintNormal && !isCustomOrDragged && Math.hypot(hintNormal[0], hintNormal[2]) > 1e-4) {
+    if (t0x * fallbackNormal[0] + t0z * fallbackNormal[2] < 0) {
+      t0x = -t0x;
+      t0z = -t0z;
+    }
+  } else if (t0x * outZ - t0z * outX < 0) {
+    t0x = -t0x;
+    t0z = -t0z;
+  }
+
+  // Mid-crown band for clean gap-corridor projection (excludes gingival tissue and cusp tips)
+  const midLo = Math.min(crownTopH - 1.1, gumCrestH + 0.25);
+  const midHi = crownTopH - 0.50;
+  const midX: number[] = [];
+  const midZ: number[] = [];
+  for (let i = 0; i < tX.length; i++) {
+    const hv = tH[i]!;
+    if (hv >= midLo && hv <= midHi) {
+      midX.push(tX[i]! - cx);
+      midZ.push(tZ[i]! - cz);
+    }
+  }
+  if (midX.length < 16) {
+    for (let i = 0; i < tX.length; i++) {
+      if (tH[i]! >= crownTopH - 3.6) {
+        midX.push(tX[i]! - cx);
+        midZ.push(tZ[i]! - cz);
+      }
+    }
+  }
+
+  // Subsample dense meshes (>650 mid-crown vertices) so corridor snapping always runs in <0.4ms
+  // even on 300k+ triangle raw STLs while preserving sub-0.1mm gap precision.
+  const midStride = Math.max(1, Math.floor(midX.length / 650));
+  if (midStride > 1) {
+    let w = 0;
+    for (let i = 0; i < midX.length; i += midStride) {
+      midX[w] = midX[i]!;
+      midZ[w] = midZ[i]!;
+      w++;
+    }
+    midX.length = w;
+    midZ.length = w;
+  }
+
+  const nBins = 80; // [-4.0, +4.0] mm at 0.10 mm resolution
+  const binCount = new Int32Array(nBins);
+  const binMinD = new Float64Array(nBins);
+  const binMaxD = new Float64Array(nBins);
+
+  let bestOpenScore = -Infinity;
+  let bestOpenGapW = 0;
+  let bestOpenUMid = 0;
+  let bestOpenTx = t0x;
+  let bestOpenTz = t0z;
+
+  for (let deg = -24; deg <= 24; deg += 3) {
+    const rad = (deg * Math.PI) / 180;
+    const cA = Math.cos(rad);
+    const sA = Math.sin(rad);
+    const tx = t0x * cA - t0z * sA;
+    const tz = t0x * sA + t0z * cA;
+    let bx = -tz;
+    let bz = tx;
+    if (bx * outX + bz * outZ < 0) {
+      bx = -bx;
+      bz = -bz;
+    }
+
+    binCount.fill(0);
+    binMinD.fill(Infinity);
+    binMaxD.fill(-Infinity);
+
+    for (let i = 0; i < midX.length; i++) {
+      const dx = midX[i]!;
+      const dz = midZ[i]!;
+      const d = dx * bx + dz * bz;
+      if (d < -5.2 || d > 5.2) continue;
+      const u = dx * tx + dz * tz;
+      if (u < -4.0 || u >= 4.0) continue;
+      const bi = Math.floor((u + 4.0) * 10);
+      if (bi < 0 || bi >= nBins) continue;
+      binCount[bi] = binCount[bi]! + 1;
+      if (d < binMinD[bi]!) binMinD[bi] = d;
+      if (d > binMaxD[bi]!) binMaxD[bi] = d;
+    }
+
+    // 1. Scan for contiguous unobstructed empty slits flanked by enamel on both sides
+    let b = 0;
+    while (b < nBins) {
+      if (binCount[b]! > 0) {
+        b++;
+        continue;
+      }
+      const rStart = b;
+      while (b < nBins && binCount[b]! === 0) b++;
+      const rEnd = b - 1;
+      const runLen = rEnd - rStart + 1;
+      if (runLen < 3) continue; // < 0.30 mm is noise / closed seam
+
+      let leftOcc = 0;
+      for (let k = Math.max(0, rStart - 16); k < rStart; k++) {
+        if (binCount[k]! > 0) leftOcc++;
+      }
+      let rightOcc = 0;
+      for (let k = rEnd + 1; k <= Math.min(nBins - 1, rEnd + 16); k++) {
+        if (binCount[k]! > 0) rightOcc++;
+      }
+      if (leftOcc < 4 || rightOcc < 4) continue;
+
+      const uMid = -4.0 + 0.5 * (rStart + rEnd + 1) * 0.1;
+      if (Math.abs(uMid) > 2.2) continue;
+      const gapW = runLen * 0.1;
+      const sc = gapW - 0.35 * Math.abs(uMid) - 0.005 * Math.abs(deg);
+      if (sc > bestOpenScore) {
+        bestOpenScore = sc;
+        bestOpenGapW = gapW;
+        bestOpenUMid = uMid;
+        bestOpenTx = tx;
+        bestOpenTz = tz;
+      }
+    }
+  }
+
+  let outPosX = cx;
+  let outPosY = cy;
+  let outPosZ = cz;
+  let outNx = fallbackNormal[0];
+  let outNz = fallbackNormal[2];
+  let isOpenGap = false;
+  let snapped = false;
+
+  if (bestOpenGapW >= 0.30) {
+    const maxNudge = options?.maxHorizontalNudgeMm;
+    const clampedUMid =
+      maxNudge !== undefined
+        ? (Math.abs(bestOpenUMid) <= 1.2
+            ? Math.max(-maxNudge, Math.min(maxNudge, bestOpenUMid))
+            : 0)
+        : bestOpenUMid;
+    outPosX = cx + clampedUMid * bestOpenTx;
+    outPosZ = cz + clampedUMid * bestOpenTz;
+    outNx = bestOpenTx;
+    outNz = bestOpenTz;
+    isOpenGap = true;
+    snapped = true;
+  } else if (isCustomOrDragged) {
+    // On tight closed contacts, NEVER teleport the user's dragged (X, Z) sideways onto an
+    // adjacent tooth's concave lingual fossa — preserve their exact (X, Z) and only align the axis.
+    outNx = t0x;
+    outNz = t0z;
+    snapped = true;
+  }
+
+  if (options?.snapYIfBuried && gH.length >= 6) {
+    const exposedH = Math.max(0.8, crownTopH - gumCrestH);
+    const curH = signY * cy;
+    const isAnt = options.isAnterior ?? Math.abs(cx - meshCtx.midX) < 16.0;
+    const isBuriedInGum = curH < gumCrestH + 0.35;
+    const isAboveCrown = curH > crownTopH - 0.90;
+    if (isBuriedInGum || isAboveCrown) {
+      const targetH = isOpenGap
+        ? Math.min(crownTopH - 1.55, Math.max(gumCrestH + Math.min(1.10, exposedH * 0.35), gumCrestH + exposedH * 0.48))
+        : isAnt
+          ? Math.min(crownTopH - (isUpper ? 1.90 : 2.15), gumCrestH + exposedH * (isUpper ? 0.38 : 0.35))
+          : Math.min(crownTopH - 1.55, gumCrestH + exposedH * 0.40);
+      outPosY = signY * targetH;
+      snapped = true;
+    }
+  }
+
+  return {
+    position: [
+      parseFloat(outPosX.toFixed(2)),
+      parseFloat(outPosY.toFixed(2)),
+      parseFloat(outPosZ.toFixed(2)),
+    ],
+    normal: [parseFloat(outNx.toFixed(4)), 0, parseFloat(outNz.toFixed(4))],
+    isOpenGap,
+    gapWidthMm: parseFloat(bestOpenGapW.toFixed(2)),
+    snapped,
+  };
+}
+
 /**
  * Generates a true 3D mesh-conformal liquid meniscus solid for a single interproximal joint.
  * Returns null if the mesh is a featureless synthetic test shape without interdental valleys.
@@ -244,9 +588,27 @@ function createConformalMeniscusSolid(
 ): BufferGeometry | null {
   const isUpper = meshCtx.isUpper;
   const signY = isUpper ? -1.0 : 1.0;
-  const [cx, cy, cz] = contact.position;
 
-  const tangent = new Vector3(contact.normal[0], 0, contact.normal[2]);
+  // Dynamically align axis and center (X, Z) into the cleanest local interdental slit
+  // so tilted/off-center contacts (e.g. midline diastemas, dragged dots, or custom markers)
+  // always bridge straight and symmetrically between both adjacent teeth.
+  const isCustomContact = contact.toothA === 0 && contact.toothB === 0;
+  const snappedGap = options.skipGapSnap
+    ? {
+        position: contact.position,
+        normal: contact.normal,
+        isOpenGap: false,
+        gapWidthMm: 0,
+        snapped: false,
+      }
+    : snapContactToLocalGap(contact.position, contact.normal, meshCtx, {
+        isCustomOrDragged: Boolean(options.isUserTuned || isCustomContact),
+        snapYIfBuried: false,
+      });
+
+  const [cx, cy, cz] = snappedGap.position;
+
+  const tangent = new Vector3(snappedGap.normal[0], 0, snappedGap.normal[2]);
   if (tangent.lengthSq() < 1e-6) tangent.set(1, 0, 0);
   tangent.normalize();
 
@@ -335,21 +697,22 @@ function createConformalMeniscusSolid(
   const crownHMin = hCrest - (isAnteriorHint ? 3.65 : 4.45);
   const crownDsLeft: number[] = [];
   const crownDsRight: number[] = [];
-  for (let pass = 0; pass < 2; pass++) {
-    const allowGum = pass === 1;
+  for (let pass = 0; pass < 3; pass++) {
+    const allowGum = pass === 2;
+    const maxCrownScanU = pass === 0 ? 2.75 : 3.95;
     for (let t = 0; t < locTriCount; t++) {
       if (!allowGum && hasLocalGum && localGum[t] === 1) continue;
       const b = t * 3;
       const u0 = localU[b]!;
       const h0 = localH[b]!;
-      if (h0 > crownHMin && Math.abs(u0) > 0.45 && Math.abs(u0) < 2.75) {
+      if (h0 > crownHMin && Math.abs(u0) > 0.45 && Math.abs(u0) < maxCrownScanU) {
         const d0 = localD[b]!;
         crownDs.push(d0);
         if (u0 < 0) crownDsLeft.push(d0);
         else crownDsRight.push(d0);
       }
     }
-    if (crownDs.length >= 20) break;
+    if (crownDs.length >= 20 && (pass > 0 || (crownDsLeft.length >= 6 && crownDsRight.length >= 6))) break;
     crownDs.length = 0;
     crownDsLeft.length = 0;
     crownDsRight.length = 0;
@@ -375,38 +738,162 @@ function createConformalMeniscusSolid(
       ? Math.abs(contact.toothA % 10) <= 3 && Math.abs(contact.toothB % 10) <= 3
       : blSpan < 7.6;
 
-  // 3. Continuous Fine (0.095-0.105 mm) Sub-Voxel Floating-Point SDF Meniscus Mesher.
-  // Stores exact sub-voxel squared distances to tooth & gum triangles in the narrow band
-  // before running Felzenszwalb-Huttenlocher EDT, eliminating binary voxel stair-stepping.
-  const thicknessRatio = Math.max(0.35, Math.min(1.65, (options.thicknessMm ?? 0.60) / 0.60));
+  // 3. Continuous Fine (0.095-0.125 mm) Sub-Voxel Floating-Point SDF Meniscus Mesher.
+  // Measure local adjacent tooth tops, interdental papilla crest, and true horizontal gap width
+  // dynamically so open diastemas bridge cleanly up to the proximal height of contour / mid-crown
+  // without intruding onto cusps or incisal edges, and without silent voxel-box truncation.
+  const thickMm = Math.max(0.10, Math.min(1.50, options.thicknessMm ?? 0.60));
+  const thicknessRatio = thickMm / 0.60;
+  const aboveDefaultThick = Math.max(0, (thickMm - 0.60) / 0.90);
+  const belowDefaultThick = Math.max(0, (0.60 - thickMm) / 0.50);
   const baseApexH = signY * cy;
   let apexH = baseApexH;
-  if (options.bridgeSpaces) {
-    let maxHLeft = -Infinity;
-    let maxHRight = -Infinity;
+
+  let maxHLeft = -Infinity;
+  let maxHRight = -Infinity;
+  const localGumCrestHs: number[] = [];
+
+  for (let t = 0; t < locTriCount; t++) {
+    const isG = hasLocalGum && localGum[t] === 1;
+    const b = t * 3;
+    const uv = localU[b]!;
+    const dv = localD[b]!;
+    const hv = localH[b]!;
+    if (dv < dMin - 1.5 || dv > dMax + 1.5) continue;
+    if (isG) {
+      if (Math.abs(uv) <= 1.2) {
+        localGumCrestHs.push(hv);
+      }
+    } else {
+      if (uv <= -0.25 && uv >= -3.95 && hv > maxHLeft) maxHLeft = hv;
+      else if (uv >= 0.25 && uv <= 3.95 && hv > maxHRight) maxHRight = hv;
+    }
+  }
+
+  let localGumCrestH = baseApexH - 1.5;
+  if (localGumCrestHs.length >= 6) {
+    const sortedG = Float64Array.from(localGumCrestHs).sort();
+    localGumCrestH = percentileSorted(sortedG, 0.95);
+  } else if (maxHLeft > -Infinity && maxHRight > -Infinity) {
+    localGumCrestH = Math.min(baseApexH, Math.min(maxHLeft, maxHRight) - 2.8);
+  }
+
+  let measuredMinGapMm = Infinity;
+  let measuredGapAtTargetMm = 0;
+  const shorterCrownTop =
+    maxHLeft > -Infinity && maxHRight > -Infinity
+      ? Math.min(maxHLeft, maxHRight)
+      : -Infinity;
+
+  // Single-pass O(N) vertical slice gap binning (zero nested scans)
+  const sliceH0 = localGumCrestH + 0.20;
+  const sliceH1 = shorterCrownTop - 0.40;
+  const nGapBins = 16;
+  const binMaxUL = new Float64Array(nGapBins).fill(-Infinity);
+  const binMinUR = new Float64Array(nGapBins).fill(Infinity);
+  const gapBinSpan = sliceH1 - sliceH0;
+
+  if (shorterCrownTop > -Infinity && gapBinSpan > 0.3) {
+    const invBinSpan = nGapBins / gapBinSpan;
     for (let t = 0; t < locTriCount; t++) {
       if (hasLocalGum && localGum[t] === 1) continue;
       const b = t * 3;
-      for (let k = 0; k < 3; k++) {
-        const uv = localU[b + k]!;
-        const hv = localH[b + k]!;
-        if (uv < -0.25 && uv >= -2.4 && hv > maxHLeft) maxHLeft = hv;
-        if (uv > 0.25 && uv <= 2.4 && hv > maxHRight) maxHRight = hv;
+      const dv = localD[b]!;
+      if (dv < dMin - 1.5 || dv > dMax + 1.5) continue;
+      const uv = localU[b]!;
+      if (uv < -3.95 || uv > 3.95) continue;
+      const hv = localH[b]!;
+      if (hv < sliceH0 || hv > sliceH1) continue;
+      const bi = Math.min(nGapBins - 1, Math.max(0, Math.floor((hv - sliceH0) * invBinSpan)));
+      if (uv < -0.10) {
+        if (uv > binMaxUL[bi]!) binMaxUL[bi] = uv;
+      } else if (uv > 0.10) {
+        if (uv < binMinUR[bi]!) binMinUR[bi] = uv;
       }
     }
-    if (maxHLeft > -Infinity && maxHRight > -Infinity) {
-      const shorterCrownTop = Math.min(maxHLeft, maxHRight);
-      const clinicalBridgeCap = shorterCrownTop - (isAnterior ? 1.15 : 1.35);
-      if (clinicalBridgeCap > apexH) {
-        apexH = clinicalBridgeCap;
+    for (let bi = 0; bi < nGapBins; bi++) {
+      if (binMaxUL[bi]! > -Infinity && binMinUR[bi]! < Infinity) {
+        const gap = Math.max(0, binMinUR[bi]! - binMaxUL[bi]! - 0.18);
+        if (gap < measuredMinGapMm) measuredMinGapMm = gap;
       }
     }
   }
-  const uHalf = isAnterior ? 1.95 : 2.55;
+
+  const isOpenDiastema =
+    snappedGap.isOpenGap ||
+    (Number.isFinite(measuredMinGapMm) && measuredMinGapMm >= 0.42) ||
+    (contact.clearanceMm !== undefined && contact.clearanceMm >= 0.50);
+
+  if (options.bridgeSpaces && shorterCrownTop > -Infinity) {
+    const exposedH = Math.max(0.8, shorterCrownTop - localGumCrestH);
+    const maxBridgeH = shorterCrownTop - 1.55;
+    const minBridgeH = localGumCrestH + Math.min(1.10, exposedH * 0.35);
+    const halfCrownH = localGumCrestH + exposedH * 0.48;
+    const clinicalBridgeCap = Math.min(maxBridgeH, Math.max(minBridgeH, halfCrownH));
+
+    // If the clinician explicitly dragged this dot to a valid height above the gum papilla,
+    // honor their exact dragged height instead of overriding it downward/upward.
+    const hasValidManualHeight =
+      Boolean(options.isUserTuned) &&
+      hasLocalGum &&
+      localGumCrestHs.length >= 6 &&
+      baseApexH >= localGumCrestH + 0.40 &&
+      baseApexH <= shorterCrownTop - 0.75;
+
+    if (isOpenDiastema) {
+      if (!hasValidManualHeight && clinicalBridgeCap > apexH) {
+        apexH = clinicalBridgeCap;
+      }
+    } else if (
+      !hasValidManualHeight &&
+      hasLocalGum &&
+      localGumCrestHs.length >= 6 &&
+      baseApexH < localGumCrestH + 0.45
+    ) {
+      // On tight contacts whose marker was buried near/below the papilla, lift gently out of gums.
+      const conservativeLift = Math.min(clinicalBridgeCap, localGumCrestH + exposedH * 0.36);
+      if (conservativeLift > apexH) {
+        apexH = conservativeLift;
+      }
+    }
+  }
+
+  // Read horizontal gap width near the target apexH directly from the precomputed bins
+  if (shorterCrownTop > -Infinity && gapBinSpan > 0.3) {
+    const targetBi = Math.min(
+      nGapBins - 1,
+      Math.max(0, Math.floor(((apexH - sliceH0) / gapBinSpan) * nGapBins)),
+    );
+    let maxUL = -Infinity;
+    let minUR = Infinity;
+    for (let bi = Math.max(0, targetBi - 1); bi <= Math.min(nGapBins - 1, targetBi + 1); bi++) {
+      if (binMaxUL[bi]! > maxUL) maxUL = binMaxUL[bi]!;
+      if (binMinUR[bi]! < minUR) minUR = binMinUR[bi]!;
+    }
+    if (maxUL > -Infinity && minUR < Infinity) {
+      measuredGapAtTargetMm = Math.max(0, minUR - maxUL);
+    }
+  }
+
+  // Tight, anatomically confined shoulder reach so wax fills the interdental gap + narrow proximal bevel
+  // without grabbing distant labial canine eminences or wrapping onto wide facial/lingual enamel faces.
+  const baseShoulderU = isAnterior ? 0.98 : 1.32;
+  const dynamicGapReachU =
+    isOpenDiastema
+      ? Math.min(2.85, Math.max(0, measuredGapAtTargetMm * 0.5) + 0.72)
+      : (options.bridgeSpaces ? (isAnterior ? 1.08 : 1.45) : 0);
+  const maxShoulderU = Math.max(baseShoulderU, dynamicGapReachU);
+  const uHalf = Math.max(isAnterior ? 1.85 : 2.35, maxShoulderU + 0.55);
+
   const dPad = 1.0;
   const hSpan = isAnterior ? 4.8 : 5.6;
-  const hMaxBox = apexH + 0.10;
-  const hMinBox = baseApexH - hSpan;
+  const hMaxBox = apexH + 0.14;
+  // Anchor bottom of voxel box to the gum/crown reference rather than an arbitrarily buried baseApexH
+  const hFloorAnchor =
+    hasLocalGum && localGumCrestHs.length >= 6
+      ? Math.min(apexH - 1.0, localGumCrestH + 0.5)
+      : Math.min(apexH, baseApexH);
+  const hMinBox = hFloorAnchor - hSpan;
   let dAllMin = dMin, dAllMax = dMax;
   for (let t = 0; t < locTriCount; t++) {
     const b = t * 3;
@@ -420,11 +907,20 @@ function createConformalMeniscusSolid(
   }
   const dMinBox = dAllMin - dPad;
   const dMaxBox = dAllMax + dPad;
-  const vs = isAnterior ? 0.105 : 0.115;
+  // Ensure isotropic voxel spacing vs always covers the full [hMinBox, hMaxBox] and [-uHalf, uHalf]
+  // without silently truncating the top or sides of tall/wide diastema bridges.
+  const baseVs = isAnterior ? 0.105 : 0.115;
+  const maxNu = 64;
+  const maxNh = 76;
+  const vs = Math.max(
+    baseVs,
+    (hMaxBox - hMinBox) / (maxNh - 2),
+    (2 * uHalf) / (maxNu - 2),
+  );
 
-  const nu = Math.max(16, Math.min(64, Math.ceil((2 * uHalf) / vs) + 1));
+  const nu = Math.max(16, Math.min(maxNu, Math.ceil((2 * uHalf) / vs) + 1));
   const nd = Math.max(24, Math.min(220, Math.ceil((dMaxBox - dMinBox) / vs) + 1));
-  const nh = Math.max(20, Math.min(72, Math.ceil((hMaxBox - hMinBox) / vs) + 1));
+  const nh = Math.max(20, Math.min(maxNh, Math.ceil((hMaxBox - hMinBox) / vs) + 1));
   const totalVoxels = nu * nd * nh;
   const INF_SQ = 1e9;
 
@@ -540,11 +1036,13 @@ function createConformalMeniscusSolid(
   const distToAir = computeSubVoxelEDT3D(airInitSq, nu, nd, nh, vs);
 
 
-  // Separate buccal & lingual papilla heights
+  // Separate buccal & lingual papilla heights PLUS exact 2D per-column gum heightfield
+  // so wax seals 100% watertight onto asymmetric gums (e.g. tall palatal incisive papilla vs lower labial saddle).
   const dMidAll = 0.5 * (dMin + dMax);
   const dMidIdx = Math.max(1, Math.min(nd - 2, Math.round((dMidAll - dMinBox) / vs)));
   const hPapillaBuccal = new Float32Array(nu).fill(hMinBox);
   const hPapillaLingual = new Float32Array(nu).fill(hMinBox);
+  const gumColTopH = new Float32Array(nu * nd).fill(hMinBox);
   if (hasLocalGum) {
     for (let ui = 0; ui < nu; ui++) {
       const uOff = ui * strideU;
@@ -554,6 +1052,7 @@ function createConformalMeniscusSolid(
         for (let hi = nh - 1; hi >= 0; hi--) {
           if (gumMask[dOff + hi]) {
             const h = hMinBox + hi * vs;
+            gumColTopH[ui * nd + di] = h;
             if (h < apexH - 0.15) {
               if (di >= dMidIdx) { if (h > maxB) maxB = h; }
               else { if (h > maxL) maxL = h; }
@@ -573,22 +1072,41 @@ function createConformalMeniscusSolid(
         }
       }
     };
-    // Compute gentle gingival collar floor (avoid letting tall narrow papilla peaks carve ^ notches)
+    // Keep gingival floor anchored smoothly to the interdental papilla collar so wax never
+    // plunges down the scalloped buccal/lingual root zenith to form thin cervical whiskers.
     const flattenPapillaPeak = (arr: Float32Array) => {
       const sorted = Array.from(arr).filter((v) => v > hMinBox + 0.05).sort((a, b) => a - b);
       if (sorted.length > 0) {
-        const collarCap = sorted[Math.floor(sorted.length * 0.30)]! + 0.25;
+        const collarCap = Math.min(
+          apexH - 0.55,
+          sorted[Math.floor(sorted.length * 0.65)]! + 0.15,
+        );
+        // Compute central interdental papilla reference (|u| <= 0.65 mm)
+        const centerVals: number[] = [];
+        for (let ui = 0; ui < nu; ui++) {
+          const u = uStartBox + ui * vs;
+          if (Math.abs(u) <= 0.65 && arr[ui]! > hMinBox + 0.05) {
+            centerVals.push(Math.min(arr[ui]!, collarCap));
+          }
+        }
+        const centerPap =
+          centerVals.length > 0
+            ? centerVals.reduce((a, b) => a + b, 0) / centerVals.length
+            : collarCap - 0.20;
+        const minCollarFloor = Math.min(apexH - 0.75, centerPap - 0.45);
         for (let ui = 0; ui < nu; ui++) {
           if (arr[ui]! > collarCap) arr[ui] = collarCap;
+          if (arr[ui]! < minCollarFloor) arr[ui] = minCollarFloor;
         }
       }
-      smooth1D(arr, 8);
+      smooth1D(arr, 6);
     };
     flattenPapillaPeak(hPapillaBuccal);
     flattenPapillaPeak(hPapillaLingual);
   }
 
-  // Per-slice Tooth A (u < 0) & Tooth B (u > 0) buccal/lingual line-angle contour extraction
+  // Per-slice Tooth A (u < 0) & Tooth B (u > 0) proximal line-angle contour extraction
+  // PLUS per-slice solid tissue envelope (tooth + gum) to guarantee 0.00 mm labial/lingual overhang!
   const uMidIdx = Math.floor((nu - 1) / 2);
   const dMidInit = 0.5 * (dMin + dMax);
   const uL_B = new Float32Array(nh).fill(-0.35);
@@ -599,21 +1117,72 @@ function createConformalMeniscusSolid(
   const dL_L = new Float32Array(nh).fill(dMidInit);
   const uR_L = new Float32Array(nh).fill(0.35);
   const dR_L = new Float32Array(nh).fill(dMidInit);
+  const solidEnvMaxD = new Float32Array(nh).fill(dMax);
+  const solidEnvMinD = new Float32Array(nh).fill(dMin);
+  const hasSolidEnv = new Uint8Array(nh);
   const validSlice = new Uint8Array(nh);
 
   const shoulderTol = 0.14;
-  const maxShoulderU = options.bridgeSpaces
-    ? (isAnterior ? 1.45 : 1.85)
-    : (isAnterior ? 1.10 : 1.55);
+  // Local bevel beyond each tooth's innermost proximal wall:
+  // Measured SEPARATELY for buccal/labial vs lingual/palatal halves because teeth converge palatally,
+  // making lingual/palatal embrasures wider than facial embrasures.
+  const proximalBevelU_B = isOpenDiastema ? (isAnterior ? 0.58 : 0.78) : (isAnterior ? 0.52 : 0.78);
+  const proximalBevelU_L = isOpenDiastema ? (isAnterior ? 0.85 : 0.92) : (isAnterior ? 0.82 : 0.95);
+  const maxShoulderU_L = Math.min(uHalf - 0.15, maxShoulderU + 0.50);
 
   for (let hi = 0; hi < nh; hi++) {
+    // Locate each tooth's innermost proximal wall separately on the buccal (d >= dMidInit)
+    // and lingual/palatal (d < dMidInit) sides, plus track the real solid (tooth + gum) envelope.
+    let uEdgeL_B = -Infinity, uEdgeR_B = Infinity;
+    let uEdgeL_L = -Infinity, uEdgeR_L = Infinity;
+    let sMaxD = -Infinity;
+    let sMinD = Infinity;
+
+    for (let ui = 1; ui < nu - 1; ui++) {
+      const u = uStartBox + ui * vs;
+      if (Math.abs(u) > maxShoulderU_L) continue;
+      const uOff = ui * strideU;
+      for (let di = 1; di < nd - 1; di++) {
+        const idx = uOff + di * strideD + hi;
+        const d = dMinBox + di * vs;
+        if (solidMask[idx] === 1 && Math.abs(u) <= (d >= dMidInit ? maxShoulderU : maxShoulderU_L)) {
+          if (d > sMaxD) sMaxD = d;
+          if (d < sMinD) sMinD = d;
+        }
+        const isTooth = hasLocalGum ? toothMask[idx] === 1 : solidMask[idx] === 1;
+        if (!isTooth) continue;
+        if (d >= dMidInit) {
+          if (Math.abs(u) <= maxShoulderU) {
+            if (ui <= uMidIdx && u > uEdgeL_B) uEdgeL_B = u;
+            if (ui >= uMidIdx && u < uEdgeR_B) uEdgeR_B = u;
+          }
+        } else {
+          if (ui <= uMidIdx && u > uEdgeL_L) uEdgeL_L = u;
+          if (ui >= uMidIdx && u < uEdgeR_L) uEdgeR_L = u;
+        }
+      }
+    }
+
+    if (sMaxD > -Infinity && sMinD < Infinity) {
+      solidEnvMaxD[hi] = sMaxD;
+      solidEnvMinD[hi] = sMinD;
+      hasSolidEnv[hi] = 1;
+    }
+
+    const limUL_B = uEdgeL_B > -Infinity ? Math.max(-maxShoulderU, uEdgeL_B - proximalBevelU_B) : -maxShoulderU;
+    const limUR_B = uEdgeR_B < Infinity ? Math.min(maxShoulderU, uEdgeR_B + proximalBevelU_B) : maxShoulderU;
+    const limUL_L = uEdgeL_L > -Infinity ? Math.max(-maxShoulderU_L, uEdgeL_L - proximalBevelU_L) : -maxShoulderU_L;
+    const limUR_L = uEdgeR_L < Infinity ? Math.min(maxShoulderU_L, uEdgeR_L + proximalBevelU_L) : maxShoulderU_L;
+
     let maxDL = -Infinity, minDL = Infinity;
     let maxDR = -Infinity, minDR = Infinity;
 
-    // Pass 1: find max/min d on each tooth within the embrasure shoulder
+    // Pass 1: find buccal max d within [limUL_B..limUR_B] and lingual min d within [limUL_L..limUR_L]
     for (let ui = 1; ui < nu - 1; ui++) {
       const u = uStartBox + ui * vs;
-      if (Math.abs(u) > maxShoulderU) continue;
+      const inBuc = u >= limUL_B && u <= limUR_B;
+      const inLing = u >= limUL_L && u <= limUR_L;
+      if (!inBuc && !inLing) continue;
       const uOff = ui * strideU;
       for (let di = 1; di < nd - 1; di++) {
         const idx = uOff + di * strideD + hi;
@@ -621,35 +1190,35 @@ function createConformalMeniscusSolid(
         if (!isTooth) continue;
         const d = dMinBox + di * vs;
         if (ui <= uMidIdx) {
-          if (d > maxDL) maxDL = d;
-          if (d < minDL) minDL = d;
+          if (inBuc && d > maxDL) maxDL = d;
+          if (inLing && d < minDL) minDL = d;
         }
         if (ui >= uMidIdx) {
-          if (d > maxDR) maxDR = d;
-          if (d < minDR) minDR = d;
+          if (inBuc && d > maxDR) maxDR = d;
+          if (inLing && d < minDR) minDR = d;
         }
       }
     }
 
     if (maxDL > -Infinity && maxDR > -Infinity) {
       validSlice[hi] = 1;
-      // Pass 2: pick the innermost u (closest to 0) that reaches within shoulderTol of max/min d
+      // Pass 2: pick the innermost u (closest to 0) on buccal and lingual sides independently
       let pickedLB = false, pickedLL = false;
       for (let ui = uMidIdx; ui >= 1; ui--) {
         const u = uStartBox + ui * vs;
-        if (Math.abs(u) > maxShoulderU) break;
+        if (u < Math.min(limUL_B, limUL_L)) break;
         const uOff = ui * strideU;
         for (let di = nd - 2; di >= 1; di--) {
           const idx = uOff + di * strideD + hi;
           const isTooth = hasLocalGum ? toothMask[idx] === 1 : solidMask[idx] === 1;
           if (!isTooth) continue;
           const d = dMinBox + di * vs;
-          if (!pickedLB && d >= maxDL - shoulderTol) {
+          if (!pickedLB && u >= limUL_B && d >= maxDL - shoulderTol) {
             uL_B[hi] = Math.min(-0.22, u);
             dL_B[hi] = maxDL;
             pickedLB = true;
           }
-          if (!pickedLL && d <= minDL + shoulderTol) {
+          if (!pickedLL && u >= limUL_L && minDL < Infinity && d <= minDL + shoulderTol) {
             uL_L[hi] = Math.min(-0.22, u);
             dL_L[hi] = minDL;
             pickedLL = true;
@@ -662,19 +1231,19 @@ function createConformalMeniscusSolid(
       let pickedRB = false, pickedRL = false;
       for (let ui = uMidIdx; ui < nu - 1; ui++) {
         const u = uStartBox + ui * vs;
-        if (Math.abs(u) > maxShoulderU) break;
+        if (u > Math.max(limUR_B, limUR_L)) break;
         const uOff = ui * strideU;
         for (let di = 1; di < nd - 1; di++) {
           const idx = uOff + di * strideD + hi;
           const isTooth = hasLocalGum ? toothMask[idx] === 1 : solidMask[idx] === 1;
           if (!isTooth) continue;
           const d = dMinBox + di * vs;
-          if (!pickedRB && d >= maxDR - shoulderTol) {
+          if (!pickedRB && u <= limUR_B && d >= maxDR - shoulderTol) {
             uR_B[hi] = Math.max(0.22, u);
             dR_B[hi] = maxDR;
             pickedRB = true;
           }
-          if (!pickedRL && d <= minDR + shoulderTol) {
+          if (!pickedRL && u <= limUR_L && minDR < Infinity && d <= minDR + shoulderTol) {
             uR_L[hi] = Math.max(0.22, u);
             dR_L[hi] = minDR;
             pickedRL = true;
@@ -711,84 +1280,95 @@ function createConformalMeniscusSolid(
     }
   }
 
-  // Smooth contour curves across height hi (6 passes) for a C2-smooth analytical Bezier patch
-  const smoothH = (arr: Float32Array) => {
-    for (let pass = 0; pass < 6; pass++) {
+  // Smooth contour curves across height hi for a C2-smooth analytical Bezier patch
+  const smoothH = (arr: Float32Array, passes = 6) => {
+    for (let pass = 0; pass < passes; pass++) {
       const tmp = Float32Array.from(arr);
       for (let hi = 1; hi < nh - 1; hi++) {
         arr[hi] = 0.25 * tmp[hi - 1]! + 0.5 * tmp[hi]! + 0.25 * tmp[hi + 1]!;
       }
     }
   };
-  smoothH(uL_B); smoothH(dL_B); smoothH(uR_B); smoothH(dR_B);
-  smoothH(uL_L); smoothH(dL_L); smoothH(uR_L); smoothH(dR_L);
+  smoothH(uL_B, 8); smoothH(dL_B, 8); smoothH(uR_B, 8); smoothH(dR_B, 8);
+  smoothH(uL_L, 8); smoothH(dL_L, 8); smoothH(uR_L, 8); smoothH(dR_L, 8);
 
   const phi = new Float32Array(totalVoxels);
-  const embedMm = 0.035;
-  const hTopCutoff = options.bridgeSpaces ? 0.02 : (isAnterior ? 0.05 : 0.38);
-  const apexTaperSpan = isAnterior ? 0.32 : 0.45;
+  const embedMm = 0.015 + 0.018 * Math.min(1.0, thicknessRatio) + 0.025 * aboveDefaultThick;
+  const hTopCutoff = options.bridgeSpaces || isOpenDiastema ? 0.03 : (isAnterior ? 0.05 : 0.38);
+  const apexTaperSpan = isOpenDiastema ? 0.54 : (isAnterior ? 0.34 : 0.45);
   const triFlareSpan = isAnterior ? 1.85 : 2.10;
-  // Responsive to Wax Thickness slider (0.10 - 1.50 mm; 0.60 mm = flush/recessed clinical standard)
-  const meniscusSag = Math.max(-0.12, 0.14 + 0.24 * (1.0 - thicknessRatio));
-  const latFactor = isAnterior && !options.bridgeSpaces ? 0.90 : 1.0;
-  const widthScale = Math.max(0.70, Math.min(1.15, (0.72 + 0.28 * thicknessRatio) * latFactor));
-  const draftStep = vs * 0.085;
+  // Scale meniscus concavity and lateral fill smoothly across the entire 0.10mm–1.50mm slider range
+  // (exact default behavior at 0.60mm; recessed/sleek at 0.10mm; fuller flush blockout up to 1.50mm).
+  const meniscusSag = 0.26 + 0.34 * belowDefaultThick - 0.36 * aboveDefaultThick;
+  const latFactor = isAnterior && !isOpenDiastema ? 0.82 : 0.92;
+  const widthFactor = 0.92 - 0.34 * belowDefaultThick + 0.22 * aboveDefaultThick;
+  const baseWidthScale = Math.max(0.45, Math.min(1.08, widthFactor * latFactor));
+  // On open diastemas, span tooth-to-tooth cleanly without wrapping far onto facial/lingual crown faces
+  const widthScale = isOpenDiastema ? Math.max(0.92, Math.min(1.10, baseWidthScale + 0.08)) : baseWidthScale;
+  // Continuous ~13.5 deg insertion-axis slope tolerance across all heights (no mid-wedge cutoff cliff):
+  // smoothly blocks steep cervical undercuts while following gentle proclined crowns with zero belly or pinch.
+  const draftStep = vs * 0.24;
 
-  // Compute 1D center Bezier control curves (dMid_B[hi], dMid_L[hi]) so the outer face is a single crease-free surface
-  const dMid_B = new Float32Array(nh);
-  const dMid_L = new Float32Array(nh);
+  // Gently inset proximal anchor endpoints so wax corners never stand proud of curved tooth faces
+  const cornerInset = Math.max(0.02, (isOpenDiastema ? 0.16 : 0.14) + 0.08 * belowDefaultThick - 0.12 * aboveDefaultThick);
   for (let hi = 0; hi < nh; hi++) {
-    const chordMidB = 0.5 * (dL_B[hi]! + dR_B[hi]!);
-    const chordMidL = 0.5 * (dL_L[hi]! + dR_L[hi]!);
-    let midB = chordMidB - meniscusSag;
-    let midL = chordMidL + meniscusSag;
-
-    if (hasLocalGum) {
-      let gCenterB = -Infinity;
-      let gCenterL = Infinity;
-      for (let ui = 1; ui < nu - 1; ui++) {
-        const u = uStartBox + ui * vs;
-        if (Math.abs(u) > 0.50) continue;
-        const uOff = ui * strideU;
-        for (let di = nd - 2; di >= dMidIdx; di--) {
-          if (gumMask[uOff + di * strideD + hi]) {
-            const dv = dMinBox + di * vs;
-            if (dv > gCenterB) gCenterB = dv;
-            break;
-          }
-        }
-        for (let di = 1; di <= dMidIdx; di++) {
-          if (gumMask[uOff + di * strideD + hi]) {
-            const dv = dMinBox + di * vs;
-            if (dv < gCenterL) gCenterL = dv;
-            break;
-          }
-        }
-      }
-      if (gCenterB > -Infinity) {
-        const targetB = Math.min(chordMidB + 0.03 * thicknessRatio, gCenterB + 0.12);
-        if (targetB > midB) midB = targetB;
-      }
-      if (gCenterL < Infinity) {
-        const targetL = Math.max(chordMidL - 0.03 * thicknessRatio, gCenterL - 0.12);
-        if (targetL < midL) midL = targetL;
-      }
-    }
-    dMid_B[hi] = midB;
-    dMid_L[hi] = midL;
+    dL_B[hi] = dL_B[hi]! - cornerInset;
+    dR_B[hi] = dR_B[hi]! - cornerInset;
+    dL_L[hi] = dL_L[hi]! + cornerInset;
+    dR_L[hi] = dR_L[hi]! + cornerInset;
   }
-  smoothH(dMid_B);
-  smoothH(dMid_L);
 
-  // Apply ~5 deg clinical insertion-axis draft smoothly to the 1D Bezier control curves
+  // Record anatomical tooth-anchored bounds before continuous draft so draft never inflates wax proud of enamel
+  const maxAnatB = new Float32Array(nh);
+  const minAnatL = new Float32Array(nh);
+  const thickEnvelopeExpand = 0.22 * aboveDefaultThick;
+  for (let hi = 0; hi < nh; hi++) {
+    maxAnatB[hi] = 0.5 * (dL_B[hi]! + dR_B[hi]!) + 0.04 + thickEnvelopeExpand;
+    minAnatL[hi] = 0.5 * (dL_L[hi]! + dR_L[hi]!) - 0.04 - thickEnvelopeExpand;
+  }
+
+  // Apply continuous top-to-bottom insertion-axis draft across ALL heights (eliminates the mid-wedge
+  // hourglass pinch caused by stopping draft abruptly at the papilla crest).
   for (let hi = nh - 2; hi >= 0; hi--) {
     dL_B[hi] = Math.max(dL_B[hi]!, dL_B[hi + 1]! - draftStep);
     dR_B[hi] = Math.max(dR_B[hi]!, dR_B[hi + 1]! - draftStep);
-    dMid_B[hi] = Math.max(dMid_B[hi]!, dMid_B[hi + 1]! - draftStep);
     dL_L[hi] = Math.min(dL_L[hi]!, dL_L[hi + 1]! + draftStep);
     dR_L[hi] = Math.min(dR_L[hi]!, dR_L[hi + 1]! + draftStep);
-    dMid_L[hi] = Math.min(dMid_L[hi]!, dMid_L[hi + 1]! + draftStep);
   }
+
+  // Enforce strict zero-overhang containment inside BOTH the solid tissue envelope and proximal tooth contour
+  const envMargin = Math.max(0.0, 0.10 - 0.10 * aboveDefaultThick);
+  for (let hi = 0; hi < nh; hi++) {
+    const capB = hasSolidEnv[hi]
+      ? Math.min(solidEnvMaxD[hi]! - envMargin + thickEnvelopeExpand * 0.5, maxAnatB[hi]!)
+      : maxAnatB[hi]!;
+    const capL = hasSolidEnv[hi]
+      ? Math.max(solidEnvMinD[hi]! + envMargin - thickEnvelopeExpand * 0.5, minAnatL[hi]!)
+      : minAnatL[hi]!;
+    if (capB > capL + 0.4) {
+      dL_B[hi] = Math.min(dL_B[hi]!, capB);
+      dR_B[hi] = Math.min(dR_B[hi]!, capB);
+      dL_L[hi] = Math.max(dL_L[hi]!, capL);
+      dR_L[hi] = Math.max(dR_L[hi]!, capL);
+    }
+  }
+  smoothH(dL_B, 10); smoothH(dR_B, 10);
+  smoothH(dL_L, 10); smoothH(dR_L, 10);
+
+  // Compute pure recessed center Bezier curves directly from the smoothed tooth-anchored edges
+  // (never pushed outward by gum papilla bumps, so wax merges invisibly into pink gingiva with zero apron).
+  const dMid_B = new Float32Array(nh);
+  const dMid_L = new Float32Array(nh);
+  const maxFlushOffsetB = -0.16 + 0.28 * aboveDefaultThick;
+  const maxFlushOffsetL = 0.16 - 0.28 * aboveDefaultThick;
+  for (let hi = 0; hi < nh; hi++) {
+    const chordMidB = 0.5 * (dL_B[hi]! + dR_B[hi]!);
+    const chordMidL = 0.5 * (dL_L[hi]! + dR_L[hi]!);
+    dMid_B[hi] = Math.min(chordMidB - meniscusSag, chordMidB + maxFlushOffsetB);
+    dMid_L[hi] = Math.max(chordMidL + meniscusSag, chordMidL + maxFlushOffsetL);
+  }
+  smoothH(dMid_B, 10);
+  smoothH(dMid_L, 10);
 
   // Precompute occlusal-fossa exclusion mask: air voxels sitting between buccal & lingual cusps over solid tooth
   const isOcclusalPit = new Uint8Array(totalVoxels);
@@ -837,6 +1417,16 @@ function createConformalMeniscusSolid(
       const dOff = uOff + di * strideD;
       const tSide = Math.max(0, Math.min(1, (di - (dMidIdx - 2)) / 4));
       const papFloor = hasLocalGum ? (papL * (1 - tSide) + papB * tSide) - 0.16 : hMinBox;
+      const colGumH = hasLocalGum ? gumColTopH[ui * nd + di]! : hMinBox;
+      const rawGapColFloor =
+        hasLocalGum && colGumH > hMinBox + 0.05
+          ? Math.min(papFloor, colGumH - 0.28)
+          : Math.min(papFloor, localGumCrestH - 1.35);
+      // On open diastemas, follow the full 2D gum heightfield for 0 see-through holes over sloped gums/papillae.
+      // On closed contacts, stay anchored to the papilla crest so wax never spills down the front of the pink gum.
+      const gapColFloor = isOpenDiastema
+        ? rawGapColFloor
+        : Math.max(papFloor - 0.40, rawGapColFloor);
 
       for (let hi = nh - 1; hi >= 0; hi--) {
         const idx = dOff + hi;
@@ -851,9 +1441,12 @@ function createConformalMeniscusSolid(
           continue;
         }
 
-        // Taper lateral triangle width smoothly to a point at apexH - hTopCutoff
+        // Taper lateral triangle width smoothly to a point on closed contacts,
+        // while keeping full tooth-to-tooth bridge span on open diastemas so wax never detaches from proximal walls.
         const hFromApex = (apexH - hTopCutoff) - h;
-        const triTaper = Math.min(1.0, Math.pow(Math.max(0, hFromApex / triFlareSpan), 0.78));
+        const triTaper = isOpenDiastema
+          ? 1.0
+          : Math.min(1.0, Math.pow(Math.max(0, hFromApex / triFlareSpan), 0.78));
         const uMinH = (uL_L[hi]! * (1 - tSide) + uL_B[hi]! * tSide) * triTaper * widthScale;
         const uMaxH = (uR_L[hi]! * (1 - tSide) + uR_B[hi]! * tSide) * triTaper * widthScale;
         const spanU = Math.max(0.18, uMaxH - uMinH);
@@ -867,24 +1460,46 @@ function createConformalMeniscusSolid(
         const dBridgeL = oneMinusT * oneMinusT * dL_L[hi]! + 2.0 * oneMinusT * tU * dCtrlL + tU * tU * dR_L[hi]!;
 
         // Distance inside the taut tooth-to-tooth bridge (positive inside, negative outside)
-        const inBridgeD = Math.min(dBridgeB - d, d - dBridgeL);
+        const topRatio = hFromApex < apexTaperSpan ? 1.0 - hFromApex / apexTaperSpan : 0.0;
+        const edgeProx = Math.abs(2.0 * tU - 1.0);
+        const topSoftInset =
+          topRatio > 0
+            ? ((isOpenDiastema ? 0.34 : 0.18) + (isOpenDiastema ? 0.24 : 0.08) * edgeProx * edgeProx) *
+              topRatio *
+              topRatio
+            : 0.0;
+        const centerWeight = edgeProx <= 0.65 ? 1.0 : Math.max(0, (1.0 - edgeProx) / 0.35);
+        const effectivePapFloor = hasLocalGum
+          ? papFloor * (1 - centerWeight) + gapColFloor * centerWeight
+          : hMinBox;
+        // Feather closed-contact wax smoothly inward as it meets the pink papilla crest
+        // so it blends flush into gingiva with zero blunt bottom ledge or bulbous foot.
+        const hAbovePap = h - effectivePapFloor;
+        const gumFeatherInset =
+          !isOpenDiastema && hasLocalGum && hAbovePap < 0.55
+            ? 0.28 * Math.pow(1.0 - Math.max(0, hAbovePap) / 0.55, 2)
+            : 0.0;
+        const totalInset = topSoftInset + gumFeatherInset;
+        const inBridgeD = Math.min((dBridgeB - totalInset) - d, d - (dBridgeL + totalInset));
         const uOut = u < uMinH ? (uMinH - u) : (u > uMaxH ? (u - uMaxH) : 0.0);
         const inBridge = inBridgeD - uOut * 1.4;
 
         // Embed cleanly into tooth surfaces without bleeding onto labial/occlusal enamel
         const sdfTooth = isAir[idx] ? -distToTooth3D[idx]! : (gumMask[idx] ? -distToTooth3D[idx]! : distToAir[idx]!);
-        const localEmbed = hFromApex < 0.55 ? 0.0 : embedMm;
+        const localEmbed = hFromApex < 0.55 || edgeProx > 0.72 ? 0.0 : embedMm;
         const outsideDeepTooth = localEmbed - sdfTooth;
 
         let val = Math.min(inBridge, outsideDeepTooth);
 
-        if (hasLocalGum && h < papFloor) {
-          val -= (papFloor - h) * 2.5;
+        if (hasLocalGum) {
+          if (h < effectivePapFloor) {
+            val -= (effectivePapFloor - h) * 2.5;
+          }
         }
 
         if (hFromApex < apexTaperSpan) {
           const t = 1.0 - hFromApex / apexTaperSpan;
-          val -= 0.65 * t * t;
+          val -= (isOpenDiastema ? 0.85 : 0.65) * t * t;
         }
 
         const hFromBot = h - hMinBox;
@@ -908,7 +1523,8 @@ function createConformalMeniscusSolid(
   if (!smoothGeom) return null;
 
   pruneSmallComponents(smoothGeom, 24);
-  taubinSmoothIndexedWedge(smoothGeom, 12, isUpper, cy);
+  const effectiveCoronalYCap = signY * apexH;
+  taubinSmoothIndexedWedge(smoothGeom, 12, isUpper, effectiveCoronalYCap);
   smoothGeom.computeVertexNormals();
   return smoothGeom.toNonIndexed();
 }
@@ -1161,9 +1777,13 @@ function extractSurfaceNetsGeometry(
   if (positions.length < 36) return null;
 
   const indices: number[] = [];
+  // Ensure consistent outward-pointing triangle winding regardless of arch (signY) or tangent/buccal handedness.
+  // Local basis columns are e_u=(tx,0,tz), e_d=(bx,0,bz), e_h=(0,signY,0); det = (e_u x e_d) . e_h = signY*(tz*bx - tx*bz).
+  const invertHandedness = signY * (tz * bx - tx * bz) < 0;
   const pushQuad = (a: number, b: number, c: number, d: number, flip: boolean): void => {
     if (a < 0 || b < 0 || c < 0 || d < 0) return;
-    if (flip) indices.push(a, c, b, a, d, c);
+    const doFlip = invertHandedness ? !flip : flip;
+    if (doFlip) indices.push(a, c, b, a, d, c);
     else indices.push(a, b, c, a, c, d);
   };
   for (let ui = 1; ui < cNu; ui++) {

@@ -2804,11 +2804,11 @@ body {
   position: absolute;
   z-index: 80;
   pointer-events: none;   /* Never blocks clicks or drag */
-  width: 260px;
+  width: 236px;
 
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(20px) saturate(190%);
-  -webkit-backdrop-filter: blur(20px) saturate(190%);
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
   border: 1px solid rgba(206, 198, 182, 0.70);
   border-radius: 14px;
   padding: 13px 15px 12px;
@@ -2930,8 +2930,8 @@ body {
 
 /* Dark Mode Tooth Hover Tooltip */
 .tv-app--dark .tv-tooth-tooltip {
-  background: rgba(19, 26, 38, 0.96);
-  border: 1px solid rgba(51, 65, 85, 0.75);
+  background: rgba(19, 26, 38, 0.84);
+  border: 1px solid rgba(51, 65, 85, 0.70);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 
@@ -3206,14 +3206,21 @@ body {
 }
 
 .tv-ipr-badge {
-  transition: transform 0.15s cubic-bezier(0.34, 1.56, 0.64, 1), filter 0.15s ease;
+  transition: filter 0.15s ease;
+}
+
+.tv-ipr-badge__inner {
+  transition: transform 0.15s cubic-bezier(0.34, 1.56, 0.64, 1);
   transform-box: fill-box;
   transform-origin: center;
 }
 
 .tv-ipr-badge:hover {
-  transform: scale(1.15);
   filter: drop-shadow(0 4px 10px rgba(37, 99, 235, 0.75));
+}
+
+.tv-ipr-badge:hover .tv-ipr-badge__inner {
+  transform: scale(1.15);
 }
 
 .tv-ipr-legend {
@@ -3338,6 +3345,109 @@ body {
   color: var(--tv-text-muted);
   padding: 0.6rem 0.2rem;
   text-align: center;
+}
+
+.tv-ipr-row--adjusting {
+  background: rgba(245, 158, 11, 0.22) !important;
+  outline: 1px solid rgba(245, 158, 11, 0.55);
+}
+
+.tv-ipr-pin-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: rgba(56, 189, 248, 0.16);
+  color: #0284c7;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.tv-app--dark .tv-ipr-pin-tag {
+  color: #7dd3fc;
+}
+
+.tv-ipr-td-actions {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.tv-ipr-row-btn {
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid var(--tv-border);
+  background: transparent;
+  color: var(--tv-text-muted);
+  cursor: pointer;
+  margin-left: 4px;
+}
+
+.tv-ipr-row-btn:hover,
+.tv-ipr-row-btn--active {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: #d97706;
+  color: #b45309;
+}
+
+.tv-app--dark .tv-ipr-row-btn:hover,
+.tv-app--dark .tv-ipr-row-btn--active {
+  color: #ffd166;
+}
+
+.tv-ipr-doctor-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--tv-border);
+}
+
+.tv-ipr-doc-btn,
+.tv-ipr-save-btn {
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  padding: 6px 10px !important;
+  border-radius: 8px !important;
+  flex: 1;
+}
+
+.tv-ipr-doc-btn--active {
+  background: #d97706 !important;
+  color: #ffffff !important;
+  border-color: #d97706 !important;
+}
+
+.tv-ipr-save-btn--dirty {
+  background: #0284c7 !important;
+  color: #ffffff !important;
+  border-color: #0284c7 !important;
+}
+
+.tv-ipr-save-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tv-ipr-adjust-hint {
+  margin-top: 7px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.tv-app--dark .tv-ipr-adjust-hint {
+  color: #fcd34d;
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────
@@ -3908,6 +4018,20 @@ body {
     height: 32px !important;
     padding: 0.30rem 0.85rem !important;
     font-size: 0.70rem !important;
+  }
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .tv-dock-tools button,
+  .tv-camera-dock button,
+  .tv-top-bar button,
+  .tv-arch-pill button {
+    touch-action: manipulation;
+  }
+
+  .tv-cam-btn {
+    min-height: 34px;
+    padding: 0 0.65rem;
   }
 }
 

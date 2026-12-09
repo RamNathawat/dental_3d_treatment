@@ -56,6 +56,8 @@ export interface IprEntry {
   readonly amountMm: number;
   /** Optional clinical note */
   readonly note?: string;
+  /** Optional doctor-adjusted 3D contact anchor coordinate in arch model space */
+  readonly customPosition?: readonly [number, number, number];
 }
 
 export interface StageRemark {
@@ -82,6 +84,9 @@ export interface DoctorNotes {
     readonly lower: number;
     readonly total: number;
     readonly is_unequal: boolean;
+    readonly templates?: number;
+    readonly upper_templates?: number;
+    readonly lower_templates?: number;
   };
   /** ISO date or formatted date when remarks were last updated */
   readonly updatedAt?: string;

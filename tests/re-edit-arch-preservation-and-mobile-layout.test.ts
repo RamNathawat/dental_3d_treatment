@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { parseStageFromPath } from "../portal/lib/in-browser-converter";
+import {
+  parseStageFromPath,
+  isTemplateArchivePath,
+  normalizeZeroBasedStages,
+} from "../portal/lib/in-browser-converter";
 import { normalizeManifestStages, type CaseManifest } from "../src/treatment-viewer/stage-manifest";
 import { setModelProgressCallback, resetModelProgress } from "../src/treatment-viewer/model-loader";
 import * as fs from "fs";
@@ -233,6 +237,23 @@ describe("Multi-File Simultaneous Upload & Edit Cache Busting", () => {
     // Re-tagging replaces previous version query
     const retagged = appendVersion(tagged, 1794200000);
     expect(retagged).toBe("https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/case-123/Niya%20Upper%20jaw%20-%2001%20-%20Model.glb?v=1794200000");
+  });
+
+  it("detects explicit Template folders and extracts 00 template without inflating 01..N stage count", () => {
+    expect(isTemplateArchivePath("Aibel UPPER/01 Template/tooth_11.obj")).toBe(true);
+    expect(isTemplateArchivePath("obj/Template.stl")).toBe(true);
+    expect(isTemplateArchivePath("00 segmented/01/tooth_11.obj")).toBe(false);
+
+    const stagesMap = new Map<number, any>();
+    stagesMap.set(0, { teeth: [new Uint8Array([1])], attachments: [], labels: [] });
+    stagesMap.set(1, { teeth: [new Uint8Array([2])], attachments: [], labels: [] });
+    stagesMap.set(14, { teeth: [new Uint8Array([3])], attachments: [], labels: [] });
+
+    const extracted = normalizeZeroBasedStages(stagesMap);
+    expect(extracted).not.toBeNull();
+    expect(stagesMap.has(0)).toBe(false);
+    expect(stagesMap.size).toBe(2);
+    expect(stagesMap.has(14)).toBe(true);
   });
 });
 

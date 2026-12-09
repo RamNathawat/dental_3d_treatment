@@ -95,11 +95,19 @@ export interface Viewport {
   getCameraLocked?(): boolean;
   setPanMode?(enabled: boolean): void;
   getPanMode?(): boolean;
+  setHoverEnabled?(enabled: boolean): void;
+  requestRender?(): void;
   /** Projects a 3D coordinate in scan space to 2D canvas pixel coordinates. */
   projectPoint?(
     point: { x: number; y: number; z: number },
     layerId?: string,
   ): { x: number; y: number; visible: boolean; depth?: number } | null;
+  /** Picks a 3D surface point in a layer's local space from browser client coordinates. */
+  pickLayerPoint?(
+    clientX: number,
+    clientY: number,
+    targetLayerId?: string,
+  ): { layerId: string; point: { x: number; y: number; z: number } } | null;
 
   setLayerVisible(id: string, visible: boolean): void;
   /** `opacity` is 0 (invisible) to 1 (solid). */

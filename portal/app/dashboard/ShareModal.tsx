@@ -30,6 +30,7 @@ import {
   getCaseTrayInfo,
   buildWhatsAppShareText,
   getWhatsAppShareUrl,
+  type CachedArchCounts,
 } from "@/lib/case-tray-info";
 import WhatsAppIcon from "./WhatsAppIcon";
 import { createClient } from "@/lib/supabase/client";
@@ -49,6 +50,7 @@ interface ShareModalProps {
   isOpen: boolean;
   onClose: () => void;
   caseItem: DentalCase;
+  cachedCounts?: CachedArchCounts;
   doctorName?: string;
   allCases?: DentalCase[];
   doctors?: DoctorRecord[];
@@ -63,6 +65,7 @@ export default function ShareModal({
   isOpen,
   onClose,
   caseItem,
+  cachedCounts,
   doctorName = "Doctor",
   allCases,
   doctors = [],
@@ -73,6 +76,8 @@ export default function ShareModal({
   onToast,
 }: ShareModalProps) {
   const [currentCase, setCurrentCase] = useState<DentalCase>(caseItem);
+  const [resolvedManifestCounts, setResolvedManifestCounts] = useState<CachedArchCounts | null>(null);
+  const [customTemplates, setCustomTemplates] = useState<number | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedDraft, setCopiedDraft] = useState(false);
   const [recipientEmail, setRecipientEmail] = useState("");
@@ -110,6 +115,10 @@ export default function ShareModal({
 
     loadedCaseIdRef.current = caseItem.id;
     setCurrentCase(caseItem);
+    setResolvedManifestCounts(null);
+    setCustomTemplates(
+      caseItem.doctor_notes?.aligner_counts?.templates ?? cachedCounts?.templates ?? null
+    );
 
     // Initialize access state
     const access = getCaseLinkAccess(caseItem);
@@ -212,10 +221,100 @@ export default function ShareModal({
     setShowDatePicker(false);
   }, [isOpen, caseItem, allCases, doctors, clinics]);
 
+  // Self-heal arch & template counts from manifest.json if case row doesn't have per-arch breakdown
+  useEffect(() => {
+    if (!isOpen || !currentCase?.id) return;
+    const hasExplicitCounts = Boolean(
+      (currentCase.upper_stages != null && currentCase.lower_stages != null) ||
+      currentCase.doctor_notes?.aligner_counts?.upper != null ||
+      cachedCounts?.upper != null
+    );
+    if (hasExplicitCounts && (cachedCounts?.templates != null || currentCase.doctor_notes?.aligner_counts?.templates != null)) {
+      return;
+    }
+
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch(
+          `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${currentCase.id}/manifest.json?t=${Date.now()}`
+        );
+        if (!res.ok || !active) return;
+        const manifest = await res.json();
+
+        let upper = (manifest.upperStagesCount as number) || manifest.doctorNotes?.aligner_counts?.upper || 0;
+        let lower = (manifest.lowerStagesCount as number) || manifest.doctorNotes?.aligner_counts?.lower || 0;
+        let templates = manifest.doctorNotes?.aligner_counts?.templates as number | undefined;
+        let upperTemplates = manifest.doctorNotes?.aligner_counts?.upper_templates as number | undefined;
+        let lowerTemplates = manifest.doctorNotes?.aligner_counts?.lower_templates as number | undefined;
+
+        if (templates == null && Array.isArray(manifest.templateStages) && manifest.templateStages.length > 0) {
+          let uT = 0;
+          let lT = 0;
+          for (const ts of manifest.templateStages) {
+            if (ts.upper) uT++;
+            if (ts.lower) lT++;
+          }
+          if (uT > 0 || lT > 0) {
+            upperTemplates = uT;
+            lowerTemplates = lT;
+            templates = uT + lT;
+          } else {
+            templates = manifest.templateStages.length;
+          }
+        }
+
+        if ((!upper || !lower) && Array.isArray(manifest.treatmentStages)) {
+          let uCount = 0;
+          let lCount = 0;
+          for (const st of manifest.treatmentStages) {
+            if (st.upper) uCount++;
+            if (st.lower) lCount++;
+          }
+          if (!upper && uCount > 0) upper = uCount;
+          if (!lower && lCount > 0) lower = lCount;
+        }
+
+        if (active && (upper > 0 || lower > 0 || templates != null)) {
+          const effU = upper || currentCase.total_stages || 1;
+          const effL = lower || currentCase.total_stages || 1;
+          setResolvedManifestCounts({
+            upper: effU,
+            lower: effL,
+            total: effU + effL,
+            isUnequal: effU !== effL,
+            templates,
+            upperTemplates,
+            lowerTemplates,
+          });
+          if (templates != null) {
+            setCustomTemplates((prev) => (prev === null ? templates! : prev));
+          }
+        }
+      } catch {
+        // ignore network errors
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [isOpen, currentCase, cachedCounts]);
+
   if (!isOpen) return null;
 
   const stages = currentCase.total_stages || 1;
-  const trayInfo = getCaseTrayInfo(currentCase);
+  const baseTrayInfo = getCaseTrayInfo(currentCase, resolvedManifestCounts || cachedCounts);
+  const trayInfo =
+    customTemplates != null && customTemplates !== baseTrayInfo.totalTemplates
+      ? getCaseTrayInfo(currentCase, {
+          upper: baseTrayInfo.upper,
+          lower: baseTrayInfo.lower,
+          total: baseTrayInfo.total,
+          isUnequal: baseTrayInfo.isUnequal,
+          templates: customTemplates,
+        })
+      : baseTrayInfo;
   const displayName = currentCase.patient_name
     .replace(/\s*\[(Upper|Lower|Dual)\]/i, "")
     .trim();
@@ -369,9 +468,13 @@ export default function ShareModal({
 
   // Dynamic Email Subject & Body tailored to recipient
   const emailSubject = (() => {
+    const tplSuffix =
+      trayInfo.totalTemplates > 0
+        ? ` + ${trayInfo.totalTemplates} ${trayInfo.totalTemplates === 1 ? "Template" : "Templates"}`
+        : "";
     const baseInfo = trayInfo.isUnequal
-      ? `(Upper: ${trayInfo.upper} · Lower: ${trayInfo.lower} · ${trayInfo.total} Trays)`
-      : `(${stages} Stages · ${trayInfo.total} Trays)`;
+      ? `(Upper: ${trayInfo.upper} · Lower: ${trayInfo.lower} · ${trayInfo.total} Aligners${tplSuffix})`
+      : `(${stages} Stages · ${trayInfo.total} Aligners${tplSuffix})`;
 
     if (recipientType === "doctor" && doctorDisplayName) {
       return `[3D Treatment Plan] ${displayName} ${baseInfo} - Ready for Clinical Review`;
@@ -391,6 +494,10 @@ export default function ShareModal({
     }
 
     const senderSignOff = brandName || `Dr. ${doctorName}\nOrthodontic 3D Clinical Studio`;
+    const templateLine =
+      trayInfo.totalTemplates > 0
+        ? `\n• Attachment Templates: ${trayInfo.templateBadgeText} (counts as ${trayInfo.totalTemplates} separate aligner ${trayInfo.totalTemplates === 1 ? "tray" : "trays"} for pricing)`
+        : "";
 
     return `${greeting}
 
@@ -398,7 +505,7 @@ The interactive 3D orthodontic treatment progression plan for ${displayName} is 
 
 • Patient Name: ${displayName}
 • Patient ID: ${currentCase.patient_id || "N/A"}${doctorDisplayName ? `\n• Prescribing Doctor: ${doctorDisplayName}` : ""}${clinicDisplayName ? `\n• Clinic / Practice: ${clinicDisplayName}` : ""}
-• Treatment Trays: ${trayInfo.metadataBadgeText}
+• Treatment Trays: ${trayInfo.prescriptionText}${templateLine}
 • Progression Stages: ${stages} Stages (${trayInfo.archBadgeText})${currentCase.patient_age ? `\n• Patient Age: ${currentCase.patient_age} yrs` : ""}
 
 🔗 Interactive 3D Progression Link:
@@ -447,12 +554,49 @@ ${senderSignOff}`;
     setTimeout(() => setCopiedLink(false), 2500);
   }
 
+  async function handleSelectTemplates(nextTemplates: number) {
+    setCustomTemplates(nextTemplates);
+    const existingNotes =
+      currentCase.doctor_notes && typeof currentCase.doctor_notes === "object"
+        ? currentCase.doctor_notes
+        : {};
+    const nextAlignerCounts = {
+      ...(existingNotes.aligner_counts || {}),
+      upper: trayInfo.upper,
+      lower: trayInfo.lower,
+      total: trayInfo.total,
+      is_unequal: trayInfo.isUnequal,
+      templates: nextTemplates,
+    };
+    const updatedNotes = {
+      ...existingNotes,
+      aligner_counts: nextAlignerCounts,
+    };
+    const updatedCase: DentalCase = {
+      ...currentCase,
+      doctor_notes: updatedNotes,
+      updated_at: new Date().toISOString(),
+    };
+    setCurrentCase(updatedCase);
+    if (onCaseUpdated) onCaseUpdated(updatedCase);
+    try {
+      await supabase
+        .from("cases")
+        .update({ doctor_notes: updatedNotes, updated_at: updatedCase.updated_at })
+        .eq("id", currentCase.id);
+    } catch {
+      // non-fatal cache update
+    }
+  }
+
   function handleShareWhatsApp(targetPhone?: string, recipientLabel?: string) {
     const text = buildWhatsAppShareText({
       patientName: displayName,
       patientId: currentCase.patient_id,
       stages,
       metadataBadgeText: trayInfo.metadataBadgeText,
+      templateCount: trayInfo.totalTemplates,
+      templateBadgeText: trayInfo.templateBadgeText,
       archBadgeText: trayInfo.archBadgeText,
       clinicName: clinicDisplayName,
       doctorName: doctorDisplayName,
@@ -887,7 +1031,29 @@ ${senderSignOff}`;
                   </>
                 )}
                 <span>•</span>
-                <span>{trayInfo.metadataBadgeText}</span>
+                <span>{trayInfo.prescriptionText}</span>
+              </div>
+              <div className="flex items-center gap-1.5 pt-1.5 flex-wrap">
+                <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                  Templates (extra trays):
+                </span>
+                {[0, 1, 2].map((cnt) => {
+                  const active = trayInfo.totalTemplates === cnt;
+                  return (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => handleSelectTemplates(cnt)}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-all ${
+                        active
+                          ? "bg-indigo-600 text-white border-indigo-600 shadow-2xs"
+                          : "bg-white dark:bg-[#1A2234] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400"
+                      }`}
+                    >
+                      {cnt === 0 ? "0 (Refinement)" : `+${cnt} Template${cnt > 1 ? "s" : ""}`}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 

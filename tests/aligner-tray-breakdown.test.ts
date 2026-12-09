@@ -162,4 +162,79 @@ describe("Aligner Tray Breakdown for Equal & Unequal Arch Stages", () => {
       "https://api.whatsapp.com/send?phone=917034224326&text=Review%203D%3A%20https%3A%2F%2Fexample.com",
     );
   });
+
+  it("tracks separate template counts for dual-arch unequal, single-arch, and refinement cases", () => {
+    const dualUnequal: TrayBreakdownCase = {
+      patient_name: "Abhinav",
+      total_stages: 16,
+      upper_stages: 14,
+      lower_stages: 16,
+      doctor_notes: {
+        aligner_counts: {
+          upper: 14,
+          lower: 16,
+          total: 30,
+          is_unequal: true,
+          templates: 2,
+          upper_templates: 1,
+          lower_templates: 1,
+        },
+      },
+    };
+    const dualInfo = getCaseTrayInfo(dualUnequal);
+    expect(dualInfo.totalTemplates).toBe(2);
+    expect(dualInfo.templateBadgeText).toBe("2 Templates (1U + 1L)");
+    expect(dualInfo.prescriptionText).toBe("30 Aligners (Upper: 14 · Lower: 16) + 2 Templates");
+
+    const lowerOnly: TrayBreakdownCase = {
+      patient_name: "Patient [Lower]",
+      total_stages: 14,
+      upper_stages: 0,
+      lower_stages: 14,
+      doctor_notes: null,
+    };
+    const lowerInfo = getCaseTrayInfo(lowerOnly);
+    expect(lowerInfo.totalTemplates).toBe(1);
+    expect(lowerInfo.prescriptionText).toBe("14 Aligners + 1 Template (Lower Arch Only)");
+
+    const refinementNoTpl: TrayBreakdownCase = {
+      patient_name: "Refinement Patient",
+      total_stages: 8,
+      upper_stages: 8,
+      lower_stages: 8,
+      is_refinement: true,
+    };
+    expect(getCaseTrayInfo(refinementNoTpl).totalTemplates).toBe(0);
+
+    const refinementLostAttachment: TrayBreakdownCase = {
+      patient_name: "Refinement Patient",
+      total_stages: 8,
+      upper_stages: 8,
+      lower_stages: 8,
+      is_refinement: true,
+      doctor_notes: {
+        aligner_counts: {
+          upper: 8,
+          lower: 8,
+          total: 16,
+          is_unequal: false,
+          templates: 1,
+        },
+      },
+    };
+    const lostInfo = getCaseTrayInfo(refinementLostAttachment);
+    expect(lostInfo.totalTemplates).toBe(1);
+    expect(lostInfo.prescriptionText).toBe("16 Aligners (8 Upper + 8 Lower) + 1 Template");
+
+    const waText = buildWhatsAppShareText({
+      patientName: "Abhinav",
+      stages: 16,
+      metadataBadgeText: dualInfo.metadataBadgeText,
+      templateCount: dualInfo.totalTemplates,
+      templateBadgeText: dualInfo.templateBadgeText,
+      archBadgeText: dualInfo.archBadgeText,
+      shareUrl: "https://example.com/treatment?case=abc",
+    });
+    expect(waText).toContain("*Templates:* 2 Templates (1U + 1L)");
+  });
 });

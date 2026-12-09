@@ -79,6 +79,17 @@ export class FakeViewport implements Viewport, ViewController {
     return { x: 100, y: 100, visible: true };
   }
 
+  mockPickResult: { layerId: string; point: { x: number; y: number; z: number } } | null = null;
+
+  pickLayerPoint(
+    _clientX: number,
+    _clientY: number,
+    targetLayerId?: string,
+  ): { layerId: string; point: { x: number; y: number; z: number } } | null {
+    if (this.mockPickResult) return this.mockPickResult;
+    return targetLayerId ? { layerId: targetLayerId, point: { x: 1.5, y: -2.0, z: 22.5 } } : null;
+  }
+
   setLayerVisible(id: string, visible: boolean): void {
     this.visibilityChanges.push({ id, visible });
   }

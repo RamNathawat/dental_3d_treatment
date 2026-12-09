@@ -31,18 +31,31 @@ import {
   Vector3,
 } from "three";
 import type { Viewport } from "../../viewer/viewport";
+import { enableAcceleratedRaycast } from "../../viewer/mesh-bvh";
 import { computeAnatomicalColors } from "../../viewer/three-viewport";
 import type { CaseManifest } from "../stage-manifest";
 import { loadStageGeometries } from "../model-loader";
 import {
   DEFAULT_BLOCKOUT_PROTOCOL,
   type BlockoutProtocol,
+  type SculptBoundaryContext,
   type SculptBrushStroke,
   type SculptMode,
   type StageBlockoutResult,
 } from "./types";
 import { generateBlockout } from "./blockout-generator";
-import { WaxSculptor, type SculptStrokeEvent } from "./wax-sculptor";
+import { buildConformalMeshContext, snapContactToLocalGap } from "./wax-wedge-generator";
+import {
+  WaxSculptor,
+  type SculptStrokeEvent,
+  type SmartPocketPreview,
+} from "./wax-sculptor";
+import { generateVolumetricSculptWax } from "./volumetric-wax-brush";
+import type {
+  BlockoutWorkerRequest,
+  BlockoutWorkerResponse,
+  SerializedLayerBuffers,
+} from "./blockout-worker";
 import {
   buildCombinedPrintableGeometry,
   createBatchStlZip,
@@ -67,6 +80,7 @@ export interface BlockoutStudioOptions {
   onStageChange?: (stageIndex: number) => void;
   onArchChange?: (arch: "upper" | "lower") => void;
   onTabChange?: (tab: "blockout" | "sculpt" | "prep") => void;
+  isAttachmentsVisible?: () => boolean;
 }
 
 export class BlockoutStudio {
@@ -101,8 +115,13 @@ export class BlockoutStudio {
     },
   };
 
-  // Cache of processed stages for the current arch
+  // Cache of processed stages for the current arch (+ preserved per-arch cache for instant arch switching!)
   private stageResults = new Map<number, StageBlockoutResult>();
+  private archStageCache = new Map<
+    "upper" | "lower",
+    { protocolKey: string; results: Map<number, StageBlockoutResult> }
+  >();
+  private protocolResultCache = new Map<string, StageBlockoutResult>();
   // Distinct sculpt deltas & spatial strokes per stage
   private stageSculptDeltas = new Map<
     number,
@@ -110,11 +129,47 @@ export class BlockoutStudio {
   >();
   private stageSculptStrokes = new Map<number, SculptBrushStroke[]>();
 
-  // 3D Objects in Viewport Scene
+  // 3D Objects in Viewport Scene (4 independent GPU wax layers for 0.05 ms instant toggling & 60fps sliders)
   private threeScene: Scene | null = null;
   private threeCamera: PerspectiveCamera | null = null;
-  private waxMesh: Mesh | null = null;
+  private waxMesh: Mesh | null = null; // Layer 1: Step 1 Interproximal Wedges
+  private gingivalMesh: Mesh | null = null; // Layer 2: Step 1 Gingival Margin Relief
+  private undercutMesh: Mesh | null = null; // Layer 3: Step 1 Dentition Undercuts
+  private sculptMesh: Mesh | null = null; // Layer 4: Step 2 Volumetric Wax Carver Solids
+  private liveSculptMesh: Mesh | null = null;
+  private smartPocketHighlightMesh: Mesh | null = null;
+  private smartPocketHighlightMat: MeshBasicMaterial | null = null;
   private waxMaterial: MeshPhysicalMaterial;
+  private builtInterproxKey = "";
+  private builtGingivalKey = "";
+  private builtUndercutKey = "";
+  private builtProxThicknessMm = 0.6;
+  private builtGingReliefMm = 0.3;
+
+  // Dedicated Off-Main-Thread Web Worker (single-slot latest-wins queue) + Parallel Background Pre-warmer
+  private blockoutWorker: Worker | null = null;
+  private workerRegisteredMeshes = new Set<string>();
+  private workerJobSeq = 0;
+  private latestInteractiveJobId = 0;
+  private workerBusy = false;
+  private pendingInteractiveCompute: (() => void) | null = null;
+  private workerPendingJobs = new Map<
+    number,
+    {
+      resolve: (resp: BlockoutWorkerResponse) => void;
+      reject: (err: Error) => void;
+    }
+  >();
+  private prewarmToken = 0;
+  private prewarmTimerId: ReturnType<typeof setTimeout> | null = null;
+  private prewarmWorkers: Worker[] = [];
+  private isMounted = false;
+  private lastAppliedResultRef: StageBlockoutResult | null = null;
+  private playTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  private playWaitingForStageIdx: number | null = null;
+  private isHeatmapApplied = false;
+  private lastMarkersKey = "";
+  private lastToothChartKey = "";
   private sculptor: WaxSculptor | null = null;
   private contactMarkersGroup: Group | null = null;
   private embrasureSilhouettesGroup: Group | null = null;
@@ -126,17 +181,26 @@ export class BlockoutStudio {
   // Draggable Contact Markers Interaction
   private isAddingContactMode = false;
   private activeDraggedMarker: Mesh | null = null;
+  private dragStartPos = new Vector3();
   private hoveredMarker: Mesh | null = null;
   private markerRaycaster = new Raycaster();
   private markerPointerPos = new Vector2();
   private dragFallbackPlane = new Plane();
   private dragPlaneNormal = new Vector3();
   private dragPlaneHit = new Vector3();
+  private markerActiveTouchPointers = new Set<number>();
+  private markerSuppressTouchUntilAllUp = false;
   private markerBoundTarget: HTMLElement | null = null;
   private onPointerMoveBound: ((e: PointerEvent) => void) | null = null;
   private onPointerDownBound: ((e: PointerEvent) => void) | null = null;
   private onPointerUpBound: ((e: PointerEvent) => void) | null = null;
   private onDblClickBound: ((e: MouseEvent) => void) | null = null;
+  private onBlockoutKeyDownBound: ((e: KeyboardEvent) => void) | null = null;
+
+  // Step 1 Blockout Protocol Undo / Redo History
+  private protocolUndoStack: BlockoutProtocol[] = [];
+  private protocolRedoStack: BlockoutProtocol[] = [];
+  private readonly maxProtocolHistory = 40;
 
   // UI State
   private activeTab: "blockout" | "sculpt" | "prep" = "blockout";
@@ -145,6 +209,8 @@ export class BlockoutStudio {
   private isPlaying = false;
   private playIntervalId: ReturnType<typeof setInterval> | null = null;
   private sliderDebounceId: ReturnType<typeof setTimeout> | null = null;
+  private markerRecomputeRafId: number | null = null;
+  private sculptRecomputeRafId: number | null = null;
   private persistDebounceId: ReturnType<typeof setTimeout> | null = null;
   private hasMountedHydration = false;
 
@@ -152,6 +218,7 @@ export class BlockoutStudio {
   private onStageChangeCallback?: (stageIndex: number) => void;
   private onArchChangeCallback?: (arch: "upper" | "lower") => void;
   private onTabChangeCallback?: (tab: "blockout" | "sculpt" | "prep") => void;
+  private isAttachmentsVisibleCallback?: () => boolean;
 
   constructor(options: BlockoutStudioOptions) {
     this.viewport = options.viewport;
@@ -164,6 +231,7 @@ export class BlockoutStudio {
     this.onStageChangeCallback = options.onStageChange;
     this.onArchChangeCallback = options.onArchChange;
     this.onTabChangeCallback = options.onTabChange;
+    this.isAttachmentsVisibleCallback = options.isAttachmentsVisible;
 
     this.threeScene = this.viewport.getThreeScene
       ? this.viewport.getThreeScene()
@@ -194,6 +262,8 @@ export class BlockoutStudio {
 
   public mount(container: HTMLElement): void {
     this.container = container;
+    this.isMounted = true;
+    this.initBlockoutWorker();
     try {
       this.initWaxMesh();
     } catch (e) {
@@ -212,16 +282,35 @@ export class BlockoutStudio {
     this.renderUI();
     try {
       this.loadCurrentStageBlockout();
+      this.scheduleBackgroundPrewarm();
     } catch (e) {
       console.warn("loadCurrentStageBlockout warning:", e);
     }
   }
 
   public unmount(): void {
+    this.isMounted = false;
     this.stopPlayback();
+    this.disposeBlockoutWorker();
     if (this.sliderDebounceId !== null) {
       clearTimeout(this.sliderDebounceId);
       this.sliderDebounceId = null;
+    }
+    if (this.markerRecomputeRafId !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.markerRecomputeRafId);
+      } else {
+        clearTimeout(this.markerRecomputeRafId);
+      }
+      this.markerRecomputeRafId = null;
+    }
+    if (this.sculptRecomputeRafId !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.sculptRecomputeRafId);
+      } else {
+        clearTimeout(this.sculptRecomputeRafId);
+      }
+      this.sculptRecomputeRafId = null;
     }
     const domEl = this.markerBoundTarget ?? this.getCanvasDomElement();
     if (domEl) {
@@ -237,6 +326,10 @@ export class BlockoutStudio {
       window.removeEventListener("pointerup", this.onPointerUpBound, { capture: true });
       window.removeEventListener("pointercancel", this.onPointerUpBound, { capture: true });
     }
+    if (this.onBlockoutKeyDownBound && typeof window !== "undefined") {
+      window.removeEventListener("keydown", this.onBlockoutKeyDownBound);
+      this.onBlockoutKeyDownBound = null;
+    }
     this.markerBoundTarget = null;
     this.activeDraggedMarker = null;
     this.hoveredMarker = null;
@@ -250,15 +343,51 @@ export class BlockoutStudio {
       this.sculptor.dispose();
       this.sculptor = null;
     }
-    if (this.waxMesh) {
-      if (this.waxMesh.parent) {
-        this.waxMesh.parent.remove(this.waxMesh);
-      } else if (this.threeScene) {
-        this.threeScene.remove(this.waxMesh);
+    for (const meshRef of [
+      this.waxMesh,
+      this.gingivalMesh,
+      this.undercutMesh,
+      this.sculptMesh,
+    ]) {
+      if (meshRef) {
+        if (meshRef.parent) {
+          meshRef.parent.remove(meshRef);
+        } else if (this.threeScene) {
+          this.threeScene.remove(meshRef);
+        }
+        meshRef.geometry.dispose();
       }
-      this.waxMesh.geometry.dispose();
-      this.waxMesh = null;
     }
+    this.waxMesh = null;
+    this.gingivalMesh = null;
+    this.undercutMesh = null;
+    this.sculptMesh = null;
+    this.lastAppliedResultRef = null;
+    this.clearBuiltLayerKeys();
+    if (this.liveSculptMesh) {
+      if (this.liveSculptMesh.parent) {
+        this.liveSculptMesh.parent.remove(this.liveSculptMesh);
+      } else if (this.threeScene) {
+        this.threeScene.remove(this.liveSculptMesh);
+      }
+      this.liveSculptMesh.geometry.dispose();
+      this.liveSculptMesh = null;
+    }
+    if (this.smartPocketHighlightMesh) {
+      if (this.smartPocketHighlightMesh.parent) {
+        this.smartPocketHighlightMesh.parent.remove(this.smartPocketHighlightMesh);
+      } else if (this.threeScene) {
+        this.threeScene.remove(this.smartPocketHighlightMesh);
+      }
+      this.smartPocketHighlightMesh.geometry.dispose();
+      this.smartPocketHighlightMesh = null;
+    }
+    if (this.smartPocketHighlightMat) {
+      this.smartPocketHighlightMat.dispose();
+      this.smartPocketHighlightMat = null;
+    }
+    this.protocolResultCache.clear();
+    this.archStageCache.clear();
     if (this.contactMarkersGroup) {
       if (this.contactMarkersGroup.parent) {
         this.contactMarkersGroup.parent.remove(this.contactMarkersGroup);
@@ -367,8 +496,9 @@ export class BlockoutStudio {
   public toggleWaxOverlay(show?: boolean): boolean {
     this.showWaxOverlay =
       typeof show === "boolean" ? show : !this.showWaxOverlay;
-    if (this.waxMesh) {
-      this.waxMesh.visible = this.showWaxOverlay;
+    this.syncWaxLayerVisibility();
+    if (this.liveSculptMesh && !this.showWaxOverlay) {
+      this.liveSculptMesh.visible = false;
     }
     if (this.contactMarkersGroup) {
       this.contactMarkersGroup.visible = this.showContactMarkers;
@@ -378,27 +508,51 @@ export class BlockoutStudio {
         this.showWaxOverlay && this.showEmbrasureSilhouettes;
     }
     this.syncOverlayCheckboxes();
+    this.viewport.requestRender?.();
     return this.showWaxOverlay;
   }
 
   public toggleEmbrasureSilhouettes(show?: boolean): boolean {
     this.showEmbrasureSilhouettes =
       typeof show === "boolean" ? show : !this.showEmbrasureSilhouettes;
+    if (
+      this.showEmbrasureSilhouettes &&
+      (!this.embrasureSilhouettesGroup ||
+        this.embrasureSilhouettesGroup.children.length === 0)
+    ) {
+      const currentResult = this.stageResults.get(this.currentStageIndex);
+      if (currentResult) {
+        this.applyResultTo3D(currentResult);
+      }
+    }
     if (this.embrasureSilhouettesGroup) {
       this.embrasureSilhouettesGroup.visible =
         this.showEmbrasureSilhouettes && this.showWaxOverlay;
     }
     this.syncOverlayCheckboxes();
+    this.viewport.requestRender?.();
     return this.showEmbrasureSilhouettes;
   }
 
   public toggleContactMarkers(show?: boolean): boolean {
     this.showContactMarkers =
       typeof show === "boolean" ? show : !this.showContactMarkers;
+    if (
+      this.showContactMarkers &&
+      (!this.contactMarkersGroup ||
+        this.contactMarkersGroup.children.length === 0 ||
+        this.lastMarkersKey === "hidden")
+    ) {
+      const currentResult = this.stageResults.get(this.currentStageIndex);
+      if (currentResult) {
+        this.applyResultTo3D(currentResult);
+      }
+    }
     if (this.contactMarkersGroup) {
       this.contactMarkersGroup.visible = this.showContactMarkers;
     }
     this.syncOverlayCheckboxes();
+    this.viewport.requestRender?.();
     return this.showContactMarkers;
   }
 
@@ -428,9 +582,13 @@ export class BlockoutStudio {
         tr.style.borderLeft = isSel ? "3px solid #facc15" : "";
       });
 
+    const activeFocusKey =
+      (this.protocol.singleGapFocusKey && this.protocol.singleGapFocusKey !== "all"
+        ? this.protocol.singleGapFocusKey
+        : key) || (this.isUpper ? "11-21" : "41-31");
     const focusPill = this.container?.querySelector(".bo-wax-focus-pill");
-    if (focusPill && this.protocol.singleGapFocusKey !== "all" && key) {
-      focusPill.innerHTML = `Active Focus: <strong style="color:#facc15;">${key}</strong> <span style="color:#64748b;">(Click any row or 3D sphere to inspect another gap)</span>`;
+    if (focusPill && this.protocol.singleGapFocusKey !== "all" && (key || activeFocusKey)) {
+      focusPill.innerHTML = `Active Focus: <strong style="color:#facc15;">${key || activeFocusKey}</strong> <span style="color:#64748b;">(Click any row or 3D sphere to inspect another gap)</span>`;
     }
 
     this.protocol.selectedContactKey = key;
@@ -480,8 +638,57 @@ export class BlockoutStudio {
     return this.currentStageIndex;
   }
 
+  private isContactKeyForArch(key: string, isUpper: boolean): boolean {
+    if (!key || key === "all") return true;
+    if (key.startsWith("UC")) return isUpper;
+    if (key.startsWith("LC")) return !isUpper;
+    const m = /^(\d+)-(\d+)$/.exec(key);
+    if (!m) return true;
+    const tA = Number(m[1]);
+    const tB = Number(m[2]);
+    const aUpper = tA >= 11 && tA <= 28;
+    const bUpper = tB >= 11 && tB <= 28;
+    const aLower = tA >= 31 && tA <= 48;
+    const bLower = tB >= 31 && tB <= 48;
+    if (isUpper) return aUpper && bUpper;
+    return aLower && bLower;
+  }
+
+  private buildArchProtocolSignature(): string {
+    return JSON.stringify({
+      ip: this.protocol.interproximal,
+      sg: this.protocol.singleGapFocusKey ?? "all",
+      cm: this.protocol.colorMode ?? "clinical",
+      g: this.protocol.gingival,
+      uc: {
+        enabled: this.protocol.undercut.enabled,
+        maxDepthMm: this.protocol.undercut.maxDepthMm,
+        draftAngleDeg: this.protocol.undercut.draftAngleDeg,
+        perTooth: this.protocol.undercut.perTooth,
+      },
+      tx: this.protocol.insertionAxis.tiltX,
+      ty: this.protocol.insertionAxis.tiltY,
+      co: this.protocol.contactOverrides ?? null,
+      cc: this.protocol.customContacts ?? null,
+      dc: this.protocol.disabledContacts ?? null,
+    });
+  }
+
   public setArch(arch: "upper" | "lower"): void {
     if ((arch === "upper") === this.isUpper) return;
+    const outgoingArch: "upper" | "lower" = this.isUpper ? "upper" : "lower";
+    const outgoingSig = this.buildArchProtocolSignature();
+    if (
+      this.stageResults.size > 0 &&
+      this.stageSculptDeltas.size === 0 &&
+      this.stageSculptStrokes.size === 0
+    ) {
+      this.archStageCache.set(outgoingArch, {
+        protocolKey: outgoingSig,
+        results: new Map(this.stageResults),
+      });
+    }
+
     this.isUpper = arch === "upper";
     if (
       this.protocol.singleGapFocusKey &&
@@ -496,12 +703,45 @@ export class BlockoutStudio {
       this.protocol.selectedContactKey = null;
     }
     this.stopPlayback();
+    this.cancelBackgroundPrewarm();
     this.protocol.insertionAxis.y = this.isUpper ? -1 : 1;
     this.stageResults.clear();
+    this.protocolResultCache.clear();
+    const incomingSig = this.buildArchProtocolSignature();
+    const cachedArch = this.archStageCache.get(arch);
+    if (cachedArch && cachedArch.protocolKey === incomingSig) {
+      cachedArch.results.forEach((res, k) => this.stageResults.set(k, res));
+    }
+    this.lastAppliedResultRef = null;
+    this.clearBuiltLayerKeys();
+    this.lastMarkersKey = "";
+    this.lastToothChartKey = "";
     this.stageSculptDeltas.clear();
     this.stageSculptStrokes.clear();
-    if (this.waxMesh && this.waxMesh.parent) {
-      this.waxMesh.parent.remove(this.waxMesh);
+    for (const meshRef of [
+      this.waxMesh,
+      this.gingivalMesh,
+      this.undercutMesh,
+      this.sculptMesh,
+    ]) {
+      if (meshRef) {
+        meshRef.visible = false;
+        if (meshRef.parent) {
+          meshRef.parent.remove(meshRef);
+        }
+      }
+    }
+    if (this.liveSculptMesh) {
+      this.liveSculptMesh.visible = false;
+      if (this.liveSculptMesh.parent) {
+        this.liveSculptMesh.parent.remove(this.liveSculptMesh);
+      }
+    }
+    if (this.smartPocketHighlightMesh) {
+      this.smartPocketHighlightMesh.visible = false;
+      if (this.smartPocketHighlightMesh.parent) {
+        this.smartPocketHighlightMesh.parent.remove(this.smartPocketHighlightMesh);
+      }
     }
     if (this.contactMarkersGroup && this.contactMarkersGroup.parent) {
       this.contactMarkersGroup.parent.remove(this.contactMarkersGroup);
@@ -519,17 +759,210 @@ export class BlockoutStudio {
       this.onArchChangeCallback(arch);
     }
     this.loadCurrentStageBlockout();
+    this.scheduleBackgroundPrewarm();
     this.updateUI();
+    this.syncWaxModeUI();
+  }
+
+  private cloneProtocolSnapshot(): BlockoutProtocol {
+    return {
+      insertionAxis: { ...this.protocol.insertionAxis },
+      interproximal: { ...this.protocol.interproximal },
+      gingival: { ...this.protocol.gingival },
+      undercut: {
+        ...this.protocol.undercut,
+        perTooth: { ...this.protocol.undercut.perTooth },
+      },
+      printPrep: {
+        shrinkageScalePercent: this.protocol.printPrep.shrinkageScalePercent,
+        drainHoles: this.protocol.printPrep.drainHoles.map((h) => ({
+          ...h,
+          position: [...h.position] as [number, number, number],
+          normal: [...h.normal] as [number, number, number],
+        })),
+      },
+      contactOverrides: this.protocol.contactOverrides
+        ? Object.fromEntries(
+            Object.entries(this.protocol.contactOverrides).map(([k, v]) => [
+              k,
+              [v[0], v[1], v[2]] as [number, number, number],
+            ]),
+          )
+        : undefined,
+      customContacts: this.protocol.customContacts
+        ? this.protocol.customContacts.map((c) => ({
+            ...c,
+            position: [c.position[0], c.position[1], c.position[2]] as [number, number, number],
+          }))
+        : undefined,
+      disabledContacts: this.protocol.disabledContacts
+        ? { ...this.protocol.disabledContacts }
+        : undefined,
+      singleGapFocusKey: this.protocol.singleGapFocusKey,
+      selectedContactKey: this.protocol.selectedContactKey,
+      colorMode: this.protocol.colorMode,
+    };
+  }
+
+  private pushProtocolUndoSnapshot(): void {
+    this.protocolUndoStack.push(this.cloneProtocolSnapshot());
+    if (this.protocolUndoStack.length > this.maxProtocolHistory) {
+      this.protocolUndoStack.shift();
+    }
+    this.protocolRedoStack = [];
+    this.updateBlockoutUndoRedoButtons();
+  }
+
+  public undoBlockout(): boolean {
+    const prev = this.protocolUndoStack.pop();
+    if (!prev) return false;
+    this.protocolRedoStack.push(this.cloneProtocolSnapshot());
+    this.applyProtocolSnapshot(prev);
+    return true;
+  }
+
+  public redoBlockout(): boolean {
+    const next = this.protocolRedoStack.pop();
+    if (!next) return false;
+    this.protocolUndoStack.push(this.cloneProtocolSnapshot());
+    this.applyProtocolSnapshot(next);
+    return true;
+  }
+
+  private applyProtocolSnapshot(snap: BlockoutProtocol): void {
+    this.cancelBackgroundPrewarm();
+    this.protocol = snap;
+    this.selectedContactKey =
+      snap.selectedContactKey ??
+      (snap.singleGapFocusKey && snap.singleGapFocusKey !== "all"
+        ? snap.singleGapFocusKey
+        : null);
+    this.stageResults.clear();
+    this.archStageCache.clear();
+    this.protocolResultCache.clear();
+    this.lastAppliedResultRef = null;
+    this.clearBuiltLayerKeys();
+    this.lastMarkersKey = "";
+    this.lastToothChartKey = "";
+    this.syncAllProtocolControlsToDOM();
+    this.recomputeCurrentBlockout();
+    this.scheduleBackgroundPrewarm();
+    this.updateBlockoutUndoRedoButtons();
+  }
+
+  private syncAllProtocolControlsToDOM(): void {
+    if (!this.panelEl) return;
+    const setChk = (sel: string, val: boolean) => {
+      const el = this.panelEl?.querySelector<HTMLInputElement>(sel);
+      if (el) el.checked = val;
+    };
+    setChk(".bo-chk-prox", this.protocol.interproximal.enabled);
+    setChk(".bo-chk-bridge-spaces", this.protocol.interproximal.bridgeSpaces);
+    setChk(".bo-chk-ging", this.protocol.gingival.enabled);
+    setChk(".bo-chk-uc", this.protocol.undercut.enabled);
+    setChk(".bo-chk-contrast-wax", this.protocol.colorMode === "contrast");
+
+    const rngProx = this.panelEl.querySelector<HTMLInputElement>(".bo-range-prox");
+    if (rngProx) rngProx.value = String(this.protocol.interproximal.thicknessMm);
+    const valProx = this.panelEl.querySelector(".bo-val-prox");
+    if (valProx) valProx.textContent = `${this.protocol.interproximal.thicknessMm.toFixed(2)} mm`;
+
+    const rngGing = this.panelEl.querySelector<HTMLInputElement>(".bo-range-ging");
+    if (rngGing) rngGing.value = String(this.protocol.gingival.reliefMm);
+    const valGing = this.panelEl.querySelector(".bo-val-ging");
+    if (valGing) valGing.textContent = `${this.protocol.gingival.reliefMm.toFixed(2)} mm`;
+
+    const rngUc = this.panelEl.querySelector<HTMLInputElement>(".bo-range-uc");
+    if (rngUc) rngUc.value = String(this.protocol.undercut.maxDepthMm);
+    const valUc = this.panelEl.querySelector(".bo-val-uc");
+    if (valUc) valUc.textContent = `${this.protocol.undercut.maxDepthMm.toFixed(2)} mm`;
+
+    this.syncWaxModeUI();
+    this.renderToothChart();
+  }
+
+  private updateBlockoutUndoRedoButtons(): void {
+    if (!this.panelEl) return;
+    const btnUndo = this.panelEl.querySelector<HTMLButtonElement>(".bo-btn-blockout-undo");
+    const btnRedo = this.panelEl.querySelector<HTMLButtonElement>(".bo-btn-blockout-redo");
+    if (btnUndo) {
+      btnUndo.disabled = this.protocolUndoStack.length === 0;
+      btnUndo.title =
+        this.protocolUndoStack.length > 0
+          ? `Undo last blockout change (${this.protocolUndoStack.length} available) • ⌘Z`
+          : "Nothing to undo";
+    }
+    if (btnRedo) {
+      btnRedo.disabled = this.protocolRedoStack.length === 0;
+      btnRedo.title =
+        this.protocolRedoStack.length > 0
+          ? `Redo blockout change (${this.protocolRedoStack.length} available) • ⌘⇧Z`
+          : "Nothing to redo";
+    }
+  }
+
+  private snapPointToGap(
+    rawPoint: [number, number, number],
+    hintNormal?: [number, number, number],
+    isAnterior?: boolean,
+    isManualDrag = false,
+  ): [number, number, number] {
+    const baseGeom = this.getBaseGeometry();
+    if (!baseGeom) return rawPoint;
+    const cachedCtx = (baseGeom.userData?.__boPrecompute as { meshContext?: ReturnType<typeof buildConformalMeshContext> } | undefined)?.meshContext;
+    const meshCtx = cachedCtx ?? buildConformalMeshContext(baseGeom, this.isUpper);
+    if (!meshCtx) return rawPoint;
+    const snapped = snapContactToLocalGap(rawPoint, hintNormal, meshCtx, {
+      isCustomOrDragged: true,
+      // On manual drags: preserve exact Y height and cap horizontal nudge to <= 0.40 mm (only inside open gaps)
+      // while still auto-aligning the invisible contact axis behind the scenes.
+      // On brand-new "+ Add Marker" clicks: allow full center + height snapping.
+      snapYIfBuried: !isManualDrag,
+      maxHorizontalNudgeMm: isManualDrag ? 0.40 : undefined,
+      isAnterior,
+    });
+    return snapped.snapped ? snapped.position : rawPoint;
+  }
+
+  private syncWaxModeUI(): void {
+    if (!this.panelEl) return;
+    const isAll = !this.protocol.singleGapFocusKey || this.protocol.singleGapFocusKey === "all";
+    const btnAll = this.panelEl.querySelector<HTMLButtonElement>(".bo-btn-wax-mode--all");
+    const btnSingle = this.panelEl.querySelector<HTMLButtonElement>(".bo-btn-wax-mode--single");
+    const pill = this.panelEl.querySelector<HTMLElement>(".bo-wax-focus-pill");
+    const setActive = (btn: HTMLButtonElement | null, active: boolean) => {
+      if (!btn) return;
+      btn.style.borderColor = active ? "#e58189" : "rgba(255,255,255,0.15)";
+      btn.style.background = active ? "rgba(229,129,137,0.18)" : "rgba(255,255,255,0.05)";
+      btn.style.color = active ? "#e58189" : "#94a3b8";
+    };
+    setActive(btnAll, isAll);
+    setActive(btnSingle, !isAll);
+    if (pill) {
+      if (isAll) {
+        pill.innerHTML =
+          "Showing full arch digital wax across all interproximal embrasures (Titan CAD standard).";
+      } else {
+        const activeKey =
+          this.protocol.singleGapFocusKey ||
+          this.selectedContactKey ||
+          (this.isUpper ? "11-21" : "41-31");
+        pill.innerHTML = `Active Focus: <strong style="color:#ffe600;">${activeKey}</strong> <span style="color:#64748b;">(Click any row or 3D sphere to inspect another gap)</span>`;
+      }
+    }
   }
 
   public setStageIndex(index: number): void {
     if (index === this.currentStageIndex) return;
     this.currentStageIndex = index;
+    if (this.onStageChangeCallback) {
+      // Host (treatment-app) will navigate to the stage mesh and then call applyCurrentStageBlockout()
+      this.onStageChangeCallback(index);
+      return;
+    }
     this.loadCurrentStageBlockout();
     this.updateUI();
-    if (this.onStageChangeCallback) {
-      this.onStageChangeCallback(index);
-    }
+    this.syncWaxModeUI();
   }
 
   private initWaxMesh(): void {
@@ -538,8 +971,54 @@ export class BlockoutStudio {
     this.waxMesh = new Mesh(geom, this.waxMaterial);
     this.waxMesh.name = "digital-wax-overlay";
     this.waxMesh.renderOrder = 20;
+    enableAcceleratedRaycast(this.waxMesh);
     this.threeScene.add(this.waxMesh);
-    this.sculptor?.setSecondaryMesh(this.waxMesh);
+
+    this.gingivalMesh = new Mesh(new BufferGeometry(), this.waxMaterial);
+    this.gingivalMesh.name = "digital-wax-gingival-overlay";
+    this.gingivalMesh.renderOrder = 20;
+    this.gingivalMesh.visible = false;
+    this.threeScene.add(this.gingivalMesh);
+
+    this.undercutMesh = new Mesh(new BufferGeometry(), this.waxMaterial);
+    this.undercutMesh.name = "digital-wax-undercut-overlay";
+    this.undercutMesh.renderOrder = 20;
+    this.undercutMesh.visible = false;
+    this.threeScene.add(this.undercutMesh);
+
+    this.sculptMesh = new Mesh(new BufferGeometry(), this.waxMaterial);
+    this.sculptMesh.name = "digital-wax-sculpt-overlay";
+    this.sculptMesh.renderOrder = 21;
+    this.sculptMesh.visible = false;
+    enableAcceleratedRaycast(this.sculptMesh);
+    this.threeScene.add(this.sculptMesh);
+
+    this.sculptor?.setSecondaryMeshes([this.waxMesh, this.sculptMesh]);
+
+    this.liveSculptMesh = new Mesh(new BufferGeometry(), this.waxMaterial);
+    this.liveSculptMesh.name = "digital-wax-live-sculpt-preview";
+    this.liveSculptMesh.renderOrder = 21;
+    this.liveSculptMesh.visible = false;
+    this.threeScene.add(this.liveSculptMesh);
+
+    this.smartPocketHighlightMat = new MeshBasicMaterial({
+      color: 0x22c55e,
+      transparent: true,
+      opacity: 0.30,
+      depthWrite: false,
+      side: DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.smartPocketHighlightMesh = new Mesh(
+      new BufferGeometry(),
+      this.smartPocketHighlightMat,
+    );
+    this.smartPocketHighlightMesh.name = "smart-undercut-pocket-highlight";
+    this.smartPocketHighlightMesh.renderOrder = 22;
+    this.smartPocketHighlightMesh.visible = false;
+    this.threeScene.add(this.smartPocketHighlightMesh);
   }
 
   private initSculptor(): void {
@@ -551,13 +1030,47 @@ export class BlockoutStudio {
       this.threeCamera,
       domEl as HTMLElement,
       {
+        onRenderNeeded: () => {
+          this.viewport.requestRender?.();
+        },
         onStrokeFinished: (evt: SculptStrokeEvent) => {
           this.stageSculptDeltas.set(this.currentStageIndex, evt.deltas);
           if (evt.strokes) {
             this.stageSculptStrokes.set(this.currentStageIndex, evt.strokes);
           }
-          this.recomputeCurrentBlockout();
-          this.updateUndoRedoButtons();
+          if (evt.isLivePreview) {
+            this.updateLiveSculptPreview(evt);
+            return;
+          }
+          // Offload print-grade volumetric solid refinement to the Web Worker (zero UI freeze!),
+          // keeping `liveSculptMesh` visible until the high-res `sculptMesh` swaps in seamlessly.
+          this.invalidateProtocolCacheForStage(this.currentStageIndex);
+          if (this.blockoutWorker && evt.strokes) {
+            this.recomputeCurrentBlockoutAsync({ hideLivePreviewOnFinish: true });
+            this.updateUndoRedoButtons();
+            return;
+          }
+          if (this.sculptRecomputeRafId !== null) {
+            if (typeof cancelAnimationFrame === "function") {
+              cancelAnimationFrame(this.sculptRecomputeRafId);
+            } else {
+              clearTimeout(this.sculptRecomputeRafId);
+            }
+          }
+          const scheduleNextFrame =
+            typeof requestAnimationFrame === "function"
+              ? requestAnimationFrame
+              : (cb: FrameRequestCallback) => setTimeout(cb, 0) as unknown as number;
+          this.sculptRecomputeRafId = scheduleNextFrame(() => {
+            this.sculptRecomputeRafId = null;
+            if (!this.panelEl) return;
+            this.recomputeCurrentBlockout();
+            if (this.liveSculptMesh) {
+              this.liveSculptMesh.visible = false;
+            }
+            this.syncWaxLayerVisibility();
+            this.updateUndoRedoButtons();
+          });
         },
         onOrbitLockChange: (locked: boolean) => {
           this.viewport.setCameraLocked?.(locked);
@@ -577,6 +1090,9 @@ export class BlockoutStudio {
                 : `Active Brush: ${eff === "add" ? "+ Add Wax" : eff === "remove" ? "- Carve Wax" : "~ Smooth"} (Drag on Teeth)`;
           }
         },
+        onSmartPocketChange: (preview: SmartPocketPreview | null) => {
+          this.updateSmartPocketHighlight(preview);
+        },
         onConfigSync: (cfg) => {
           if (!this.panelEl) return;
           this.panelEl
@@ -588,12 +1104,15 @@ export class BlockoutStudio {
           const lblRad = this.panelEl.querySelector(".bo-val-radius");
           if (rngRad) rngRad.value = String(cfg.radiusMm);
           if (lblRad) lblRad.textContent = `${cfg.radiusMm.toFixed(1)} mm`;
+          const chkSmart = this.panelEl.querySelector<HTMLInputElement>(".bo-chk-smart-sculpt");
+          if (chkSmart) chkSmart.checked = (cfg.boundaryMode ?? "smart") === "smart";
           const badge = this.panelEl.querySelector<HTMLElement>(".bo-sculpt-status-pill");
           if (badge) {
+            const boundaryPrefix = (cfg.boundaryMode ?? "smart") === "smart" ? "Smart" : "Freeform";
             badge.textContent =
               cfg.mode === "off"
                 ? "Mode: Orbit Camera (Hold Alt + Drag to Draw)"
-                : `Active Brush: ${cfg.mode === "add" ? "+ Add Wax" : cfg.mode === "remove" ? "- Carve Wax" : "~ Smooth"} (Drag on Teeth)`;
+                : `${boundaryPrefix} Brush: ${cfg.mode === "add" ? "+ Add Wax" : cfg.mode === "remove" ? "- Carve Wax" : "~ Smooth"} (Drag on Teeth)`;
           }
         },
         onShortcutUndo: () => {
@@ -612,8 +1131,112 @@ export class BlockoutStudio {
         },
       },
     );
-    this.sculptor.setConfig({ radiusMm: 1.6, strength: 0.65 });
+    this.sculptor.setConfig({ radiusMm: 1.6, strength: 0.65, boundaryMode: "smart" });
     this.sculptor.setSculptTabActive(this.activeTab === "sculpt");
+  }
+
+  private updateSmartPocketHighlight(preview: SmartPocketPreview | null): void {
+    const badge = this.panelEl?.querySelector<HTMLElement>(".bo-sculpt-status-pill");
+    if (!preview || !this.smartPocketHighlightMesh || !this.smartPocketHighlightMat) {
+      if (this.smartPocketHighlightMesh) {
+        this.smartPocketHighlightMesh.visible = false;
+        this.viewport.requestRender?.();
+      }
+      return;
+    }
+
+    if (badge) {
+      const actionLabel =
+        preview.mode === "add"
+          ? "Smart Add"
+          : preview.mode === "remove"
+            ? "Smart Carve"
+            : "Smart Smooth";
+      badge.textContent =
+        preview.kind === "none"
+          ? `${actionLabel} · Move over undercut or tooth gap`
+          : `${actionLabel} · ${preview.label}`;
+    }
+
+    if (preview.kind === "none" || !preview.vertices || preview.vertices.size === 0) {
+      if (this.smartPocketHighlightMesh.visible) {
+        this.smartPocketHighlightMesh.visible = false;
+        this.viewport.requestRender?.();
+      }
+      return;
+    }
+
+    const baseGeom = this.getBaseGeometry();
+    const layerMesh = this.viewport.getLayerMesh
+      ? this.viewport.getLayerMesh(this.getLayerId())
+      : null;
+    if (!baseGeom || !layerMesh) return;
+
+    const pos = baseGeom.getAttribute("position");
+    const norm = baseGeom.getAttribute("normal");
+    if (!pos) return;
+    const index = baseGeom.getIndex();
+    const { offsets, triIds } = this.ensureVertexTriTable(baseGeom);
+
+    const triSet = new Set<number>();
+    for (const vi of preview.vertices) {
+      const start = offsets[vi]!;
+      const end = offsets[vi + 1]!;
+      for (let p = start; p < end; p++) {
+        triSet.add(triIds[p]!);
+        if (triSet.size >= 4500) break;
+      }
+      if (triSet.size >= 4500) break;
+    }
+
+    if (triSet.size === 0) {
+      this.smartPocketHighlightMesh.visible = false;
+      this.viewport.requestRender?.();
+      return;
+    }
+
+    if (this.smartPocketHighlightMesh.parent !== layerMesh) {
+      if (this.smartPocketHighlightMesh.parent) {
+        this.smartPocketHighlightMesh.parent.remove(this.smartPocketHighlightMesh);
+      }
+      layerMesh.add(this.smartPocketHighlightMesh);
+      this.smartPocketHighlightMesh.position.set(0, 0, 0);
+      this.smartPocketHighlightMesh.rotation.set(0, 0, 0);
+      this.smartPocketHighlightMesh.scale.set(1, 1, 1);
+    }
+
+    const outPos = new Float32Array(triSet.size * 9);
+    let w = 0;
+    const lift = 0.04;
+    for (const t of triSet) {
+      const i0 = index ? index.getX(t * 3) : t * 3;
+      const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+      const vs = [i0, i1, i2];
+      for (let k = 0; k < 3; k++) {
+        const vi = vs[k]!;
+        const nx = norm ? norm.getX(vi) : 0;
+        const ny = norm ? norm.getY(vi) : 0;
+        const nz = norm ? norm.getZ(vi) : 0;
+        outPos[w++] = pos.getX(vi) + nx * lift;
+        outPos[w++] = pos.getY(vi) + ny * lift;
+        outPos[w++] = pos.getZ(vi) + nz * lift;
+      }
+    }
+
+    this.smartPocketHighlightMat.color.setHex(
+      preview.mode === "remove"
+        ? 0xef4444
+        : preview.mode === "smooth"
+          ? 0x38bdf8
+          : 0x22c55e,
+    );
+    this.smartPocketHighlightMesh.geometry.dispose();
+    const g = new BufferGeometry();
+    g.setAttribute("position", new BufferAttribute(outPos, 3));
+    this.smartPocketHighlightMesh.geometry = g;
+    this.smartPocketHighlightMesh.visible = true;
+    this.viewport.requestRender?.();
   }
 
   private getLayerId(): string {
@@ -631,19 +1254,516 @@ export class BlockoutStudio {
           geom.userData.pristinePositions.length !== pos.array.length
         ) {
           geom.userData.pristinePositions = new Float32Array(pos.array);
-        } else {
-          (pos as any).array.set(geom.userData.pristinePositions);
-          pos.needsUpdate = true;
         }
       }
     }
     return geom;
   }
 
+  private buildProtocolCacheKey(stageIndex: number): string {
+    const strokes = this.stageSculptStrokes.get(stageIndex);
+    const deltas = this.stageSculptDeltas.get(stageIndex);
+    return JSON.stringify({
+      s: stageIndex,
+      u: this.isUpper,
+      p: {
+        ip: this.protocol.interproximal,
+        sg: this.protocol.singleGapFocusKey ?? "all",
+        sk: this.protocol.selectedContactKey ?? null,
+        cm: this.protocol.colorMode ?? "clinical",
+        g: this.protocol.gingival,
+        uc: this.protocol.undercut,
+        ia: this.protocol.insertionAxis,
+        co: this.protocol.contactOverrides ?? null,
+        cc: this.protocol.customContacts ?? null,
+        dc: this.protocol.disabledContacts ?? null,
+      },
+      sc: strokes ? strokes.length : 0,
+      dc: deltas ? deltas.size : 0,
+    });
+  }
+
+  private invalidateProtocolCacheForStage(stageIndex: number): void {
+    const prefix = `{"s":${stageIndex},`;
+    for (const k of Array.from(this.protocolResultCache.keys())) {
+      if (k.startsWith(prefix)) {
+        this.protocolResultCache.delete(k);
+      }
+    }
+  }
+
+  private storeProtocolCache(key: string, result: StageBlockoutResult): void {
+    if (this.protocolResultCache.size >= 16) {
+      const oldest = this.protocolResultCache.keys().next().value;
+      if (oldest !== undefined) this.protocolResultCache.delete(oldest);
+    }
+    this.protocolResultCache.set(key, result);
+  }
+
+  private ensureVertexTriTable(geom: BufferGeometry): { offsets: Int32Array; triIds: Int32Array } {
+    const pos = geom.getAttribute("position");
+    const count = pos.count;
+    const cached = geom.userData.__vertTris as
+      | { count: number; offsets: Int32Array; triIds: Int32Array }
+      | undefined;
+    if (cached && cached.count === count) {
+      return cached;
+    }
+
+    const index = geom.getIndex();
+    const numTris = index ? Math.floor(index.count / 3) : Math.floor(count / 3);
+    const counts = new Int32Array(count);
+    for (let t = 0; t < numTris; t++) {
+      const i0 = index ? index.getX(t * 3) : t * 3;
+      const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+      counts[i0] = (counts[i0] ?? 0) + 1;
+      counts[i1] = (counts[i1] ?? 0) + 1;
+      counts[i2] = (counts[i2] ?? 0) + 1;
+    }
+
+    const offsets = new Int32Array(count + 1);
+    for (let i = 0; i < count; i++) {
+      offsets[i + 1] = offsets[i]! + counts[i]!;
+    }
+    const triIds = new Int32Array(offsets[count]!);
+    const cursor = new Int32Array(offsets);
+
+    for (let t = 0; t < numTris; t++) {
+      const i0 = index ? index.getX(t * 3) : t * 3;
+      const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+      triIds[cursor[i0]!] = t; cursor[i0] = cursor[i0]! + 1;
+      triIds[cursor[i1]!] = t; cursor[i1] = cursor[i1]! + 1;
+      triIds[cursor[i2]!] = t; cursor[i2] = cursor[i2]! + 1;
+    }
+
+    const table = { count, offsets, triIds };
+    geom.userData.__vertTris = table;
+    return table;
+  }
+
+  private updateLiveSculptPreview(evt: SculptStrokeEvent): void {
+    const baseGeom = this.getBaseGeometry();
+    const layerMesh = this.viewport.getLayerMesh
+      ? this.viewport.getLayerMesh(this.getLayerId())
+      : null;
+    if (!baseGeom || !layerMesh) return;
+
+    const curResult = this.stageResults.get(this.currentStageIndex);
+
+    // `- Carve Wax`:
+    // 1. On Step 1 wedges (`waxMesh`), ONLY indent front-facing vertices (dot(normal, viewDir) > 0.25)
+    //    and cap depth to -0.45 mm so thin opposing back walls can NEVER push forward and turn inside-out!
+    // 2. On Step 2 manual wax (`sculptMesh`), NEVER push mesh skins — fall through to fast mathematically
+    //    subtractive volumetric carving on `liveSculptMesh` (impossible to bulge or flip inside-out!).
+    if (evt.brushMode === "remove") {
+      if (this.waxMesh && this.waxMesh.visible && evt.hitLocalPoint && evt.brushRadiusMm) {
+        let waxGeom = this.waxMesh.geometry;
+        const pos = waxGeom.getAttribute("position");
+        const norm = waxGeom.getAttribute("normal");
+        if (pos && norm && pos.count > 0) {
+          if (!waxGeom.userData.__isLiveClone) {
+            waxGeom = waxGeom.clone();
+            waxGeom.userData.__isLiveClone = true;
+            waxGeom.userData.__liveDisp = new Float32Array(pos.count);
+            this.waxMesh.geometry = waxGeom;
+          }
+          const livePos = waxGeom.getAttribute("position") as BufferAttribute;
+          const liveNorm = waxGeom.getAttribute("normal") as BufferAttribute;
+          const liveDisp =
+            (waxGeom.userData.__liveDisp as Float32Array) ??
+            (waxGeom.userData.__liveDisp = new Float32Array(livePos.count));
+          const [cx, cy, cz] = evt.hitLocalPoint;
+          const viewNorm = evt.hitLocalNormal;
+          const r = evt.brushRadiusMm;
+          const rSq = r * r;
+          const amount = 0.11;
+          const minDisp = -0.45;
+          let movedAny = false;
+          for (let i = 0; i < livePos.count; i++) {
+            const px = livePos.getX(i), py = livePos.getY(i), pz = livePos.getZ(i);
+            const dx = px - cx, dy = py - cy, dz = pz - cz;
+            const dSq = dx * dx + dy * dy + dz * dz;
+            if (dSq < rSq) {
+              const vnx = liveNorm.getX(i), vny = liveNorm.getY(i), vnz = liveNorm.getZ(i);
+              if (viewNorm) {
+                const facing = vnx * viewNorm[0] + vny * viewNorm[1] + vnz * viewNorm[2];
+                if (facing <= 0.25) continue;
+              }
+              const prevDisp = liveDisp[i] ?? 0;
+              const f = 1.0 - Math.sqrt(dSq) / r;
+              const w3 = f * f * (3.0 - 2.0 * f);
+              const nextDisp = Math.max(minDisp, prevDisp - amount * w3);
+              const step = nextDisp - prevDisp;
+              if (Math.abs(step) > 1e-4) {
+                liveDisp[i] = nextDisp;
+                livePos.setXYZ(i, px + vnx * step, py + vny * step, pz + vnz * step);
+                movedAny = true;
+              }
+            }
+          }
+          if (movedAny) {
+            livePos.needsUpdate = true;
+            this.viewport.requestRender?.();
+          }
+        }
+      }
+      const hasAnyStep2Add = Boolean(evt.strokes?.some((s) => s.mode === "add"));
+      if (!hasAnyStep2Add) return;
+    }
+
+    if (!this.liveSculptMesh) return;
+    if (this.liveSculptMesh.parent !== layerMesh) {
+      if (this.liveSculptMesh.parent) this.liveSculptMesh.parent.remove(this.liveSculptMesh);
+      layerMesh.add(this.liveSculptMesh);
+      this.liveSculptMesh.position.set(0, 0, 0);
+      this.liveSculptMesh.rotation.set(0, 0, 0);
+      this.liveSculptMesh.scale.set(1, 1, 1);
+    }
+
+    // Unified fast Volumetric Liquid-Wax live preview (~8–15 ms) for `+ Add Wax`, `- Carve Wax` (Step 2), and `~ Smooth`:
+    if (evt.strokes && evt.strokes.length > 0) {
+      const preArch = baseGeom.userData?.__boPrecompute as
+        | {
+            isGumVertex?: Uint8Array;
+            midX: number;
+            focalZ: number;
+            maxSpanAngle: number;
+            isFullArch: boolean;
+            smoothPeak: Float32Array;
+            minY: number;
+            maxY: number;
+            modelHeight: number;
+          }
+        | undefined;
+      const wedgeGeom = this.protocol.interproximal.enabled
+        ? curResult?.interproximalOverlayGeometry ?? this.waxMesh?.geometry
+        : null;
+      const wedgePosAttr = wedgeGeom?.getAttribute("position");
+      const wedgeNormAttr = wedgeGeom?.getAttribute("normal");
+      const existingWedgePositions =
+        wedgePosAttr && wedgePosAttr.count >= 3
+          ? (wedgePosAttr.array as Float32Array)
+          : undefined;
+      const existingWedgeNormals =
+        wedgeNormAttr && wedgeNormAttr.count >= 3
+          ? (wedgeNormAttr.array as Float32Array)
+          : undefined;
+
+      const liveVol = generateVolumetricSculptWax(evt.strokes, {
+        isUpper: this.isUpper,
+        colorMode: this.protocol.colorMode,
+        voxelSizeMm: 0.24,
+        taubinIterations: 4,
+        maxVoxelsPerCluster: 18_000,
+        existingWedgePositions,
+        existingWedgeNormals,
+        baseGeometry: baseGeom,
+        isGumVertex: preArch?.isGumVertex,
+        surveyDepths: curResult?.survey?.depths,
+        contacts: curResult?.fittingSummary?.contacts,
+        archFrame: preArch,
+      });
+
+      if (liveVol && liveVol.positions.length > 0) {
+        this.liveSculptMesh.geometry.dispose();
+        const previewGeom = new BufferGeometry();
+        previewGeom.setAttribute("position", new BufferAttribute(liveVol.positions, 3));
+        previewGeom.setAttribute("normal", new BufferAttribute(liveVol.normals, 3));
+        previewGeom.setAttribute("color", new BufferAttribute(liveVol.colors, 3));
+        this.liveSculptMesh.geometry = previewGeom;
+        this.liveSculptMesh.visible = this.showWaxOverlay;
+        if (this.sculptMesh) {
+          this.sculptMesh.visible = false;
+        }
+        this.viewport.requestRender?.();
+      } else {
+        this.liveSculptMesh.visible = false;
+        if (this.sculptMesh && evt.brushMode === "remove") {
+          this.sculptMesh.visible = false;
+        } else {
+          this.syncWaxLayerVisibility();
+        }
+        this.viewport.requestRender?.();
+      }
+      return;
+    }
+
+    if (evt.deltas.size === 0) return;
+
+    const pos = baseGeom.getAttribute("position");
+    const norm = baseGeom.getAttribute("normal");
+    if (!pos || !norm) return;
+    const index = baseGeom.getIndex();
+    const { offsets, triIds } = this.ensureVertexTriTable(baseGeom);
+
+    // Only preview triangles touched by THIS stroke so existing wax on the rest of the model never shifts or flickers
+    const activeStrokeVerts = evt.strokeVertices && evt.strokeVertices.size > 0
+      ? evt.strokeVertices
+      : evt.deltas.keys();
+    const triSet = new Set<number>();
+    for (const vi of activeStrokeVerts) {
+      const d = evt.deltas.get(vi);
+      if (!d || d[0] <= 0.025) continue;
+      const start = offsets[vi]!;
+      const end = offsets[vi + 1]!;
+      for (let p = start; p < end; p++) {
+        triSet.add(triIds[p]!);
+      }
+    }
+
+    if (triSet.size === 0) {
+      this.liveSculptMesh.visible = false;
+      this.viewport.requestRender?.();
+      return;
+    }
+
+    const triCount = triSet.size;
+    const outPos = new Float32Array(triCount * 9);
+    const outNorm = new Float32Array(triCount * 9);
+    const outCol = new Float32Array(triCount * 9);
+    const isContrast = this.protocol.colorMode === "contrast";
+    const col = new Color(isContrast ? 0x22d3ee : 0xD83D56);
+
+    const preArch = baseGeom.userData?.__boPrecompute as
+      | { midX: number; focalZ: number; isFullArch: boolean }
+      | undefined;
+
+    let w = 0;
+    for (const t of triSet) {
+      const i0 = index ? index.getX(t * 3) : t * 3;
+      const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+      const verts = [i0, i1, i2];
+      for (let k = 0; k < 3; k++) {
+        const vi = verts[k]!;
+        const px = pos.getX(vi), py = pos.getY(vi), pz = pos.getZ(vi);
+        const nx = norm.getX(vi), ny = norm.getY(vi), nz = norm.getZ(vi);
+        const delta = evt.deltas.get(vi)?.[0] ?? 0;
+        const mag = delta > 0.025 ? Math.min(2.5, delta) + 0.018 : 0.005;
+        let dirX = nx, dirY = ny, dirZ = nz;
+        if (preArch?.isFullArch && delta > 0.025) {
+          const rx = px - preArch.midX;
+          const rz = pz - preArch.focalZ;
+          const rHypot = Math.hypot(rx, rz);
+          if (rHypot > 1.0) {
+            const radX = rx / rHypot;
+            const radZ = rz / rHypot;
+            const dotRad = nx * radX + nz * radZ;
+            const absDotRad = Math.abs(dotRad);
+            if (absDotRad < 0.72) {
+              const faceSign = dotRad >= -0.05 ? 1.0 : -1.0;
+              const steer = (0.72 - absDotRad) / 0.72;
+              dirX = nx * (1 - steer * 0.78) + radX * faceSign * (steer * 0.78);
+              dirZ = nz * (1 - steer * 0.78) + radZ * faceSign * (steer * 0.78);
+              dirY = ny * (1 - steer * 0.55);
+              const dLen = Math.hypot(dirX, dirY, dirZ) || 1;
+              dirX /= dLen;
+              dirY /= dLen;
+              dirZ /= dLen;
+            }
+          }
+        }
+        outPos[w] = px + dirX * mag;
+        outPos[w + 1] = py + dirY * mag;
+        outPos[w + 2] = pz + dirZ * mag;
+        outNorm[w] = dirX;
+        outNorm[w + 1] = dirY;
+        outNorm[w + 2] = dirZ;
+        outCol[w] = col.r;
+        outCol[w + 1] = col.g;
+        outCol[w + 2] = col.b;
+        w += 3;
+      }
+    }
+
+    this.liveSculptMesh.geometry.dispose();
+    const previewGeom = new BufferGeometry();
+    previewGeom.setAttribute("position", new BufferAttribute(outPos, 3));
+    previewGeom.setAttribute("normal", new BufferAttribute(outNorm, 3));
+    previewGeom.setAttribute("color", new BufferAttribute(outCol, 3));
+    this.liveSculptMesh.geometry = previewGeom;
+    this.liveSculptMesh.visible = this.showWaxOverlay;
+    this.viewport.requestRender?.();
+  }
+
+  public applyCurrentStageBlockout(): void {
+    this.loadCurrentStageBlockout();
+    this.updateUI();
+    this.syncWaxModeUI();
+  }
+
   public reloadCurrentStage(): void {
     this.stageResults.delete(this.currentStageIndex);
     this.loadCurrentStageBlockout();
     this.updateUI();
+    this.syncWaxModeUI();
+  }
+
+  private pickArchGeometry(
+    geoms: {
+      upper: BufferGeometry | null;
+      lower: BufferGeometry | null;
+      upperNoAttachments?: BufferGeometry | null;
+      lowerNoAttachments?: BufferGeometry | null;
+    },
+    isUpper: boolean,
+  ): BufferGeometry | null {
+    const showAtt = this.isAttachmentsVisibleCallback
+      ? this.isAttachmentsVisibleCallback()
+      : false;
+    if (isUpper) {
+      return showAtt ? geoms.upper : (geoms.upperNoAttachments || geoms.upper);
+    }
+    return showAtt ? geoms.lower : (geoms.lowerNoAttachments || geoms.lower);
+  }
+
+  public async precomputeAllStages(
+    totalStages: number,
+    navigateToStage: (idx: number) => Promise<void>,
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<void> {
+    if (totalStages <= 0) return;
+
+    // Cancel any background prewarmer while the boot parallel worker pool runs
+    this.cancelBackgroundPrewarm();
+
+    // Ensure Stage 0 (current reference stage) is computed immediately
+    if (!this.stageResults.has(0)) {
+      const baseGeom = this.getBaseGeometry();
+      if (baseGeom) {
+        const result = generateBlockout(
+          baseGeom,
+          this.isUpper,
+          this.protocol,
+          1,
+          "stage-01",
+          this.stageSculptDeltas.get(0),
+          { skipMergedGeometry: true, sculptStrokes: this.stageSculptStrokes.get(0) },
+        );
+        this.stageResults.set(0, result);
+      }
+    }
+    let doneCount = 1;
+    onProgress?.(doneCount, totalStages);
+
+    const remainingIndices: number[] = [];
+    for (let i = 1; i < totalStages; i++) {
+      if (!this.stageResults.has(i)) {
+        remainingIndices.push(i);
+      } else {
+        doneCount++;
+      }
+    }
+    onProgress?.(doneCount, totalStages);
+
+    const canUseWorkerPool = typeof Worker !== "undefined" && remainingIndices.length > 0;
+    if (canUseWorkerPool) {
+      const hw =
+        typeof navigator !== "undefined" && navigator.hardwareConcurrency
+          ? navigator.hardwareConcurrency
+          : 4;
+      const poolSize = Math.max(1, Math.min(3, remainingIndices.length, hw - 1));
+      const protoSnap = this.cloneProtocolSnapshot();
+      const archIsUpper = this.isUpper;
+      let cursor = 0;
+
+      const workers: Worker[] = [];
+      for (let w = 0; w < poolSize; w++) {
+        try {
+          workers.push(
+            new Worker(new URL("./blockout-worker.ts", import.meta.url), {
+              type: "module",
+            }),
+          );
+        } catch {
+          break;
+        }
+      }
+
+      if (workers.length > 0) {
+        try {
+          await Promise.all(
+            workers.map(async (worker) => {
+              while (this.isMounted && this.isUpper === archIsUpper) {
+                const slot = cursor++;
+                if (slot >= remainingIndices.length) break;
+                const stageIdx = remainingIndices[slot]!;
+                const stageDef = this.manifest.treatmentStages[stageIdx];
+                if (!stageDef) {
+                  doneCount++;
+                  onProgress?.(doneCount, totalStages);
+                  continue;
+                }
+                try {
+                  const loaded = await loadStageGeometries(stageDef);
+                  if (loaded.ok) {
+                    const archGeom = this.pickArchGeometry(loaded.geometries, archIsUpper);
+                    if (archGeom) {
+                      const res = await this.computeStageOnStandaloneWorker(
+                        worker,
+                        stageIdx,
+                        archGeom,
+                        protoSnap,
+                        this.stageSculptStrokes.get(stageIdx),
+                        true,
+                      );
+                      if (res && this.isMounted && this.isUpper === archIsUpper) {
+                        this.stageResults.set(stageIdx, res);
+                      }
+                    }
+                  }
+                } catch {
+                  // Individual stage failure falls back on demand
+                }
+                doneCount++;
+                onProgress?.(Math.min(doneCount, totalStages), totalStages);
+              }
+            }),
+          );
+        } finally {
+          for (const w of workers) {
+            try {
+              w.terminate();
+            } catch {}
+          }
+        }
+      }
+    } else if (remainingIndices.length > 0) {
+      // Sequential Node/Vitest fallback
+      for (const i of remainingIndices) {
+        await navigateToStage(i);
+        if (!this.stageResults.has(i)) {
+          const baseGeom = this.getBaseGeometry();
+          if (baseGeom) {
+            const stageNum = i + 1;
+            const stageId = `stage-${String(stageNum).padStart(2, "0")}`;
+            const result = generateBlockout(
+              baseGeom,
+              this.isUpper,
+              this.protocol,
+              stageNum,
+              stageId,
+              this.stageSculptDeltas.get(i),
+              { skipMergedGeometry: true, sculptStrokes: this.stageSculptStrokes.get(i) },
+            );
+            this.stageResults.set(i, result);
+          }
+        }
+        doneCount++;
+        onProgress?.(Math.min(doneCount, totalStages), totalStages);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+      this.currentStageIndex = 0;
+      await navigateToStage(0);
+    }
+
+    this.currentStageIndex = 0;
+    this.loadCurrentStageBlockout();
+    this.scheduleBackgroundPrewarm();
+    this.updateUI();
+    this.syncWaxModeUI();
   }
 
   private loadCurrentStageBlockout(): void {
@@ -655,6 +1775,10 @@ export class BlockoutStudio {
 
     let result = this.stageResults.get(this.currentStageIndex);
     if (!result) {
+      if (this.blockoutWorker && this.currentStageIndex > 0) {
+        this.recomputeCurrentBlockoutAsync();
+        return;
+      }
       const deltas = this.stageSculptDeltas.get(this.currentStageIndex);
       const strokes = this.stageSculptStrokes.get(this.currentStageIndex);
       result = generateBlockout(
@@ -670,21 +1794,977 @@ export class BlockoutStudio {
     }
 
     this.applyResultTo3D(result);
+    if (this.playWaitingForStageIdx === this.currentStageIndex) {
+      this.playWaitingForStageIdx = null;
+      this.scheduleNextPlayTick();
+    }
   }
 
-  private scheduleRecomputeDebounced(delayMs = 60): void {
+  private scheduleRecomputeDebounced(delayMs = 60, preferAsync = false): void {
     if (this.sliderDebounceId !== null) {
       clearTimeout(this.sliderDebounceId);
     }
     this.sliderDebounceId = setTimeout(() => {
       this.sliderDebounceId = null;
-      this.recomputeCurrentBlockout();
+      if (preferAsync) {
+        this.recomputeCurrentBlockoutAsync();
+      } else {
+        this.recomputeCurrentBlockout();
+      }
     }, delayMs);
   }
 
+  private clearBuiltLayerKeys(): void {
+    this.builtInterproxKey = "";
+    this.builtGingivalKey = "";
+    this.builtUndercutKey = "";
+  }
+
+  private getInterproxLayerKey(stageIndex: number): string {
+    const strokes = this.stageSculptStrokes.get(stageIndex);
+    return JSON.stringify({
+      s: stageIndex,
+      u: this.isUpper,
+      t: this.protocol.interproximal.thicknessMm,
+      b: this.protocol.interproximal.bridgeSpaces,
+      sg: this.protocol.singleGapFocusKey ?? "all",
+      sk: this.protocol.selectedContactKey ?? null,
+      cm: this.protocol.colorMode ?? "clinical",
+      ia: this.protocol.insertionAxis,
+      co: this.protocol.contactOverrides ?? null,
+      cc: this.protocol.customContacts ?? null,
+      dc: this.protocol.disabledContacts ?? null,
+      sc: strokes ? strokes.length : 0,
+    });
+  }
+
+  private getGingivalLayerKey(stageIndex: number): string {
+    return JSON.stringify({
+      s: stageIndex,
+      u: this.isUpper,
+      r: this.protocol.gingival.reliefMm,
+      ex: this.protocol.gingival.excludeEdentulous,
+      cm: this.protocol.colorMode ?? "clinical",
+      ia: this.protocol.insertionAxis,
+      co: this.protocol.contactOverrides ?? null,
+      cc: this.protocol.customContacts ?? null,
+      dc: this.protocol.disabledContacts ?? null,
+    });
+  }
+
+  private getUndercutLayerKey(stageIndex: number): string {
+    return JSON.stringify({
+      s: stageIndex,
+      u: this.isUpper,
+      m: this.protocol.undercut.maxDepthMm,
+      d: this.protocol.undercut.draftAngleDeg,
+      pt: this.protocol.undercut.perTooth,
+      cm: this.protocol.colorMode ?? "clinical",
+      ia: this.protocol.insertionAxis,
+    });
+  }
+
+  private hasPositions(mesh: Mesh | null): boolean {
+    if (!mesh) return false;
+    const p = mesh.geometry?.getAttribute("position");
+    return Boolean(p && p.count > 0);
+  }
+
+  private syncWaxLayerVisibility(): void {
+    if (this.waxMesh) {
+      this.waxMesh.visible =
+        this.showWaxOverlay &&
+        this.protocol.interproximal.enabled &&
+        this.hasPositions(this.waxMesh);
+    }
+    if (this.gingivalMesh) {
+      this.gingivalMesh.visible =
+        this.showWaxOverlay &&
+        this.protocol.gingival.enabled &&
+        this.hasPositions(this.gingivalMesh);
+    }
+    if (this.undercutMesh) {
+      this.undercutMesh.visible =
+        this.showWaxOverlay &&
+        this.protocol.undercut.enabled &&
+        this.hasPositions(this.undercutMesh);
+    }
+    if (this.sculptMesh) {
+      const liveActive = Boolean(this.liveSculptMesh && this.liveSculptMesh.visible);
+      this.sculptMesh.visible =
+        this.showWaxOverlay &&
+        !liveActive &&
+        this.hasPositions(this.sculptMesh);
+    }
+  }
+
+  private ensureMeshAttached(mesh: Mesh | null, layerMesh: Mesh | null): void {
+    if (!mesh || !layerMesh || mesh.parent === layerMesh) return;
+    if (mesh.parent) mesh.parent.remove(mesh);
+    layerMesh.add(mesh);
+    mesh.position.set(0, 0, 0);
+    mesh.rotation.set(0, 0, 0);
+    mesh.scale.set(1, 1, 1);
+  }
+
+  private assignLayerGeometry(
+    mesh: Mesh | null,
+    nextGeom: BufferGeometry | null | undefined,
+    shouldShow: boolean,
+  ): void {
+    if (!mesh) return;
+    if (nextGeom) {
+      if (
+        mesh.geometry !== nextGeom &&
+        !this.isWaxGeomCachedElsewhere(mesh.geometry)
+      ) {
+        mesh.geometry.dispose();
+      }
+      mesh.geometry = nextGeom;
+      mesh.visible = shouldShow && (nextGeom.getAttribute("position")?.count ?? 0) > 0;
+    } else if (!shouldShow) {
+      mesh.visible = false;
+    }
+  }
+
+  private applyLiveProxThicknessPreview(nextThicknessMm: number): void {
+    if (!this.waxMesh || !this.waxMesh.visible) return;
+    let geom = this.waxMesh.geometry;
+    const posAttr = geom.getAttribute("position");
+    const normAttr = geom.getAttribute("normal");
+    if (!posAttr || !normAttr || posAttr.count === 0) return;
+
+    if (!geom.userData.__isSliderClone) {
+      geom = geom.clone();
+      geom.userData.__isSliderClone = true;
+      geom.userData.__baseProxPos = new Float32Array(posAttr.array as Float32Array);
+      geom.userData.__baseProxThick = this.builtProxThicknessMm;
+      this.waxMesh.geometry = geom;
+    }
+
+    const basePos = geom.userData.__baseProxPos as Float32Array | undefined;
+    const baseThick = (geom.userData.__baseProxThick as number | undefined) ?? this.builtProxThicknessMm;
+    if (!basePos) return;
+
+    const livePos = geom.getAttribute("position") as BufferAttribute;
+    const liveNorm = geom.getAttribute("normal") as BufferAttribute;
+    const arr = livePos.array as Float32Array;
+    const nArr = liveNorm.array as Float32Array;
+    const deltaMm = Math.max(-0.22, Math.min(0.42, (nextThicknessMm - baseThick) * 0.42));
+    for (let i = 0; i < arr.length; i += 3) {
+      arr[i] = basePos[i]! + nArr[i]! * deltaMm;
+      arr[i + 1] = basePos[i + 1]! + nArr[i + 1]! * deltaMm;
+      arr[i + 2] = basePos[i + 2]! + nArr[i + 2]! * deltaMm;
+    }
+    livePos.needsUpdate = true;
+    this.viewport.requestRender?.();
+  }
+
+  private applyLiveGingivalReliefPreview(nextReliefMm: number): void {
+    if (!this.gingivalMesh || !this.gingivalMesh.visible) return;
+    let geom = this.gingivalMesh.geometry;
+    const posAttr = geom.getAttribute("position");
+    const normAttr = geom.getAttribute("normal");
+    if (!posAttr || !normAttr || posAttr.count === 0) return;
+
+    if (!geom.userData.__isSliderClone) {
+      geom = geom.clone();
+      geom.userData.__isSliderClone = true;
+      geom.userData.__baseGingPos = new Float32Array(posAttr.array as Float32Array);
+      geom.userData.__baseGingRelief = this.builtGingReliefMm;
+      this.gingivalMesh.geometry = geom;
+    }
+
+    const basePos = geom.userData.__baseGingPos as Float32Array | undefined;
+    const baseRelief = (geom.userData.__baseGingRelief as number | undefined) ?? this.builtGingReliefMm;
+    if (!basePos) return;
+
+    const livePos = geom.getAttribute("position") as BufferAttribute;
+    const liveNorm = geom.getAttribute("normal") as BufferAttribute;
+    const arr = livePos.array as Float32Array;
+    const nArr = liveNorm.array as Float32Array;
+    const deltaMm = Math.max(-0.22, Math.min(0.65, nextReliefMm - baseRelief));
+    for (let i = 0; i < arr.length; i += 3) {
+      arr[i] = basePos[i]! + nArr[i]! * deltaMm;
+      arr[i + 1] = basePos[i + 1]! + nArr[i + 1]! * deltaMm;
+      arr[i + 2] = basePos[i + 2]! + nArr[i + 2]! * deltaMm;
+    }
+    livePos.needsUpdate = true;
+    this.viewport.requestRender?.();
+  }
+
+  private initBlockoutWorker(): void {
+    if (this.blockoutWorker || typeof Worker === "undefined") return;
+    try {
+      const worker = new Worker(new URL("./blockout-worker.ts", import.meta.url), {
+        type: "module",
+      });
+      worker.onmessage = (ev: MessageEvent<BlockoutWorkerResponse>) => {
+        const resp = ev.data;
+        if (!resp) return;
+        const pending = this.workerPendingJobs.get(resp.jobId);
+        if (!pending) return;
+        this.workerPendingJobs.delete(resp.jobId);
+        if (resp.type === "error") {
+          pending.reject(new Error(resp.error || "Blockout worker error"));
+        } else {
+          pending.resolve(resp);
+        }
+      };
+      worker.onerror = (ev) => {
+        console.warn("[BlockoutStudio] Worker error, falling back to main thread:", ev);
+        const err = new Error("Blockout worker failed");
+        for (const p of this.workerPendingJobs.values()) p.reject(err);
+        this.workerPendingJobs.clear();
+        this.workerBusy = false;
+        this.pendingInteractiveCompute = null;
+        try {
+          worker.terminate();
+        } catch {}
+        if (this.blockoutWorker === worker) {
+          this.blockoutWorker = null;
+          this.workerRegisteredMeshes.clear();
+        }
+      };
+      this.blockoutWorker = worker;
+    } catch {
+      this.blockoutWorker = null;
+    }
+  }
+
+  private cancelBackgroundPrewarm(): void {
+    this.prewarmToken++;
+    if (this.prewarmTimerId !== null) {
+      clearTimeout(this.prewarmTimerId);
+      this.prewarmTimerId = null;
+    }
+    for (const w of this.prewarmWorkers) {
+      try {
+        w.terminate();
+      } catch {}
+    }
+    this.prewarmWorkers = [];
+  }
+
+  private disposeBlockoutWorker(): void {
+    this.cancelBackgroundPrewarm();
+    const err = new Error("BlockoutStudio unmounted");
+    for (const p of this.workerPendingJobs.values()) p.reject(err);
+    this.workerPendingJobs.clear();
+    this.workerRegisteredMeshes.clear();
+    this.workerBusy = false;
+    this.pendingInteractiveCompute = null;
+    if (this.blockoutWorker) {
+      try {
+        this.blockoutWorker.terminate();
+      } catch {}
+      this.blockoutWorker = null;
+    }
+  }
+
+  private getStageMeshKey(stageIndex: number): string {
+    return `${this.manifest.caseId}:${this.isUpper ? "U" : "L"}:${stageIndex}`;
+  }
+
+  private buildRegisterMeshPayload(
+    meshKey: string,
+    baseGeom: BufferGeometry,
+  ): { msg: BlockoutWorkerRequest; transfer: Transferable[] } | null {
+    const posAttr = baseGeom.getAttribute("position");
+    if (!posAttr || posAttr.count === 0) return null;
+    const count = posAttr.count;
+    let positions: Float32Array;
+    if (
+      posAttr.itemSize === 3 &&
+      !(posAttr as any).isInterleavedBufferAttribute &&
+      posAttr.array instanceof Float32Array &&
+      posAttr.array.length === count * 3
+    ) {
+      positions = new Float32Array(posAttr.array);
+    } else {
+      positions = new Float32Array(count * 3);
+      for (let i = 0; i < count; i++) {
+        positions[i * 3] = posAttr.getX(i);
+        positions[i * 3 + 1] = posAttr.getY(i);
+        positions[i * 3 + 2] = posAttr.getZ(i);
+      }
+    }
+    const transfer: Transferable[] = [positions.buffer];
+
+    const normAttr = baseGeom.getAttribute("normal");
+    let normals: Float32Array | undefined;
+    if (normAttr && normAttr.count === count) {
+      if (
+        normAttr.itemSize === 3 &&
+        !(normAttr as any).isInterleavedBufferAttribute &&
+        normAttr.array instanceof Float32Array &&
+        normAttr.array.length === count * 3
+      ) {
+        normals = new Float32Array(normAttr.array);
+      } else {
+        normals = new Float32Array(count * 3);
+        for (let i = 0; i < count; i++) {
+          normals[i * 3] = normAttr.getX(i);
+          normals[i * 3 + 1] = normAttr.getY(i);
+          normals[i * 3 + 2] = normAttr.getZ(i);
+        }
+      }
+      transfer.push(normals.buffer);
+    }
+
+    const baseColorAttr =
+      baseGeom.userData.baseColors instanceof BufferAttribute &&
+      baseGeom.userData.baseColors.count === count
+        ? baseGeom.userData.baseColors
+        : baseGeom.getAttribute("color");
+    let colors: Float32Array | undefined;
+    if (baseColorAttr && baseColorAttr.count === count) {
+      const rawArr = baseColorAttr.array;
+      const isU8 = rawArr instanceof Uint8Array || rawArr instanceof Uint8ClampedArray;
+      const isU16 = rawArr instanceof Uint16Array;
+      // Note: Three.js BufferAttribute.getX/Y/Z ALREADY denormalizes when `normalized === true`!
+      const scale = baseColorAttr.normalized ? 1 : isU8 ? 1 / 255 : isU16 ? 1 / 65535 : 1;
+      // Always pack cleanly as 3-component RGB Float32Array (handles RGBA itemSize===4 GLBs & InterleavedBufferAttributes!)
+      if (
+        baseColorAttr.itemSize === 3 &&
+        !(baseColorAttr as any).isInterleavedBufferAttribute &&
+        rawArr instanceof Float32Array &&
+        rawArr.length === count * 3
+      ) {
+        colors = new Float32Array(rawArr);
+      } else {
+        colors = new Float32Array(count * 3);
+        for (let i = 0; i < count; i++) {
+          colors[i * 3] = baseColorAttr.getX(i) * scale;
+          colors[i * 3 + 1] = baseColorAttr.getY(i) * scale;
+          colors[i * 3 + 2] = baseColorAttr.getZ(i) * scale;
+        }
+      }
+      transfer.push(colors.buffer);
+    }
+
+    const idxAttr = baseGeom.getIndex();
+    let index: Uint32Array | Uint16Array | undefined;
+    if (idxAttr && idxAttr.count > 0) {
+      index =
+        idxAttr.array instanceof Uint16Array
+          ? new Uint16Array(idxAttr.array)
+          : new Uint32Array(idxAttr.array);
+      transfer.push(index.buffer);
+    }
+
+    return {
+      msg: {
+        type: "register-mesh",
+        meshKey,
+        positions,
+        normals,
+        colors,
+        index,
+      },
+      transfer,
+    };
+  }
+
+  private ensureMeshRegisteredInWorker(
+    stageIndex: number,
+    baseGeom: BufferGeometry,
+  ): string | null {
+    if (!this.blockoutWorker) return null;
+    const meshKey = this.getStageMeshKey(stageIndex);
+    if (this.workerRegisteredMeshes.has(meshKey)) return meshKey;
+    const payload = this.buildRegisterMeshPayload(meshKey, baseGeom);
+    if (!payload) return null;
+    this.blockoutWorker.postMessage(payload.msg, payload.transfer);
+    this.workerRegisteredMeshes.add(meshKey);
+    return meshKey;
+  }
+
+  private deserializeLayer(
+    buf: SerializedLayerBuffers | null | undefined,
+  ): BufferGeometry | null {
+    if (!buf || buf.positions.length === 0) return null;
+    const g = new BufferGeometry();
+    g.setAttribute("position", new BufferAttribute(buf.positions, 3));
+    g.setAttribute("normal", new BufferAttribute(buf.normals, 3));
+    g.setAttribute("color", new BufferAttribute(buf.colors, 3));
+    return g;
+  }
+
+  private workerResponseToResult(
+    resp: BlockoutWorkerResponse,
+    stageIndex: number,
+    baseGeom: BufferGeometry,
+  ): StageBlockoutResult {
+    const existing = this.stageResults.get(stageIndex);
+    const survey = resp.survey
+      ? {
+          depths: resp.survey.depths,
+          heatmapColors: resp.survey.heatmapColors,
+          maxDepthMm: resp.survey.maxDepthMm,
+          avgDepthMm: resp.survey.avgDepthMm,
+          undercutAreaMm2: resp.survey.undercutAreaMm2,
+          undercutIndices: resp.survey.undercutIndices,
+        }
+      : existing?.survey;
+
+    return {
+      stageId: resp.stageId,
+      stageNumber: resp.stageNum,
+      baseGeometry: baseGeom,
+      waxGeometry: this.deserializeLayer(resp.wax),
+      interproximalOverlayGeometry: this.deserializeLayer(resp.interproximal),
+      gingivalGeometry: this.deserializeLayer(resp.gingival),
+      undercutGeometry: this.deserializeLayer(resp.undercut),
+      sculptOverlayGeometry: this.deserializeLayer(resp.sculpt),
+      interproximalGeometry: null,
+      mergedGeometry: null,
+      survey,
+      sculptDeltas: this.stageSculptDeltas.get(stageIndex),
+      lastUpdated: Date.now(),
+      fittingSummary: resp.fittingSummary,
+    };
+  }
+
+  private computeStageOnStandaloneWorker(
+    worker: Worker,
+    stageIndex: number,
+    baseGeom: BufferGeometry,
+    protocol: BlockoutProtocol,
+    sculptStrokes: SculptBrushStroke[] | undefined,
+    includeSurvey: boolean,
+    archIsUpperOverride?: boolean,
+  ): Promise<StageBlockoutResult | null> {
+    const targetUpper = archIsUpperOverride ?? this.isUpper;
+    const meshKey = `${this.manifest.caseId}:${targetUpper ? "U" : "L"}:${stageIndex}:${Date.now()}`;
+    const reg = this.buildRegisterMeshPayload(meshKey, baseGeom);
+    if (!reg) return Promise.resolve(null);
+
+    const jobId = ++this.workerJobSeq;
+    const stageNum = stageIndex + 1;
+    const stageId = `stage-${String(stageNum).padStart(2, "0")}`;
+
+    return new Promise<StageBlockoutResult | null>((resolve, reject) => {
+      const cleanup = () => {
+        worker.removeEventListener("message", onMsg);
+        worker.removeEventListener("error", onErr);
+      };
+      const onMsg = (ev: MessageEvent<BlockoutWorkerResponse>) => {
+        const resp = ev.data;
+        if (!resp || resp.jobId !== jobId) return;
+        cleanup();
+        if (resp.type === "error") {
+          reject(new Error(resp.error || "Blockout pool worker error"));
+        } else {
+          resolve(this.workerResponseToResult(resp, stageIndex, baseGeom));
+        }
+      };
+      const onErr = () => {
+        cleanup();
+        reject(new Error("Blockout pool worker failed"));
+      };
+      worker.addEventListener("message", onMsg);
+      worker.addEventListener("error", onErr);
+      worker.postMessage(reg.msg, reg.transfer);
+      const computeMsg: BlockoutWorkerRequest = {
+        type: "compute",
+        jobId,
+        meshKey,
+        isUpper: targetUpper,
+        protocol,
+        stageNum,
+        stageId,
+        sculptStrokes,
+        includeSurvey,
+      };
+      worker.postMessage(computeMsg);
+    });
+  }
+
+  private async runWorkerBlockout(
+    stageIndex: number,
+    baseGeom: BufferGeometry,
+    protocol: BlockoutProtocol,
+    sculptStrokes: SculptBrushStroke[] | undefined,
+    includeSurvey: boolean,
+  ): Promise<StageBlockoutResult | null> {
+    if (!this.blockoutWorker) return null;
+    const meshKey = this.ensureMeshRegisteredInWorker(stageIndex, baseGeom);
+    if (!meshKey) return null;
+
+    const jobId = ++this.workerJobSeq;
+    const stageNum = stageIndex + 1;
+    const stageId = `stage-${String(stageNum).padStart(2, "0")}`;
+
+    const resp = await new Promise<BlockoutWorkerResponse>((resolve, reject) => {
+      this.workerPendingJobs.set(jobId, { resolve, reject });
+      const msg: BlockoutWorkerRequest = {
+        type: "compute",
+        jobId,
+        meshKey,
+        isUpper: this.isUpper,
+        protocol,
+        stageNum,
+        stageId,
+        sculptStrokes,
+        includeSurvey,
+      };
+      this.blockoutWorker!.postMessage(msg);
+    });
+
+    return this.workerResponseToResult(resp, stageIndex, baseGeom);
+  }
+
+  private recomputeCurrentBlockoutAsync(options?: {
+    hideLivePreviewOnFinish?: boolean;
+  }): void {
+    const baseGeom = this.getBaseGeometry();
+    if (!baseGeom) return;
+
+    const deltas = this.stageSculptDeltas.get(this.currentStageIndex);
+    const strokes = this.stageSculptStrokes.get(this.currentStageIndex);
+    const hasLegacyDeltasOnly = Boolean(
+      deltas && deltas.size > 0 && (!strokes || strokes.length === 0),
+    );
+    const canUseProtocolCache = !deltas || deltas.size === 0;
+    const cacheKey = canUseProtocolCache
+      ? this.buildProtocolCacheKey(this.currentStageIndex)
+      : "";
+
+    if (canUseProtocolCache) {
+      const cached = this.protocolResultCache.get(cacheKey);
+      if (cached) {
+        this.stageResults.set(this.currentStageIndex, cached);
+        this.applyResultTo3D(cached);
+        if (options?.hideLivePreviewOnFinish && this.liveSculptMesh) {
+          this.liveSculptMesh.visible = false;
+          this.syncWaxLayerVisibility();
+          this.viewport.requestRender?.();
+        }
+        if (this.hasMountedHydration) this.schedulePersistProtocol();
+        if (this.playWaitingForStageIdx === this.currentStageIndex) {
+          this.playWaitingForStageIdx = null;
+          this.scheduleNextPlayTick();
+        }
+        return;
+      }
+    }
+
+    if (!this.blockoutWorker || hasLegacyDeltasOnly) {
+      this.recomputeCurrentBlockout();
+      if (options?.hideLivePreviewOnFinish && this.liveSculptMesh) {
+        this.liveSculptMesh.visible = false;
+        this.syncWaxLayerVisibility();
+        this.viewport.requestRender?.();
+      }
+      if (this.playWaitingForStageIdx === this.currentStageIndex) {
+        this.playWaitingForStageIdx = null;
+        this.scheduleNextPlayTick();
+      }
+      return;
+    }
+
+    // Single-slot latest-wins coalescing: NEVER flood the worker's FIFO queue with stale backlogs!
+    if (this.workerBusy) {
+      this.pendingInteractiveCompute = () => this.recomputeCurrentBlockoutAsync(options);
+      return;
+    }
+
+    const stageAtStart = this.currentStageIndex;
+    const archAtStart = this.isUpper;
+    const jobSeq = ++this.latestInteractiveJobId;
+    const protoSnap = this.cloneProtocolSnapshot();
+    const strokesSnap = strokes ? strokes.map((s) => ({ ...s })) : undefined;
+    const needSurvey = !this.stageResults.get(stageAtStart)?.survey;
+    this.workerBusy = true;
+
+    void this.runWorkerBlockout(
+      stageAtStart,
+      baseGeom,
+      protoSnap,
+      strokesSnap,
+      needSurvey,
+    )
+      .then((result) => {
+        if (!result) return;
+        if (
+          !this.isMounted ||
+          archAtStart !== this.isUpper
+        ) {
+          result.waxGeometry?.dispose();
+          result.interproximalOverlayGeometry?.dispose();
+          result.gingivalGeometry?.dispose();
+          result.undercutGeometry?.dispose();
+          result.sculptOverlayGeometry?.dispose();
+          return;
+        }
+        // Always cache valid completed stage results even if stage moved on!
+        if (canUseProtocolCache) {
+          this.storeProtocolCache(cacheKey, result);
+        }
+        this.stageResults.set(stageAtStart, result);
+
+        if (jobSeq === this.latestInteractiveJobId && stageAtStart === this.currentStageIndex) {
+          if (options?.hideLivePreviewOnFinish && this.liveSculptMesh) {
+            this.liveSculptMesh.visible = false;
+          }
+          this.applyResultTo3D(result);
+          this.updateUI();
+          if (this.hasMountedHydration) {
+            this.schedulePersistProtocol();
+          }
+          if (this.playWaitingForStageIdx === stageAtStart) {
+            this.playWaitingForStageIdx = null;
+            this.scheduleNextPlayTick();
+          }
+        }
+      })
+      .catch(() => {
+        if (
+          this.isMounted &&
+          jobSeq === this.latestInteractiveJobId &&
+          stageAtStart === this.currentStageIndex &&
+          archAtStart === this.isUpper
+        ) {
+          this.recomputeCurrentBlockout();
+          if (options?.hideLivePreviewOnFinish && this.liveSculptMesh) {
+            this.liveSculptMesh.visible = false;
+            this.syncWaxLayerVisibility();
+            this.viewport.requestRender?.();
+          }
+          if (this.playWaitingForStageIdx === stageAtStart) {
+            this.playWaitingForStageIdx = null;
+            this.scheduleNextPlayTick();
+          }
+        }
+      })
+      .finally(() => {
+        this.workerBusy = false;
+        const next = this.pendingInteractiveCompute;
+        this.pendingInteractiveCompute = null;
+        if (next && this.isMounted) {
+          next();
+        }
+      });
+  }
+
+  private handleInstantLayerToggle(layer: "interproximal" | "gingival" | "undercut"): void {
+    const idx = this.currentStageIndex;
+    for (const k of Array.from(this.stageResults.keys())) {
+      if (k !== idx) this.stageResults.delete(k);
+    }
+    const curCached = this.stageResults.get(idx);
+    if (curCached && curCached.mergedGeometry) {
+      curCached.mergedGeometry = null;
+    }
+
+    // Immediate < 0.1 ms GPU visibility toggle
+    this.syncWaxLayerVisibility();
+    this.viewport.requestRender?.();
+
+    const enabled =
+      layer === "interproximal"
+        ? this.protocol.interproximal.enabled
+        : layer === "gingival"
+          ? this.protocol.gingival.enabled
+          : this.protocol.undercut.enabled;
+
+    const alreadyBuilt =
+      layer === "interproximal"
+        ? this.builtInterproxKey === this.getInterproxLayerKey(idx) && this.hasPositions(this.waxMesh)
+        : layer === "gingival"
+          ? this.builtGingivalKey === this.getGingivalLayerKey(idx) && this.hasPositions(this.gingivalMesh)
+          : this.builtUndercutKey === this.getUndercutLayerKey(idx) && this.hasPositions(this.undercutMesh);
+
+    if (enabled && !alreadyBuilt) {
+      this.recomputeCurrentBlockoutAsync();
+    } else if (this.hasMountedHydration) {
+      this.schedulePersistProtocol();
+    }
+    this.scheduleBackgroundPrewarm();
+  }
+
+  private scheduleBackgroundPrewarm(): void {
+    if (typeof Worker === "undefined" || !this.isMounted) return;
+    this.cancelBackgroundPrewarm();
+    const token = this.prewarmToken;
+    const archAtStart = this.isUpper;
+
+    this.prewarmTimerId = setTimeout(() => {
+      this.prewarmTimerId = null;
+      void this.runBackgroundPrewarm(token, archAtStart);
+    }, 240);
+  }
+
+  private async runBackgroundPrewarm(
+    token: number,
+    archAtStart: boolean,
+  ): Promise<void> {
+    if (!this.isMounted || typeof Worker === "undefined" || token !== this.prewarmToken || archAtStart !== this.isUpper) {
+      return;
+    }
+
+    // Spawn 2 dedicated background pre-warm workers so background warming NEVER blocks interactive sliders/toggles/sculpting!
+    const pool: Worker[] = [];
+    for (let w = 0; w < 2; w++) {
+      try {
+        pool.push(new Worker(new URL("./blockout-worker.ts", import.meta.url), { type: "module" }));
+      } catch {
+        break;
+      }
+    }
+    if (pool.length === 0) return;
+    this.prewarmWorkers = pool;
+
+    try {
+      // Step 1: Pre-warm current stage's hidden Gingival & Undercut layers off-thread
+      const curIdx = this.currentStageIndex;
+      const curGeom = this.getBaseGeometry();
+      const needGingPrewarm =
+        !this.protocol.gingival.enabled &&
+        this.builtGingivalKey !== this.getGingivalLayerKey(curIdx);
+      const needUcPrewarm =
+        !this.protocol.undercut.enabled &&
+        this.builtUndercutKey !== this.getUndercutLayerKey(curIdx);
+
+      if (curGeom && (needGingPrewarm || needUcPrewarm)) {
+        const prewarmProto = this.cloneProtocolSnapshot();
+        prewarmProto.interproximal.enabled = false;
+        prewarmProto.gingival.enabled = needGingPrewarm;
+        prewarmProto.undercut.enabled = needUcPrewarm;
+        try {
+          const warmRes = await this.computeStageOnStandaloneWorker(
+            pool[0]!,
+            curIdx,
+            curGeom,
+            prewarmProto,
+            undefined,
+            false,
+          );
+          if (
+            !this.isMounted ||
+            token !== this.prewarmToken ||
+            archAtStart !== this.isUpper ||
+            curIdx !== this.currentStageIndex
+          ) {
+            warmRes?.waxGeometry?.dispose();
+            warmRes?.interproximalOverlayGeometry?.dispose();
+            warmRes?.gingivalGeometry?.dispose();
+            warmRes?.undercutGeometry?.dispose();
+            warmRes?.sculptOverlayGeometry?.dispose();
+            return;
+          }
+          if (warmRes) {
+            const layerMesh = this.viewport.getLayerMesh
+              ? this.viewport.getLayerMesh(this.getLayerId())
+              : null;
+            if (needGingPrewarm && warmRes.gingivalGeometry && this.gingivalMesh) {
+              this.ensureMeshAttached(this.gingivalMesh, layerMesh);
+              this.assignLayerGeometry(
+                this.gingivalMesh,
+                warmRes.gingivalGeometry,
+                this.showWaxOverlay && this.protocol.gingival.enabled,
+              );
+              this.builtGingivalKey = this.getGingivalLayerKey(curIdx);
+              this.builtGingReliefMm = this.protocol.gingival.reliefMm;
+            }
+            if (needUcPrewarm && warmRes.undercutGeometry && this.undercutMesh) {
+              this.ensureMeshAttached(this.undercutMesh, layerMesh);
+              this.assignLayerGeometry(
+                this.undercutMesh,
+                warmRes.undercutGeometry,
+                this.showWaxOverlay && this.protocol.undercut.enabled,
+              );
+              this.builtUndercutKey = this.getUndercutLayerKey(curIdx);
+            }
+            warmRes.waxGeometry?.dispose();
+            warmRes.interproximalOverlayGeometry?.dispose();
+            warmRes.sculptOverlayGeometry?.dispose();
+          }
+        } catch {
+          // Silent best-effort prewarm
+        }
+      }
+
+      // Step 2: Parallel 2-worker pre-warm of any uncached stages on the CURRENT arch
+      const totalStages = this.manifest.treatmentStages.length;
+      const missing: number[] = [];
+      for (let i = 0; i < totalStages; i++) {
+        if (!this.stageResults.has(i)) missing.push(i);
+      }
+
+      const protoSnap = this.cloneProtocolSnapshot();
+      if (missing.length > 0) {
+        let cursor = 0;
+        await Promise.all(
+          pool.map(async (worker) => {
+            while (this.isMounted && token === this.prewarmToken && archAtStart === this.isUpper) {
+              const slot = cursor++;
+              if (slot >= missing.length) break;
+              const stageIdx = missing[slot]!;
+              if (this.stageResults.has(stageIdx)) continue;
+              const stageDef = this.manifest.treatmentStages[stageIdx];
+              if (!stageDef) continue;
+              try {
+                const loaded = await loadStageGeometries(stageDef);
+                if (!this.isMounted || token !== this.prewarmToken || archAtStart !== this.isUpper) return;
+                if (!loaded.ok) continue;
+                const archGeom = this.pickArchGeometry(loaded.geometries, archAtStart);
+                if (!archGeom) continue;
+
+                const res = await this.computeStageOnStandaloneWorker(
+                  worker,
+                  stageIdx,
+                  archGeom,
+                  protoSnap,
+                  this.stageSculptStrokes.get(stageIdx),
+                  true,
+                  archAtStart,
+                );
+                if (!this.isMounted || token !== this.prewarmToken || archAtStart !== this.isUpper) {
+                  res?.waxGeometry?.dispose();
+                  res?.interproximalOverlayGeometry?.dispose();
+                  res?.gingivalGeometry?.dispose();
+                  res?.undercutGeometry?.dispose();
+                  res?.sculptOverlayGeometry?.dispose();
+                  return;
+                }
+                if (res && !this.stageResults.has(stageIdx)) {
+                  this.stageResults.set(stageIdx, res);
+                  if (this.currentStageIndex === stageIdx) {
+                    this.applyResultTo3D(res);
+                    if (this.playWaitingForStageIdx === stageIdx) {
+                      this.playWaitingForStageIdx = null;
+                      this.scheduleNextPlayTick();
+                    }
+                  }
+                }
+              } catch {
+                // Best-effort stage prewarm
+              }
+            }
+          }),
+        );
+      }
+
+      // Step 3: Silently pre-warm the OPPOSITE arch into `archStageCache` so switching Upper <-> Lower
+      // and pressing Play immediately has zero wait even on heavy 18+ stage cases like Feba Lower!
+      if (
+        !this.isMounted ||
+        token !== this.prewarmToken ||
+        archAtStart !== this.isUpper ||
+        totalStages <= 0
+      ) {
+        return;
+      }
+      const otherIsUpper = !archAtStart;
+      const otherArchKey: "upper" | "lower" = otherIsUpper ? "upper" : "lower";
+      const otherProto = this.cloneProtocolSnapshot();
+      otherProto.insertionAxis.y = otherIsUpper ? -1 : 1;
+      if (otherProto.singleGapFocusKey && otherProto.singleGapFocusKey !== "all") {
+        otherProto.singleGapFocusKey = otherIsUpper ? "11-21" : "41-31";
+      }
+      const otherSig = JSON.stringify({
+        ip: otherProto.interproximal,
+        sg: otherProto.singleGapFocusKey ?? "all",
+        cm: otherProto.colorMode ?? "clinical",
+        g: otherProto.gingival,
+        uc: {
+          enabled: otherProto.undercut.enabled,
+          maxDepthMm: otherProto.undercut.maxDepthMm,
+          draftAngleDeg: otherProto.undercut.draftAngleDeg,
+          perTooth: otherProto.undercut.perTooth,
+        },
+        tx: otherProto.insertionAxis.tiltX,
+        ty: otherProto.insertionAxis.tiltY,
+        co: otherProto.contactOverrides ?? null,
+        cc: otherProto.customContacts ?? null,
+        dc: otherProto.disabledContacts ?? null,
+      });
+
+      let otherEntry = this.archStageCache.get(otherArchKey);
+      if (!otherEntry || otherEntry.protocolKey !== otherSig) {
+        otherEntry = { protocolKey: otherSig, results: new Map<number, StageBlockoutResult>() };
+        this.archStageCache.set(otherArchKey, otherEntry);
+      }
+      const otherMissing: number[] = [];
+      for (let i = 0; i < totalStages; i++) {
+        if (!otherEntry.results.has(i)) otherMissing.push(i);
+      }
+      if (otherMissing.length > 0) {
+        let otherCursor = 0;
+        await Promise.all(
+          pool.map(async (worker) => {
+            while (this.isMounted && token === this.prewarmToken && archAtStart === this.isUpper) {
+              const slot = otherCursor++;
+              if (slot >= otherMissing.length) break;
+              const stageIdx = otherMissing[slot]!;
+              if (otherEntry!.results.has(stageIdx)) continue;
+              const stageDef = this.manifest.treatmentStages[stageIdx];
+              if (!stageDef) continue;
+              try {
+                const loaded = await loadStageGeometries(stageDef);
+                if (!this.isMounted || token !== this.prewarmToken || archAtStart !== this.isUpper) return;
+                if (!loaded.ok) continue;
+                const archGeom = this.pickArchGeometry(loaded.geometries, otherIsUpper);
+                if (!archGeom) continue;
+
+                const res = await this.computeStageOnStandaloneWorker(
+                  worker,
+                  stageIdx,
+                  archGeom,
+                  otherProto,
+                  undefined,
+                  true,
+                  otherIsUpper,
+                );
+                if (!this.isMounted || token !== this.prewarmToken || archAtStart !== this.isUpper) {
+                  res?.waxGeometry?.dispose();
+                  res?.interproximalOverlayGeometry?.dispose();
+                  res?.gingivalGeometry?.dispose();
+                  res?.undercutGeometry?.dispose();
+                  res?.sculptOverlayGeometry?.dispose();
+                  return;
+                }
+                if (res && !otherEntry!.results.has(stageIdx)) {
+                  otherEntry!.results.set(stageIdx, res);
+                }
+              } catch {
+                // Best-effort opposite-arch prewarm
+              }
+            }
+          }),
+        );
+      }
+    } finally {
+      for (const w of pool) {
+        try {
+          w.terminate();
+        } catch {}
+      }
+      if (this.prewarmWorkers === pool) {
+        this.prewarmWorkers = [];
+      }
+    }
+  }
+
   private isWaxGeomCachedElsewhere(geom: BufferGeometry): boolean {
+    const matchesResult = (res: StageBlockoutResult) =>
+      res.waxGeometry === geom ||
+      res.interproximalOverlayGeometry === geom ||
+      res.gingivalGeometry === geom ||
+      res.undercutGeometry === geom ||
+      res.sculptOverlayGeometry === geom;
     for (const res of this.stageResults.values()) {
-      if (res.waxGeometry === geom) return true;
+      if (matchesResult(res)) return true;
+    }
+    for (const res of this.protocolResultCache.values()) {
+      if (matchesResult(res)) return true;
+    }
+    for (const entry of this.archStageCache.values()) {
+      for (const res of entry.results.values()) {
+        if (matchesResult(res)) return true;
+      }
     }
     return false;
   }
@@ -697,16 +2777,25 @@ export class BlockoutStudio {
     const stageId = `stage-${String(stageNum).padStart(2, "0")}`;
     const deltas = this.stageSculptDeltas.get(this.currentStageIndex);
     const strokes = this.stageSculptStrokes.get(this.currentStageIndex);
+    const canUseProtocolCache = !deltas || deltas.size === 0;
+    const cacheKey = canUseProtocolCache ? this.buildProtocolCacheKey(this.currentStageIndex) : "";
 
-    const result = generateBlockout(
-      baseGeom,
-      this.isUpper,
-      this.protocol,
-      stageNum,
-      stageId,
-      deltas,
-      { skipMergedGeometry: true, sculptStrokes: strokes },
-    );
+    let result = canUseProtocolCache ? this.protocolResultCache.get(cacheKey) : undefined;
+    if (!result) {
+      result = generateBlockout(
+        baseGeom,
+        this.isUpper,
+        this.protocol,
+        stageNum,
+        stageId,
+        deltas,
+        { skipMergedGeometry: true, sculptStrokes: strokes },
+      );
+      if (canUseProtocolCache) {
+        this.storeProtocolCache(cacheKey, result);
+      }
+    }
+
     this.stageResults.set(this.currentStageIndex, result);
     this.applyResultTo3D(result);
     if (this.hasMountedHydration) {
@@ -738,6 +2827,20 @@ export class BlockoutStudio {
       },
       printPrep: { ...this.protocol.printPrep, ...(saved.printPrep || {}) },
     };
+    // Normalize saved Single Gap focus key if it belongs to the opposite arch (e.g. "41-31" saved on Lower, now viewing Upper)
+    if (
+      this.protocol.singleGapFocusKey &&
+      this.protocol.singleGapFocusKey !== "all" &&
+      !this.isContactKeyForArch(this.protocol.singleGapFocusKey, this.isUpper)
+    ) {
+      this.protocol.singleGapFocusKey = "all";
+    }
+    if (
+      this.protocol.selectedContactKey &&
+      !this.isContactKeyForArch(this.protocol.selectedContactKey, this.isUpper)
+    ) {
+      this.protocol.selectedContactKey = null;
+    }
     if (saved.sculptStrokesByStage && typeof saved.sculptStrokesByStage === "object") {
       for (const [k, v] of Object.entries(saved.sculptStrokesByStage)) {
         const idx = Number(k);
@@ -782,6 +2885,8 @@ export class BlockoutStudio {
       this.persistDebounceId = null;
     }
 
+    this.pushProtocolUndoSnapshot();
+
     this.protocol = {
       ...DEFAULT_BLOCKOUT_PROTOCOL,
       insertionAxis: { ...DEFAULT_BLOCKOUT_PROTOCOL.insertionAxis },
@@ -790,9 +2895,15 @@ export class BlockoutStudio {
       undercut: { ...DEFAULT_BLOCKOUT_PROTOCOL.undercut, perTooth: {} },
       printPrep: { ...DEFAULT_BLOCKOUT_PROTOCOL.printPrep, drainHoles: [] },
     };
+    this.cancelBackgroundPrewarm();
     this.stageSculptDeltas.clear();
     this.stageSculptStrokes.clear();
     this.stageResults.clear();
+    this.archStageCache.clear();
+    this.protocolResultCache.clear();
+    this.lastAppliedResultRef = null;
+    this.clearBuiltLayerKeys();
+    this.lastMarkersKey = "";
     this.selectedContactKey = null;
     this.manifest.blockoutProtocol = undefined;
 
@@ -803,6 +2914,7 @@ export class BlockoutStudio {
     this.renderToothChart();
     this.renderHolesList();
     this.recomputeCurrentBlockout();
+    this.scheduleBackgroundPrewarm();
 
     // Sync sliders/toggles in DOM if mounted
     if (this.panelEl) {
@@ -814,6 +2926,7 @@ export class BlockoutStudio {
       setChk(".bo-chk-bridge-spaces", this.protocol.interproximal.bridgeSpaces);
       setChk(".bo-chk-ging", this.protocol.gingival.enabled);
       setChk(".bo-chk-uc", this.protocol.undercut.enabled);
+      setChk(".bo-chk-contrast-wax", this.protocol.colorMode === "contrast");
 
       const rngProx = this.panelEl.querySelector<HTMLInputElement>(".bo-range-prox");
       if (rngProx) rngProx.value = String(this.protocol.interproximal.thicknessMm);
@@ -829,6 +2942,7 @@ export class BlockoutStudio {
       if (rngUc) rngUc.value = String(this.protocol.undercut.maxDepthMm);
       const valUc = this.panelEl.querySelector(".bo-val-uc");
       if (valUc) valUc.textContent = `${this.protocol.undercut.maxDepthMm.toFixed(2)} mm`;
+      this.syncWaxModeUI();
     }
 
     const caseId = this.manifest.caseId;
@@ -883,29 +2997,90 @@ export class BlockoutStudio {
       layerMesh.visible = true;
     }
 
-    // 1. Digital Wax Overlay Mesh (attached directly to active arch layer mesh so it inherits separation lift & transforms)
-    if (this.waxMesh) {
-      if (layerMesh && this.waxMesh.parent !== layerMesh) {
-        if (this.waxMesh.parent) {
-          this.waxMesh.parent.remove(this.waxMesh);
-        }
-        layerMesh.add(this.waxMesh);
-        this.waxMesh.position.set(0, 0, 0);
-        this.waxMesh.rotation.set(0, 0, 0);
-        this.waxMesh.scale.set(1, 1, 1);
-      }
-      if (this.showWaxOverlay && result.waxGeometry) {
-        if (
-          this.waxMesh.geometry !== result.waxGeometry &&
-          !this.isWaxGeomCachedElsewhere(this.waxMesh.geometry)
-        ) {
-          this.waxMesh.geometry.dispose();
-        }
-        this.waxMesh.geometry = result.waxGeometry;
-        this.waxMesh.visible = true;
-      } else {
+    // Deduplicate identical same-frame applies (e.g. loadAndDisplayStage + onStageChange.then)
+    if (
+      this.lastAppliedResultRef === result &&
+      this.isHeatmapApplied === this.showHeatmap &&
+      (!layerMesh || this.waxMesh?.parent === layerMesh) &&
+      !this.showEmbrasureSilhouettes &&
+      !this.showContactMarkers
+    ) {
+      return;
+    }
+    this.lastAppliedResultRef = result;
+
+    // 1. 4 Independent Digital Wax GPU Overlay Layers (attached directly to active arch layer mesh
+    //    so they inherit separation lift & transforms, and toggle ON/OFF in < 0.1 ms!)
+    const hasSplitLayers =
+      result.interproximalOverlayGeometry !== undefined ||
+      result.gingivalGeometry !== undefined ||
+      result.undercutGeometry !== undefined ||
+      result.sculptOverlayGeometry !== undefined;
+
+    this.ensureMeshAttached(this.waxMesh, layerMesh);
+    this.ensureMeshAttached(this.gingivalMesh, layerMesh);
+    this.ensureMeshAttached(this.undercutMesh, layerMesh);
+    this.ensureMeshAttached(this.sculptMesh, layerMesh);
+
+    const idx = this.currentStageIndex;
+    if (hasSplitLayers) {
+      if (result.interproximalOverlayGeometry) {
+        this.assignLayerGeometry(
+          this.waxMesh,
+          result.interproximalOverlayGeometry,
+          this.showWaxOverlay && this.protocol.interproximal.enabled,
+        );
+        this.builtInterproxKey = this.getInterproxLayerKey(idx);
+        this.builtProxThicknessMm = this.protocol.interproximal.thicknessMm;
+      } else if (this.waxMesh) {
         this.waxMesh.visible = false;
+        if (this.protocol.interproximal.enabled) this.builtInterproxKey = "";
       }
+
+      if (result.gingivalGeometry) {
+        this.assignLayerGeometry(
+          this.gingivalMesh,
+          result.gingivalGeometry,
+          this.showWaxOverlay && this.protocol.gingival.enabled,
+        );
+        this.builtGingivalKey = this.getGingivalLayerKey(idx);
+        this.builtGingReliefMm = this.protocol.gingival.reliefMm;
+      } else if (this.gingivalMesh) {
+        this.gingivalMesh.visible = false;
+        if (this.protocol.gingival.enabled) this.builtGingivalKey = "";
+      }
+
+      if (result.undercutGeometry) {
+        this.assignLayerGeometry(
+          this.undercutMesh,
+          result.undercutGeometry,
+          this.showWaxOverlay && this.protocol.undercut.enabled,
+        );
+        this.builtUndercutKey = this.getUndercutLayerKey(idx);
+      } else if (this.undercutMesh) {
+        this.undercutMesh.visible = false;
+        if (this.protocol.undercut.enabled) this.builtUndercutKey = "";
+      }
+
+      const liveActive = Boolean(this.liveSculptMesh && this.liveSculptMesh.visible);
+      if (result.sculptOverlayGeometry) {
+        this.assignLayerGeometry(
+          this.sculptMesh,
+          result.sculptOverlayGeometry,
+          this.showWaxOverlay && !liveActive,
+        );
+      } else if (this.sculptMesh) {
+        this.sculptMesh.visible = false;
+      }
+    } else if (this.waxMesh) {
+      this.assignLayerGeometry(
+        this.waxMesh,
+        result.waxGeometry,
+        this.showWaxOverlay && Boolean(result.waxGeometry),
+      );
+      if (this.gingivalMesh) this.gingivalMesh.visible = false;
+      if (this.undercutMesh) this.undercutMesh.visible = false;
+      if (this.sculptMesh) this.sculptMesh.visible = false;
     }
 
     // 2. Physical Interdental Contact Markers (Milestone 4.1 Visual Verification)
@@ -925,61 +3100,70 @@ export class BlockoutStudio {
       this.contactMarkersGroup.scale.set(1, 1, 1);
     }
 
-    // Dispose old markers
-    while (this.contactMarkersGroup.children.length > 0) {
-      const child = this.contactMarkersGroup.children[0] as Mesh;
-      this.contactMarkersGroup.remove(child);
-      if (child.geometry) child.geometry.dispose();
-      if (child.material) {
-        if (Array.isArray(child.material))
-          child.material.forEach((m) => m.dispose());
-        else child.material.dispose();
+    // Dispose old markers only when marker configuration actually changed
+    const activeFocus =
+      this.selectedContactKey || (this.isUpper ? "11-21" : "41-31");
+    const contactsList = result.fittingSummary?.contacts;
+    const nextMarkersKey = this.showContactMarkers && contactsList && contactsList.length > 0
+      ? `${this.currentStageIndex}|${activeFocus}|${contactsList.map((c) => `${c.contactKey}:${c.contactPoint[0]},${c.contactPoint[1]},${c.contactPoint[2]}:${Boolean(this.protocol.contactOverrides?.[c.contactKey])}`).join(";")}`
+      : "hidden";
+
+    if (nextMarkersKey !== this.lastMarkersKey) {
+      this.lastMarkersKey = nextMarkersKey;
+      while (this.contactMarkersGroup.children.length > 0) {
+        const child = this.contactMarkersGroup.children[0] as Mesh;
+        this.contactMarkersGroup.remove(child);
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) {
+          if (Array.isArray(child.material))
+            child.material.forEach((m) => m.dispose());
+          else child.material.dispose();
+        }
       }
-    }
 
-    if (
-      result.fittingSummary?.contacts &&
-      result.fittingSummary.contacts.length > 0
-    ) {
-      const markerGeom = new SphereGeometry(0.46, 16, 16);
-      const activeFocus =
-        this.selectedContactKey || (this.isUpper ? "11-21" : "41-31");
+      if (
+        this.showContactMarkers &&
+        contactsList &&
+        contactsList.length > 0
+      ) {
+        const markerGeom = new SphereGeometry(0.46, 16, 16);
 
-      for (const c of result.fittingSummary.contacts) {
-        const isCustom = Boolean(
-          this.protocol.contactOverrides?.[c.contactKey],
-        );
-        const isSelected = c.contactKey === activeFocus;
-        const markerMat = new MeshStandardMaterial({
-          color: isSelected ? 0x38bdf8 : isCustom ? 0xfb7185 : 0xfacc15,
-          emissive: isSelected ? 0x0284c7 : isCustom ? 0xe11d48 : 0xca8a04,
-          emissiveIntensity: isSelected ? 1.0 : 0.9,
-          roughness: 0.2,
-          metalness: 0.1,
-          transparent: true,
-          opacity: 0.94,
-          depthTest: false,
-          depthWrite: false,
-        });
+        for (const c of contactsList) {
+          const isCustom = Boolean(
+            this.protocol.contactOverrides?.[c.contactKey],
+          );
+          const isSelected = c.contactKey === activeFocus;
+          const markerMat = new MeshStandardMaterial({
+            color: isSelected ? 0x38bdf8 : isCustom ? 0xfb7185 : 0xfacc15,
+            emissive: isSelected ? 0x0284c7 : isCustom ? 0xe11d48 : 0xca8a04,
+            emissiveIntensity: isSelected ? 1.0 : 0.9,
+            roughness: 0.2,
+            metalness: 0.1,
+            transparent: true,
+            opacity: 0.94,
+            depthTest: false,
+            depthWrite: false,
+          });
 
-        const marker = new Mesh(markerGeom, markerMat);
-        marker.renderOrder = 1000;
-        marker.position.set(
-          c.contactPoint[0],
-          c.contactPoint[1],
-          c.contactPoint[2],
-        );
-        marker.name = `contact-marker-${c.contactKey}`;
-        marker.userData = {
-          contactKey: c.contactKey,
-          contact: c,
-          isCustom,
-        };
-        this.contactMarkersGroup.add(marker);
+          const marker = new Mesh(markerGeom, markerMat);
+          marker.renderOrder = 1000;
+          marker.position.set(
+            c.contactPoint[0],
+            c.contactPoint[1],
+            c.contactPoint[2],
+          );
+          marker.name = `contact-marker-${c.contactKey}`;
+          marker.userData = {
+            contactKey: c.contactKey,
+            contact: c,
+            isCustom,
+          };
+          this.contactMarkersGroup.add(marker);
+        }
+        this.contactMarkersGroup.visible = this.showContactMarkers;
+      } else {
+        this.contactMarkersGroup.visible = false;
       }
-      this.contactMarkersGroup.visible = this.showContactMarkers;
-    } else {
-      this.contactMarkersGroup.visible = false;
     }
 
     // 3. Embrasure Boundary Silhouettes (Milestone 4.2 Visual Verification)
@@ -1073,18 +3257,75 @@ export class BlockoutStudio {
           layerMesh.material.vertexColors = true;
           layerMesh.material.needsUpdate = true;
         }
-      } else {
+        this.isHeatmapApplied = true;
+      } else if (this.isHeatmapApplied) {
         this.restoreBaseColors();
+        this.isHeatmapApplied = false;
       }
     }
 
     // 3. Connect target mesh to sculptor (preserve undo/redo history on same-stage recompute)
+    if (result.sculptDeltas && !this.stageSculptDeltas.has(this.currentStageIndex)) {
+      this.stageSculptDeltas.set(this.currentStageIndex, new Map(result.sculptDeltas));
+    }
     if (this.sculptor && layerMesh) {
       this.sculptor.setTargetMesh(layerMesh, result.stageId);
-      this.sculptor.setSecondaryMesh(this.waxMesh);
+      const secondaryMeshes: Mesh[] = [];
+      if (this.waxMesh) secondaryMeshes.push(this.waxMesh);
+      if (this.sculptMesh) secondaryMeshes.push(this.sculptMesh);
+      this.sculptor.setSecondaryMeshes(secondaryMeshes);
+      if (result.survey && baseGeom) {
+        const pre = baseGeom.userData.__boPrecompute as
+          | {
+              isGumVertex?: Uint8Array;
+              midX: number;
+              focalZ: number;
+              maxSpanAngle: number;
+              isFullArch: boolean;
+              smoothPeak: Float32Array;
+              minY: number;
+              maxY: number;
+              modelHeight: number;
+            }
+          | undefined;
+        const wedgeKeys = new Set<string>();
+        if (
+          this.protocol.interproximal.enabled &&
+          (result.interproximalOverlayGeometry || result.interproximalGeometry)
+        ) {
+          const focusKey = this.protocol.singleGapFocusKey;
+          for (const c of result.fittingSummary?.contacts ?? []) {
+            if (!focusKey || focusKey === "all" || focusKey === c.contactKey) {
+              wedgeKeys.add(c.contactKey);
+            }
+          }
+        }
+        const boundaryCtx: SculptBoundaryContext = {
+          undercutDepths: result.survey.depths,
+          isGumVertex: pre?.isGumVertex,
+          isUpper: this.isUpper,
+          contacts: result.fittingSummary?.contacts ?? [],
+          hasInterproximalWedgeKeys: wedgeKeys,
+          archFrame: pre
+            ? {
+                midX: pre.midX,
+                focalZ: pre.focalZ,
+                maxSpanAngle: pre.maxSpanAngle,
+                isFullArch: pre.isFullArch,
+                smoothPeak: pre.smoothPeak,
+                minY: pre.minY,
+                maxY: pre.maxY,
+                modelHeight: pre.modelHeight,
+              }
+            : undefined,
+        };
+        this.sculptor.setBoundaryContext(boundaryCtx);
+      } else {
+        this.sculptor.setBoundaryContext(null);
+      }
       this.sculptor.setStageDeltas(
         result.stageId,
-        result.sculptDeltas,
+        this.stageSculptDeltas.get(this.currentStageIndex) ?? result.sculptDeltas,
         true,
         this.stageSculptStrokes.get(this.currentStageIndex),
       );
@@ -1092,6 +3333,7 @@ export class BlockoutStudio {
     }
 
     this.updateMetricsDisplay(result);
+    this.viewport.requestRender?.();
   }
 
   private restoreBaseColors(): void {
@@ -1134,10 +3376,11 @@ export class BlockoutStudio {
     if (layerMesh) {
       layerMesh.visible = true;
       if (layerMesh.material instanceof MeshStandardMaterial) {
-        layerMesh.material.vertexColors = Boolean(
-          baseGeom.getAttribute("color"),
-        );
-        layerMesh.material.needsUpdate = true;
+        const nextVertexColors = Boolean(baseGeom.getAttribute("color"));
+        if (layerMesh.material.vertexColors !== nextVertexColors) {
+          layerMesh.material.vertexColors = nextVertexColors;
+          layerMesh.material.needsUpdate = true;
+        }
       }
     }
   }
@@ -1167,6 +3410,10 @@ export class BlockoutStudio {
     if (this.onPointerUpBound && typeof window !== "undefined") {
       window.removeEventListener("pointerup", this.onPointerUpBound, { capture: true });
       window.removeEventListener("pointercancel", this.onPointerUpBound, { capture: true });
+    }
+    if (this.onBlockoutKeyDownBound && typeof window !== "undefined") {
+      window.removeEventListener("keydown", this.onBlockoutKeyDownBound);
+      this.onBlockoutKeyDownBound = null;
     }
 
     this.onPointerMoveBound = (e: PointerEvent) =>
@@ -1202,6 +3449,9 @@ export class BlockoutStudio {
   }
 
   private handleMarkerPointerMove(e: PointerEvent): void {
+    if (e.pointerType === "touch" && (this.markerActiveTouchPointers.size >= 2 || this.markerSuppressTouchUntilAllUp)) {
+      return;
+    }
     if (this.activeTab !== "blockout" || !this.showWaxOverlay) return;
     const domEl = this.markerBoundTarget ?? this.getCanvasDomElement();
     if (!domEl) return;
@@ -1219,37 +3469,46 @@ export class BlockoutStudio {
       e.stopPropagation();
       e.stopImmediatePropagation();
 
-      // While dragging: snap sphere onto enamel surface, or glide across open diastema gaps via camera plane
+      // While dragging: glide cleanly across open diastema gaps via the camera-aligned plane,
+      // and snap onto nearby enamel only when the ray hits close to the marker's depth (avoiding distant palate/gum snap-back).
       const layerMesh = this.viewport.getLayerMesh
         ? this.viewport.getLayerMesh(this.getLayerId())
         : null;
+      const worldMarkerPos = this.activeDraggedMarker.getWorldPosition(new Vector3());
+      camera.getWorldDirection(this.dragPlaneNormal).negate();
+      this.dragFallbackPlane.setFromNormalAndCoplanarPoint(this.dragPlaneNormal, worldMarkerPos);
+      const hasPlaneHit = this.markerRaycaster.ray.intersectPlane(
+        this.dragFallbackPlane,
+        this.dragPlaneHit,
+      );
+
       let worldPoint: Vector3 | null = null;
       if (layerMesh) {
         const hits = this.markerRaycaster.intersectObject(layerMesh, false);
         if (hits.length > 0 && hits[0]) {
-          worldPoint = hits[0].point.clone();
+          const hitPt = hits[0].point;
+          const nearPlane = !hasPlaneHit || hitPt.distanceTo(this.dragPlaneHit) <= 3.5;
+          if (nearPlane) {
+            worldPoint = hitPt.clone();
+          }
         }
       }
-      if (!worldPoint) {
-        const worldMarkerPos = this.activeDraggedMarker.getWorldPosition(new Vector3());
-        camera.getWorldDirection(this.dragPlaneNormal).negate();
-        this.dragFallbackPlane.setFromNormalAndCoplanarPoint(this.dragPlaneNormal, worldMarkerPos);
-        if (this.markerRaycaster.ray.intersectPlane(this.dragFallbackPlane, this.dragPlaneHit)) {
-          worldPoint = this.dragPlaneHit.clone();
-        }
+      if (!worldPoint && hasPlaneHit) {
+        worldPoint = this.dragPlaneHit.clone();
       }
-      if (worldPoint) {
-        if (this.activeDraggedMarker.parent) {
-          this.activeDraggedMarker.parent.worldToLocal(worldPoint);
-        }
-        this.activeDraggedMarker.position.copy(worldPoint);
-        domEl.style.cursor = "grabbing";
+        if (worldPoint) {
+          if (this.activeDraggedMarker.parent) {
+            this.activeDraggedMarker.parent.worldToLocal(worldPoint);
+          }
+          this.activeDraggedMarker.position.copy(worldPoint);
+          domEl.style.cursor = "grabbing";
+          this.viewport.requestRender?.();
 
-        const key = this.activeDraggedMarker.userData?.contactKey;
-        if (key) {
-          this.previewMarkerDragInTable(key, worldPoint.y);
+          const key = this.activeDraggedMarker.userData?.contactKey;
+          if (key) {
+            this.previewMarkerDragInTable(key, worldPoint.y);
+          }
         }
-      }
     } else {
       // Hovering over markers
       if (!this.contactMarkersGroup || !this.contactMarkersGroup.visible)
@@ -1276,6 +3535,7 @@ export class BlockoutStudio {
           this.hoveredMarker = marker;
           (marker.material as MeshStandardMaterial).color.set(0xfacc15);
           (marker.material as MeshStandardMaterial).emissive.set(0xd97706);
+          this.viewport.requestRender?.();
         }
         domEl.style.cursor = "grab";
       } else {
@@ -1290,6 +3550,7 @@ export class BlockoutStudio {
             0x9d414a,
           );
           this.hoveredMarker = null;
+          this.viewport.requestRender?.();
         }
         if (domEl.style.cursor === "grab") {
           domEl.style.cursor = "default";
@@ -1299,6 +3560,19 @@ export class BlockoutStudio {
   }
 
   private handleMarkerPointerDown(e: PointerEvent): void {
+    if (e.pointerType === "touch") {
+      this.markerActiveTouchPointers.add(e.pointerId);
+      if (this.markerActiveTouchPointers.size >= 2 || !e.isPrimary || this.markerSuppressTouchUntilAllUp) {
+        this.markerSuppressTouchUntilAllUp = true;
+        if (this.activeDraggedMarker) {
+          this.activeDraggedMarker = null;
+          this.viewport.setCameraLocked?.(false);
+          const controls = this.viewport.getControls ? this.viewport.getControls() : null;
+          if (controls) controls.enabled = true;
+        }
+        return;
+      }
+    }
     if (this.activeTab !== "blockout" || !this.showWaxOverlay) return;
     if (e.button !== 0 && e.pointerType === "mouse") return;
     const domEl = this.markerBoundTarget ?? this.getCanvasDomElement();
@@ -1326,17 +3600,20 @@ export class BlockoutStudio {
           const pt = meshHits[0].point.clone();
           layerMesh.worldToLocal(pt);
 
+          this.pushProtocolUndoSnapshot();
           const existing = this.protocol.customContacts ?? [];
           const archTag: "upper" | "lower" = this.isUpper ? "upper" : "lower";
           const prefix = this.isUpper ? "UC" : "LC";
           let nextIdx = existing.filter((c) => c.arch === archTag).length + 1;
           while (existing.some((c) => c.key === `${prefix}${nextIdx}`)) nextIdx++;
           const key = `${prefix}${nextIdx}`;
-          const pos: [number, number, number] = [
+          const rawPos: [number, number, number] = [
             parseFloat(pt.x.toFixed(2)),
             parseFloat(pt.y.toFixed(2)),
             parseFloat(pt.z.toFixed(2)),
           ];
+          // Auto-snap newly placed marker cleanly into the local interdental gap corridor
+          const pos = this.snapPointToGap(rawPos);
 
           this.protocol.customContacts = [
             ...existing,
@@ -1344,6 +3621,10 @@ export class BlockoutStudio {
           ];
           this.setAddingContactMode(false);
           this.selectedContactKey = key;
+          if (this.protocol.singleGapFocusKey && this.protocol.singleGapFocusKey !== "all") {
+            this.protocol.singleGapFocusKey = key;
+            this.syncWaxModeUI();
+          }
           this.stageResults.clear();
           this.recomputeCurrentBlockout();
           return;
@@ -1361,7 +3642,29 @@ export class BlockoutStudio {
       false,
     );
 
-    if (hits.length > 0 && hits[0]) {
+    let hitMarker: Mesh | null = hits.length > 0 && hits[0] ? (hits[0].object as Mesh) : null;
+
+    // On touchscreens/iPads, forgive slightly offset fingertip taps within 28px of a marker sphere
+    if (!hitMarker && e.pointerType === "touch") {
+      const rect = domEl.getBoundingClientRect();
+      let bestDistSq = 28 * 28;
+      const worldV = new Vector3();
+      for (const child of this.contactMarkersGroup.children) {
+        if (!child.visible) continue;
+        child.getWorldPosition(worldV);
+        worldV.project(camera);
+        if (worldV.z >= 1 || worldV.z <= -1) continue;
+        const sx = rect.left + (worldV.x * 0.5 + 0.5) * rect.width;
+        const sy = rect.top + (-worldV.y * 0.5 + 0.5) * rect.height;
+        const dSq = (sx - e.clientX) * (sx - e.clientX) + (sy - e.clientY) * (sy - e.clientY);
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          hitMarker = child as Mesh;
+        }
+      }
+    }
+
+    if (hitMarker) {
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -1374,7 +3677,6 @@ export class BlockoutStudio {
         controls.enabled = false;
       }
 
-      const hitMarker = hits[0].object as Mesh;
       const key = hitMarker.userData?.contactKey as string | undefined;
       if (key) {
         this.selectContact(key);
@@ -1386,6 +3688,7 @@ export class BlockoutStudio {
           ) as Mesh | undefined) ?? hitMarker)
         : hitMarker;
       this.activeDraggedMarker = liveMarker;
+      this.dragStartPos.copy(liveMarker.position);
       (liveMarker.material as MeshStandardMaterial).color.set(0xff9900);
       (liveMarker.material as MeshStandardMaterial).emissive.set(0xff5500);
       domEl.style.cursor = "grabbing";
@@ -1397,6 +3700,12 @@ export class BlockoutStudio {
   }
 
   private handleMarkerPointerUp(e: PointerEvent): void {
+    if (e.pointerType === "touch") {
+      this.markerActiveTouchPointers.delete(e.pointerId);
+      if (this.markerActiveTouchPointers.size === 0) {
+        this.markerSuppressTouchUntilAllUp = false;
+      }
+    }
     if (!this.activeDraggedMarker) return;
     const domEl = this.markerBoundTarget ?? this.getCanvasDomElement();
 
@@ -1415,18 +3724,35 @@ export class BlockoutStudio {
     }
 
     const key = this.activeDraggedMarker.userData?.contactKey;
-    if (key) {
+    const movedDist = this.activeDraggedMarker.position.distanceTo(this.dragStartPos);
+    if (key && movedDist >= 0.15) {
+      this.pushProtocolUndoSnapshot();
       const pos = this.activeDraggedMarker.position;
-      const newPos: [number, number, number] = [
+      const rawPos: [number, number, number] = [
         parseFloat(pos.x.toFixed(2)),
         parseFloat(pos.y.toFixed(2)),
         parseFloat(pos.z.toFixed(2)),
       ];
+      const contactMeta = this.activeDraggedMarker.userData?.contact as
+        | { normal?: [number, number, number]; toothA?: number; toothB?: number }
+        | undefined;
+      const isAnt =
+        contactMeta?.toothA && contactMeta?.toothB
+          ? Math.abs(contactMeta.toothA % 10) <= 3 && Math.abs(contactMeta.toothB % 10) <= 3
+          : undefined;
+      // Smart Hybrid manual drag: preserve clinician's exact Y & tight-contact position (micro-nudge <= 0.40mm only in open gaps)
+      const newPos = this.snapPointToGap(rawPos, contactMeta?.normal, isAnt, true);
 
       if (!this.protocol.contactOverrides) {
         this.protocol.contactOverrides = {};
       }
       this.protocol.contactOverrides[key] = newPos;
+
+      // Immediately settle the marker visually and release cursor before deferring the single-wedge rebuild
+      this.activeDraggedMarker.position.set(newPos[0], newPos[1], newPos[2]);
+      (this.activeDraggedMarker.material as MeshStandardMaterial).color.set(0x38bdf8);
+      (this.activeDraggedMarker.material as MeshStandardMaterial).emissive.set(0x0284c7);
+      this.viewport.requestRender?.();
 
       console.log(
         `%c[Clinical Blockout] Contact override saved: %c${key} %c-> [${newPos.join(", ")}]`,
@@ -1435,9 +3761,35 @@ export class BlockoutStudio {
         "color: #fda4af;",
       );
 
-      // Invalidate cached results so all stages adopt the calibrated contact point
+      // Invalidate cached results and compute off-main-thread (or yield 1 frame fallback) so pointerup never freezes
       this.stageResults.clear();
-      this.recomputeCurrentBlockout();
+      this.clearBuiltLayerKeys();
+      if (this.blockoutWorker) {
+        this.recomputeCurrentBlockoutAsync();
+        this.scheduleBackgroundPrewarm();
+      } else {
+        if (this.markerRecomputeRafId !== null) {
+          if (typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(this.markerRecomputeRafId);
+          } else {
+            clearTimeout(this.markerRecomputeRafId);
+          }
+        }
+        const scheduleNextFrame =
+          typeof requestAnimationFrame === "function"
+            ? requestAnimationFrame
+            : (cb: FrameRequestCallback) => setTimeout(cb, 0) as unknown as number;
+        this.markerRecomputeRafId = scheduleNextFrame(() => {
+          this.markerRecomputeRafId = null;
+          if (!this.panelEl) return;
+          this.recomputeCurrentBlockout();
+        });
+      }
+    } else if (key) {
+      // Restore selected marker color after a stationary tap (avoid turning accidental taps into overrides)
+      (this.activeDraggedMarker.material as MeshStandardMaterial).color.set(0x38bdf8);
+      (this.activeDraggedMarker.material as MeshStandardMaterial).emissive.set(0x0284c7);
+      this.viewport.requestRender?.();
     }
 
     if (domEl) {
@@ -1478,6 +3830,7 @@ export class BlockoutStudio {
         this.protocol.customContacts?.some((c) => c.key === key),
       );
       if (isCustom) {
+        this.pushProtocolUndoSnapshot();
         this.protocol.customContacts = (
           this.protocol.customContacts ?? []
         ).filter((c) => c.key !== key);
@@ -1490,6 +3843,7 @@ export class BlockoutStudio {
         this.protocol.contactOverrides &&
         this.protocol.contactOverrides[key]
       ) {
+        this.pushProtocolUndoSnapshot();
         delete this.protocol.contactOverrides[key];
         console.log(
           `[Clinical Blockout] Reset contact override for ${key} to auto-detected position`,
@@ -1667,9 +4021,7 @@ export class BlockoutStudio {
           if (stageDef) {
             const loaded = await loadStageGeometries(stageDef);
             if (loaded.ok) {
-              const rawArch = this.isUpper
-                ? loaded.geometries.upper
-                : loaded.geometries.lower;
+              const rawArch = this.pickArchGeometry(loaded.geometries, this.isUpper);
               if (rawArch) {
                 stageGeom = rawArch.clone();
               }
@@ -1779,7 +4131,9 @@ export class BlockoutStudio {
     this.expandPillEl?.remove();
 
     const activeGapKey =
-      this.selectedContactKey || (this.isUpper ? "11-21" : "41-31");
+      (this.protocol.singleGapFocusKey && this.protocol.singleGapFocusKey !== "all"
+        ? this.protocol.singleGapFocusKey
+        : this.selectedContactKey) || (this.isUpper ? "11-21" : "41-31");
     const focusPillContent =
       this.protocol.singleGapFocusKey === "all"
         ? "Showing full arch digital wax across all interproximal embrasures (Titan CAD standard)."
@@ -1830,6 +4184,11 @@ export class BlockoutStudio {
       <div class="bo-tab-body">
         <!-- TAB 1: BLOCKOUT CONFIG -->
         <div class="bo-pane bo-pane-blockout ${this.activeTab === "blockout" ? "" : "bo-pane--hidden"}">
+          <!-- Step 1 Quick Undo / Redo Bar -->
+          <div class="bo-undo-row" style="margin-bottom: 10px;">
+            <button type="button" class="bo-btn-blockout-undo" ${this.protocolUndoStack.length === 0 ? "disabled" : ""} title="Undo last blockout change (⌘Z)">↶ Undo</button>
+            <button type="button" class="bo-btn-blockout-redo" ${this.protocolRedoStack.length === 0 ? "disabled" : ""} title="Redo blockout change (⌘⇧Z)">↷ Redo</button>
+          </div>
           <!-- Collapsible 3D Wax Fit & Contact Inspector -->
           <details class="bo-section bo-fitting-details" style="background: rgba(14, 165, 233, 0.05); border: 1px solid rgba(14, 165, 233, 0.25); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
             <summary style="font-weight: 600; font-size: 13px; color: #38bdf8; cursor: pointer; display: flex; align-items: center; justify-content: space-between; list-style: none;">
@@ -2000,12 +4359,23 @@ export class BlockoutStudio {
         <div class="bo-pane bo-pane-sculpt ${this.activeTab === "sculpt" ? "" : "bo-pane--hidden"}">
           <div class="bo-section">
             <h4 class="bo-section-title">Digital Wax Carver (Hot Spatula)</h4>
-            <p class="bo-desc">Sculpt custom relief along tooth walls or hold <kbd>Alt</kbd> to draw without rotating the camera.</p>
+            <p class="bo-desc">Sculpt with 1 finger / Apple Pencil; use 2 fingers anytime to pan &amp; pinch-zoom (or hold <kbd>Alt</kbd> on desktop).</p>
             <div class="bo-brush-modes">
               <button type="button" class="bo-mode-btn bo-mode-btn--active" data-mode="off">Off (Rotate)</button>
               <button type="button" class="bo-mode-btn" data-mode="add">+ Add Wax</button>
               <button type="button" class="bo-mode-btn" data-mode="remove">- Carve Wax</button>
               <button type="button" class="bo-mode-btn" data-mode="smooth">~ Smooth</button>
+            </div>
+
+            <div class="bo-smart-boundary-card">
+              <div class="bo-toggle-row" style="margin-bottom: 4px;">
+                <label class="bo-switch">
+                  <input type="checkbox" class="bo-chk-smart-sculpt" checked>
+                  <span class="bo-slider"></span>
+                </label>
+                <span class="bo-toggle-label">Smart Undercut Boundary</span>
+              </div>
+              <p class="bo-desc" style="margin-bottom: 0;">Fills &amp; carves strictly inside detected undercuts and tooth gaps—prevents circular labial overspill. Turn off for Freeform.</p>
             </div>
 
             <div class="bo-sculpt-status-pill">Mode: Orbit Camera (Hold Alt + Drag to Draw)</div>
@@ -2176,8 +4546,10 @@ export class BlockoutStudio {
       btn.title = `Tooth ${fdi}: Click to toggle undercut blockout`;
       btn.addEventListener("click", () => {
         this.protocol.undercut.perTooth[fdi] = !isAllowed;
+        this.builtUndercutKey = "";
         this.renderToothChart();
-        this.recomputeCurrentBlockout();
+        this.recomputeCurrentBlockoutAsync();
+        this.scheduleBackgroundPrewarm();
       });
       return btn;
     };
@@ -2272,7 +4644,9 @@ export class BlockoutStudio {
     chkContrastWax?.addEventListener("change", () => {
       this.protocol.colorMode = chkContrastWax.checked ? "contrast" : "clinical";
       this.stageResults.clear();
-      this.recomputeCurrentBlockout();
+      this.clearBuiltLayerKeys();
+      this.recomputeCurrentBlockoutAsync();
+      this.scheduleBackgroundPrewarm();
     });
 
     const chkMarkers =
@@ -2294,12 +4668,39 @@ export class BlockoutStudio {
       this.toggleHeatmap(chkHeatmap.checked);
     });
 
-    // Component 1: Interproximal
+    // Step 1 Blockout Undo / Redo buttons & keyboard shortcuts
+    const btnBlockoutUndo = this.panelEl.querySelector<HTMLButtonElement>(".bo-btn-blockout-undo");
+    btnBlockoutUndo?.addEventListener("click", () => {
+      this.undoBlockout();
+    });
+    const btnBlockoutRedo = this.panelEl.querySelector<HTMLButtonElement>(".bo-btn-blockout-redo");
+    btnBlockoutRedo?.addEventListener("click", () => {
+      this.redoBlockout();
+    });
+    if (!this.onBlockoutKeyDownBound && typeof window !== "undefined") {
+      this.onBlockoutKeyDownBound = (e: KeyboardEvent) => {
+        if (this.activeTab !== "blockout") return;
+        const target = e.target as HTMLElement | null;
+        if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+        const mod = e.metaKey || e.ctrlKey;
+        if (!mod) return;
+        const k = e.key.toLowerCase();
+        if (k === "z" && !e.shiftKey) {
+          if (this.undoBlockout()) e.preventDefault();
+        } else if ((k === "z" && e.shiftKey) || k === "y") {
+          if (this.redoBlockout()) e.preventDefault();
+        }
+      };
+      window.addEventListener("keydown", this.onBlockoutKeyDownBound);
+    }
+
+    // Component 1: Interproximal (instant < 0.1 ms GPU layer toggle)
     const chkProx =
       this.panelEl.querySelector<HTMLInputElement>(".bo-chk-prox");
     chkProx?.addEventListener("change", () => {
+      this.pushProtocolUndoSnapshot();
       this.protocol.interproximal.enabled = chkProx.checked;
-      this.recomputeCurrentBlockout();
+      this.handleInstantLayerToggle("interproximal");
     });
 
     const btnModeSingle = this.panelEl.querySelector<HTMLButtonElement>(
@@ -2326,12 +4727,14 @@ export class BlockoutStudio {
       });
 
     btnModeSingle?.addEventListener("click", () => {
+      this.pushProtocolUndoSnapshot();
       this.protocol.singleGapFocusKey =
         this.selectedContactKey || (this.isUpper ? "11-21" : "41-31");
       this.renderUI();
       this.recomputeCurrentBlockout();
     });
     btnModeAll?.addEventListener("click", () => {
+      this.pushProtocolUndoSnapshot();
       this.protocol.singleGapFocusKey = "all";
       this.renderUI();
       this.recomputeCurrentBlockout();
@@ -2339,55 +4742,98 @@ export class BlockoutStudio {
 
     const rngProx =
       this.panelEl.querySelector<HTMLInputElement>(".bo-range-prox");
+    rngProx?.addEventListener("pointerdown", () => this.pushProtocolUndoSnapshot());
     rngProx?.addEventListener("input", () => {
       const val = parseFloat(rngProx.value);
       this.protocol.interproximal.thicknessMm = val;
       const lbl = this.panelEl?.querySelector(".bo-val-prox");
       if (lbl) lbl.textContent = `${val.toFixed(2)} mm`;
-      this.scheduleRecomputeDebounced();
+      this.applyLiveProxThicknessPreview(val);
+      this.scheduleRecomputeDebounced(260, true);
+    });
+    rngProx?.addEventListener("change", () => {
+      if (this.sliderDebounceId !== null) {
+        clearTimeout(this.sliderDebounceId);
+        this.sliderDebounceId = null;
+      }
+      for (const k of Array.from(this.stageResults.keys())) {
+        if (k !== this.currentStageIndex) this.stageResults.delete(k);
+      }
+      this.recomputeCurrentBlockoutAsync();
+      this.scheduleBackgroundPrewarm();
     });
 
     const chkBridgeSpaces = this.panelEl.querySelector<HTMLInputElement>(
       ".bo-chk-bridge-spaces",
     );
     chkBridgeSpaces?.addEventListener("change", () => {
+      this.pushProtocolUndoSnapshot();
       this.protocol.interproximal.bridgeSpaces = chkBridgeSpaces.checked;
       this.stageResults.clear();
-      this.recomputeCurrentBlockout();
+      this.builtInterproxKey = "";
+      this.recomputeCurrentBlockoutAsync();
+      this.scheduleBackgroundPrewarm();
     });
 
-    // Component 2: Gingival
+    // Component 2: Gingival (instant < 0.1 ms GPU layer toggle + 60fps live relief slider)
     const chkGing =
       this.panelEl.querySelector<HTMLInputElement>(".bo-chk-ging");
     chkGing?.addEventListener("change", () => {
+      this.pushProtocolUndoSnapshot();
       this.protocol.gingival.enabled = chkGing.checked;
-      this.recomputeCurrentBlockout();
+      this.handleInstantLayerToggle("gingival");
     });
 
     const rngGing =
       this.panelEl.querySelector<HTMLInputElement>(".bo-range-ging");
+    rngGing?.addEventListener("pointerdown", () => this.pushProtocolUndoSnapshot());
     rngGing?.addEventListener("input", () => {
       const val = parseFloat(rngGing.value);
       this.protocol.gingival.reliefMm = val;
       const lbl = this.panelEl?.querySelector(".bo-val-ging");
       if (lbl) lbl.textContent = `${val.toFixed(2)} mm`;
-      this.scheduleRecomputeDebounced();
+      this.applyLiveGingivalReliefPreview(val);
+      this.scheduleRecomputeDebounced(260, true);
+    });
+    rngGing?.addEventListener("change", () => {
+      if (this.sliderDebounceId !== null) {
+        clearTimeout(this.sliderDebounceId);
+        this.sliderDebounceId = null;
+      }
+      for (const k of Array.from(this.stageResults.keys())) {
+        if (k !== this.currentStageIndex) this.stageResults.delete(k);
+      }
+      this.recomputeCurrentBlockoutAsync();
+      this.scheduleBackgroundPrewarm();
     });
 
-    // Component 3: Undercut
+    // Component 3: Undercut (instant < 0.1 ms GPU layer toggle + off-thread depth slider)
     const chkUc = this.panelEl.querySelector<HTMLInputElement>(".bo-chk-uc");
     chkUc?.addEventListener("change", () => {
+      this.pushProtocolUndoSnapshot();
       this.protocol.undercut.enabled = chkUc.checked;
-      this.recomputeCurrentBlockout();
+      this.handleInstantLayerToggle("undercut");
     });
 
     const rngUc = this.panelEl.querySelector<HTMLInputElement>(".bo-range-uc");
+    rngUc?.addEventListener("pointerdown", () => this.pushProtocolUndoSnapshot());
     rngUc?.addEventListener("input", () => {
       const val = parseFloat(rngUc.value);
       this.protocol.undercut.maxDepthMm = val;
       const lbl = this.panelEl?.querySelector(".bo-val-uc");
       if (lbl) lbl.textContent = `${val.toFixed(2)} mm`;
-      this.scheduleRecomputeDebounced();
+      this.scheduleRecomputeDebounced(140, true);
+    });
+    rngUc?.addEventListener("change", () => {
+      if (this.sliderDebounceId !== null) {
+        clearTimeout(this.sliderDebounceId);
+        this.sliderDebounceId = null;
+      }
+      for (const k of Array.from(this.stageResults.keys())) {
+        if (k !== this.currentStageIndex) this.stageResults.delete(k);
+      }
+      this.recomputeCurrentBlockoutAsync();
+      this.scheduleBackgroundPrewarm();
     });
 
     // Component 4: Sculpt Tools
@@ -2405,6 +4851,14 @@ export class BlockoutStudio {
           }
         });
       });
+
+    const chkSmartSculpt =
+      this.panelEl.querySelector<HTMLInputElement>(".bo-chk-smart-sculpt");
+    chkSmartSculpt?.addEventListener("change", () => {
+      this.sculptor?.setConfig({
+        boundaryMode: chkSmartSculpt.checked ? "smart" : "freeform",
+      });
+    });
 
     const rngRadius =
       this.panelEl.querySelector<HTMLInputElement>(".bo-range-radius");
@@ -2545,6 +4999,34 @@ export class BlockoutStudio {
       : `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
   }
 
+  private scheduleNextPlayTick(): void {
+    if (!this.isPlaying) return;
+    if (this.playTimeoutId !== null) {
+      clearTimeout(this.playTimeoutId);
+      this.playTimeoutId = null;
+    }
+    this.playTimeoutId = setTimeout(() => {
+      this.playTimeoutId = null;
+      if (!this.isPlaying) return;
+      const total = this.manifest.treatmentStages.length || 1;
+      if (this.currentStageIndex < total - 1) {
+        const nextIdx = this.currentStageIndex + 1;
+        // If next stage's wax isn't cached yet (e.g. immediately after switching arches),
+        // wait for that stage's wax to arrive before stepping onward so wax NEVER freezes on Stage 1!
+        const hasWaxReady = this.stageResults.has(nextIdx);
+        if (!hasWaxReady) {
+          this.playWaitingForStageIdx = nextIdx;
+        }
+        this.setStageIndex(nextIdx);
+        if (hasWaxReady) {
+          this.scheduleNextPlayTick();
+        }
+      } else {
+        this.stopPlayback();
+      }
+    }, 550);
+  }
+
   public togglePlayback(play?: boolean): boolean {
     const nextState = typeof play === "boolean" ? play : !this.isPlaying;
     if (nextState) {
@@ -2553,15 +5035,12 @@ export class BlockoutStudio {
         this.setStageIndex(0);
       }
       this.isPlaying = true;
-      if (this.playIntervalId !== null) clearInterval(this.playIntervalId);
-      this.playIntervalId = setInterval(() => {
-        const total = this.manifest.treatmentStages.length || 1;
-        if (this.currentStageIndex < total - 1) {
-          this.setStageIndex(this.currentStageIndex + 1);
-        } else {
-          this.stopPlayback();
-        }
-      }, 900);
+      this.playWaitingForStageIdx = null;
+      if (this.playIntervalId !== null) {
+        clearInterval(this.playIntervalId);
+        this.playIntervalId = null;
+      }
+      this.scheduleNextPlayTick();
     } else {
       this.stopPlayback();
     }
@@ -2570,12 +5049,22 @@ export class BlockoutStudio {
   }
 
   private stopPlayback(): void {
+    const wasPlaying = this.isPlaying;
     this.isPlaying = false;
+    this.playWaitingForStageIdx = null;
     if (this.playIntervalId !== null) {
       clearInterval(this.playIntervalId);
       this.playIntervalId = null;
     }
+    if (this.playTimeoutId !== null) {
+      clearTimeout(this.playTimeoutId);
+      this.playTimeoutId = null;
+    }
     this.syncPlaybackUI();
+    if (wasPlaying) {
+      const cur = this.stageResults.get(this.currentStageIndex);
+      if (cur) this.updateMetricsDisplay(cur);
+    }
   }
 
   private syncPlaybackUI(): void {
@@ -2785,7 +5274,7 @@ export class BlockoutStudio {
         el.textContent = `✓ ${summary.contacts.length} Contacts Found`;
       });
 
-      if (tableBodyEls && summary.contacts.length > 0) {
+      if (!this.isPlaying && tableBodyEls && summary.contacts.length > 0) {
         const rowsHtml = summary.contacts
           .map((c) => {
             const isTuned = Boolean(
@@ -2903,6 +5392,10 @@ export class BlockoutStudio {
 
     this.syncOverlayCheckboxes();
     this.updateActiveTabPanes();
-    this.renderToothChart();
+    const chartKey = `${this.isUpper ? 1 : 0}:${JSON.stringify(this.protocol.undercut.perTooth)}`;
+    if (chartKey !== this.lastToothChartKey) {
+      this.lastToothChartKey = chartKey;
+      this.renderToothChart();
+    }
   }
 }

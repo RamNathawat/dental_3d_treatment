@@ -33,6 +33,7 @@ import {
   identifyToothAtPoint,
   computeToothCentroids,
   computeToothDisplacements,
+  resolveIprContactAnchor,
 } from "../src/treatment-viewer/tooth-data";
 import { FakeViewport } from "./fake-viewport";
 
@@ -733,6 +734,22 @@ describe("Treatment Viewer Application", () => {
       const tooltip = root.querySelector(".tv-tooth-tooltip") as HTMLElement;
       expect(tooltip).toBeDefined();
       expect(tooltip.hidden).toBe(true);
+      expect(app.getState().toothInfoActive).toBe(false);
+
+      // Hovering while Tooth Info is toggled OFF keeps view unobstructed
+      capturedOptions.onToothHover({
+        layerId: "upper-arch",
+        canvasX: 200,
+        canvasY: 150,
+        hitPoint: { x: 21.0, y: -2.0, z: 20.0 },
+      });
+      expect(tooltip.hidden).toBe(true);
+
+      // Toggle Tooth Info ON via dock button
+      const toothInfoBtn = root.querySelector('[data-tool="tooth-info"]') as HTMLButtonElement;
+      expect(toothInfoBtn).toBeDefined();
+      toothInfoBtn.click();
+      expect(app.getState().toothInfoActive).toBe(true);
 
       // Simulate hovering over Upper Left Second Premolar
       capturedOptions.onToothHover({
@@ -753,7 +770,39 @@ describe("Treatment Viewer Application", () => {
       capturedOptions.onToothHover(null);
       expect(tooltip.hidden).toBe(true);
 
+      // Toggle back OFF hides immediately
+      toothInfoBtn.click();
+      expect(app.getState().toothInfoActive).toBe(false);
+
       app.dispose();
+    });
+
+    it("snaps IPR anchors to mesh-detected interproximal contact points with centroid fallback for open gaps", () => {
+      const upperCentroids: Record<number, [number, number, number]> = {
+        23: [12, -2, 24],
+        24: [16, -2, 16],
+        11: [-4, -2, 28],
+        21: [4, -2, 28],
+      };
+      const detected = [
+        { toothA: 23, toothB: 24, position: [15.1, -1.5, 20.8] as const },
+      ];
+
+      // 1. Exact FDI contact match wins over inward centroid midpoint (14, -2, 20)
+      const matched = resolveIprContactAnchor(23, 24, detected, upperCentroids);
+      expect(matched).toEqual([15.1, -1.5, 20.8]);
+
+      // 2. Reverse order (24-23) also matches symmetrically
+      const reverseMatched = resolveIprContactAnchor(24, 23, detected, upperCentroids);
+      expect(reverseMatched).toEqual([15.1, -1.5, 20.8]);
+
+      // 3. Open midline diastema (>4.2mm away from 23-24 contact) falls back to centroid midpoint
+      const diastema = resolveIprContactAnchor(11, 21, detected, upperCentroids);
+      expect(diastema).toEqual([0, -2, 28]);
+
+      // 4. Doctor-saved customPosition overrides both detected contact and centroids
+      const pinned = resolveIprContactAnchor(23, 24, detected, upperCentroids, undefined, [16.2, -1.8, 21.4]);
+      expect(pinned).toEqual([16.2, -1.8, 21.4]);
     });
 
     it("supports toggling Interproximal Reduction (IPR) legend panel and overlay", async () => {
@@ -771,10 +820,11 @@ describe("Treatment Viewer Application", () => {
       expect(legend).not.toBeNull();
       expect(legend.hidden).toBe(true);
 
-      // Toggle IPR ON
+      // Toggle IPR ON (patient link without isDoctorSession must NOT expose doctor pin adjuster)
       app.toggleIpr();
       expect(app.getState().iprActive).toBe(true);
       expect(legend.hidden).toBe(false);
+      expect(legend.querySelector(".tv-ipr-doctor-bar")).toBeNull();
 
       // Verify legend contains summary and planned items
       expect(legend.textContent).toContain("3 planned reductions");
@@ -793,6 +843,63 @@ describe("Treatment Viewer Application", () => {
       expect(legend.hidden).toBe(true);
 
       app.dispose();
+    });
+
+    it("allows authenticated doctor sessions to manually reposition and save IPR pins in 3D", async () => {
+      const origFetch = globalThis.fetch;
+      const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes("/ipr") && init?.method === "POST") {
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return origFetch(input, init);
+      });
+      globalThis.fetch = fetchSpy as any;
+
+      try {
+        fakeViewport.mockPickResult = {
+          layerId: "upper-arch-0",
+          point: { x: 11.25, y: -1.75, z: 21.5 },
+        };
+
+        const app = createTreatmentApp(root, {
+          createViewport: () => fakeViewport,
+          autoLoad: true,
+          isDoctorSession: true,
+        });
+
+        await vi.waitFor(() => {
+          expect(app.getState().currentIndex).toBe(0);
+        });
+
+        app.toggleIpr();
+        const legend = root.querySelector(".tv-ipr-legend") as HTMLElement;
+        const adjustBtn = legend.querySelector(".tv-ipr-doc-btn") as HTMLButtonElement;
+        expect(adjustBtn).not.toBeNull();
+        adjustBtn.click();
+
+        const canvas = root.querySelector("canvas") as HTMLCanvasElement;
+        canvas.dispatchEvent(new PointerEvent("pointerdown", { button: 0, clientX: 140, clientY: 160 }));
+        canvas.dispatchEvent(new PointerEvent("pointerup", { button: 0, clientX: 141, clientY: 161 }));
+
+        expect(legend.textContent).toContain("Pinned");
+        expect(app.getState().manifest.ipr?.some((e) => e.customPosition?.[0] === 11.25)).toBe(true);
+
+        const saveBtn = legend.querySelector(".tv-ipr-save-btn") as HTMLButtonElement;
+        expect(saveBtn.disabled).toBe(false);
+        saveBtn.click();
+
+        await vi.waitFor(() => {
+          const postCall = fetchSpy.mock.calls.find((c) => String(c[0]).includes("/api/cases/") && c[1]?.method === "POST");
+          expect(postCall).toBeDefined();
+        });
+
+        app.dispose();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
     });
 
     it("defaults attachments to OFF and allows toggling on and off", async () => {

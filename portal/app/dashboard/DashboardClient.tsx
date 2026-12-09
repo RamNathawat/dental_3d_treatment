@@ -49,7 +49,7 @@ import {
   isDoctorProfileIncomplete,
   isClinicProfileIncomplete,
 } from "@/lib/practice-storage";
-import { getCaseTrayInfo } from "@/lib/case-tray-info";
+import { getCaseTrayInfo, type CachedArchCounts } from "@/lib/case-tray-info";
 import { getCaseLinkAccess } from "@/lib/link-access";
 import { mergeCasesWithLocalCache, saveCaseToLocalCache } from "@/lib/case-cache";
 export { getCaseTrayInfo, getCaseLinkAccess };
@@ -77,7 +77,7 @@ export default function DashboardClient({
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isDark, setIsDark] = useState<boolean>(false);
   const [archCountsMap, setArchCountsMap] = useState<
-    Record<string, { upper: number; lower: number; total: number; isUnequal: boolean }>
+    Record<string, CachedArchCounts>
   >({});
   const [isMounted, setIsMounted] = useState<boolean>(false);
   const [currentTab, setCurrentTab] = useState<"cases" | "doctors" | "clinics" | "settings">("cases");
@@ -227,10 +227,29 @@ export default function DashboardClient({
 
           let upper = (manifest.upperStagesCount as number) || 0;
           let lower = (manifest.lowerStagesCount as number) || 0;
+          let templates = manifest.doctorNotes?.aligner_counts?.templates as number | undefined;
+          let upperTemplates = manifest.doctorNotes?.aligner_counts?.upper_templates as number | undefined;
+          let lowerTemplates = manifest.doctorNotes?.aligner_counts?.lower_templates as number | undefined;
 
           if (manifest.doctorNotes?.aligner_counts) {
             upper = manifest.doctorNotes.aligner_counts.upper ?? upper;
             lower = manifest.doctorNotes.aligner_counts.lower ?? lower;
+          }
+
+          if (templates == null && Array.isArray(manifest.templateStages) && manifest.templateStages.length > 0) {
+            let uT = 0;
+            let lT = 0;
+            for (const ts of manifest.templateStages) {
+              if (ts.upper) uT++;
+              if (ts.lower) lT++;
+            }
+            if (uT > 0 || lT > 0) {
+              upperTemplates = uT;
+              lowerTemplates = lT;
+              templates = uT + lT;
+            } else {
+              templates = manifest.templateStages.length;
+            }
           }
 
           if (!upper || !lower) {
@@ -255,7 +274,7 @@ export default function DashboardClient({
           if (isMounted) {
             setArchCountsMap((prev) => ({
               ...prev,
-              [c.id]: { upper, lower, total, isUnequal },
+              [c.id]: { upper, lower, total, isUnequal, templates, upperTemplates, lowerTemplates },
             }));
           }
 
@@ -930,17 +949,17 @@ export default function DashboardClient({
                     key={item.id}
                     className="bg-white dark:bg-[#131A26] rounded-2xl p-6 border border-slate-200/90 dark:border-slate-800 shadow-xs hover:shadow-md hover:border-slate-300 dark:hover:border-[#e0b457]/40 transition-all duration-200 flex flex-col justify-between gap-5 group relative"
                   >
-                    {/* Top Row: Patient Title & Clinical Badges */}
+                    {/* Top Row: Patient Title & Action Icons */}
                     <div className="space-y-3">
                       <div className="flex items-start justify-between gap-3">
-                        <div className="flex items-center gap-3 min-w-0">
+                        <div className="flex items-start gap-3 min-w-0 flex-1">
                           {/* 3D Arch Glyph */}
                           <div className="w-11 h-11 rounded-xl bg-slate-900 dark:bg-[#1A2234] text-white dark:text-[#ffd166] flex items-center justify-center font-bold text-xs shadow-sm flex-shrink-0 border border-transparent dark:border-[#e0b457]/20">
                             3D
                           </div>
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate tracking-tight group-hover:text-slate-700 dark:group-hover:text-[#ffd166] transition-colors">
+                              <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white leading-snug break-words tracking-tight group-hover:text-slate-700 dark:group-hover:text-[#ffd166] transition-colors">
                                 {displayName}
                               </h3>
                               {item.patient_id && (
@@ -968,7 +987,7 @@ export default function DashboardClient({
                                 </span>
                               )}
                             </div>
-                            <div className="flex items-center gap-2 mt-0.5 flex-wrap text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                            <div className="flex items-center gap-2 mt-1 flex-wrap text-[11px] text-slate-500 dark:text-slate-400 font-medium">
                               {item.clinic_name && (
                                 <>
                                   <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
@@ -997,49 +1016,12 @@ export default function DashboardClient({
                           </div>
                         </div>
 
-                        {/* Status & Delete */}
-                        <div className="flex items-center gap-1.5 flex-wrap justify-end">
-                          <span
-                            className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider inline-flex items-center gap-1.5 border ${
-                              trayInfo.isSingle && trayInfo.archType === "upper"
-                                ? "bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border-sky-200/70 dark:border-sky-800/50"
-                                : trayInfo.isSingle && trayInfo.archType === "lower"
-                                ? "bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border-purple-200/70 dark:border-purple-800/50"
-                                : trayInfo.isUnequal
-                                ? "bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-[#ffd166] border-amber-300 dark:border-amber-700/60 shadow-2xs"
-                                : "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-[#ffd166] border-amber-200/70 dark:border-amber-800/50"
-                            }`}
-                          >
-                            <span
-                              className={`w-1.5 h-1.5 rounded-full ${
-                                trayInfo.isSingle && trayInfo.archType === "upper"
-                                  ? "bg-sky-500"
-                                  : trayInfo.isSingle && trayInfo.archType === "lower"
-                                  ? "bg-purple-500"
-                                  : "bg-amber-500"
-                              }`}
-                            />
-                            {trayInfo.archBadgeText}
-                          </span>
-                          {/* Milestone 3: Live Link Status & Expiry Badge */}
-                          <button
-                            type="button"
-                            suppressHydrationWarning
-                            onClick={() => setSelectedShareCase(item)}
-                            title={`Link Access: ${linkAccess.relativeTimeText}. Click to configure expiry or revoke access.`}
-                            className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider inline-flex items-center gap-1.5 border transition-all hover:scale-105 active:scale-95 ${linkAccess.badgeColorClass}`}
-                          >
-                            <span suppressHydrationWarning className={`w-1.5 h-1.5 rounded-full ${linkAccess.badgeDotClass}`} />
-                            <span suppressHydrationWarning>{linkAccess.badgeLabel}</span>
-                          </button>
-                          <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200/70 dark:border-emerald-800/50 inline-flex items-center gap-1.5">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                            Ready
-                          </span>
+                        {/* Edit & Delete Actions */}
+                        <div className="flex items-center gap-1 flex-shrink-0">
                           <button
                             onClick={() => setSelectedEditCase(item)}
                             title="Edit case details & re-enter 3D models"
-                            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-300 dark:text-slate-600 hover:text-amber-600 dark:hover:text-[#ffd166] hover:bg-amber-50 dark:hover:bg-amber-950/40 transition-colors ml-1"
+                            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-300 dark:text-slate-600 hover:text-amber-600 dark:hover:text-[#ffd166] hover:bg-amber-50 dark:hover:bg-amber-950/40 transition-colors"
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
@@ -1051,6 +1033,47 @@ export default function DashboardClient({
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
+                      </div>
+
+                      {/* Clinical Status & Access Badges */}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider inline-flex items-center gap-1.5 border ${
+                            trayInfo.isSingle && trayInfo.archType === "upper"
+                              ? "bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border-sky-200/70 dark:border-sky-800/50"
+                              : trayInfo.isSingle && trayInfo.archType === "lower"
+                              ? "bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 border-purple-200/70 dark:border-purple-800/50"
+                              : trayInfo.isUnequal
+                              ? "bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-[#ffd166] border-amber-300 dark:border-amber-700/60 shadow-2xs"
+                              : "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-[#ffd166] border-amber-200/70 dark:border-amber-800/50"
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              trayInfo.isSingle && trayInfo.archType === "upper"
+                                ? "bg-sky-500"
+                                : trayInfo.isSingle && trayInfo.archType === "lower"
+                                ? "bg-purple-500"
+                                : "bg-amber-500"
+                            }`}
+                          />
+                          {trayInfo.archBadgeText}
+                        </span>
+                        {/* Milestone 3: Live Link Status & Expiry Badge */}
+                        <button
+                          type="button"
+                          suppressHydrationWarning
+                          onClick={() => setSelectedShareCase(item)}
+                          title={`Link Access: ${linkAccess.relativeTimeText}. Click to configure expiry or revoke access.`}
+                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider inline-flex items-center gap-1.5 border transition-all hover:scale-105 active:scale-95 ${linkAccess.badgeColorClass}`}
+                        >
+                          <span suppressHydrationWarning className={`w-1.5 h-1.5 rounded-full ${linkAccess.badgeDotClass}`} />
+                          <span suppressHydrationWarning>{linkAccess.badgeLabel}</span>
+                        </button>
+                        <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200/70 dark:border-emerald-800/50 inline-flex items-center gap-1.5">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                          Ready
+                        </span>
                       </div>
 
                       {/* Visual Stage Stepper / Progress Bar */}
@@ -1098,6 +1121,14 @@ export default function DashboardClient({
                           />
                           {trayInfo.metadataBadgeText}
                         </span>
+                        {trayInfo.totalTemplates > 0 && (
+                          <span
+                            title="Templates (e.g. stage 00 for attachment placement) are counted and billed separately from aligner stages"
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-50/90 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/50 inline-flex items-center gap-1"
+                          >
+                            + {trayInfo.templateBadgeText}
+                          </span>
+                        )}
                         <span className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 dark:bg-[#1A2234] text-slate-700 dark:text-slate-200 border border-slate-200/70 dark:border-slate-700/60 inline-flex items-center gap-1.5">
                           <Calendar className="w-3.5 h-3.5 text-slate-500 dark:text-[#ffd166]" />
                           Est. Duration: ~{minMonths}–{maxMonths} Mo ({minWeeks}–{maxWeeks} wks)
@@ -1270,6 +1301,7 @@ export default function DashboardClient({
           isOpen={Boolean(selectedShareCase)}
           onClose={() => setSelectedShareCase(null)}
           caseItem={selectedShareCase}
+          cachedCounts={archCountsMap[selectedShareCase.id]}
           doctorName={email !== "Doctor" ? email.split("@")[0] : undefined}
           allCases={cases}
           doctors={doctors}

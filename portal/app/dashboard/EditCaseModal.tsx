@@ -81,6 +81,7 @@ export default function EditCaseModal({
   const [clinicName, setClinicName] = useState("");
   const [doctorName, setDoctorName] = useState("");
   const [isRefinement, setIsRefinement] = useState(false);
+  const [templateOverride, setTemplateOverride] = useState<number | null>(null);
   const [clinicEmail, setClinicEmail] = useState("");
   const [savedEmails, setSavedEmails] = useState<string[]>([]);
 
@@ -143,6 +144,11 @@ export default function EditCaseModal({
           caseItem.doctor_notes?.is_refinement
       );
     setIsRefinement(initialRefinement);
+    setTemplateOverride(
+      caseItem.doctor_notes?.aligner_counts?.templates != null
+        ? Number(caseItem.doctor_notes.aligner_counts.templates)
+        : null
+    );
 
     const remembered = getSavedClinicEmails(allCases);
     setSavedEmails(remembered);
@@ -447,6 +453,16 @@ export default function EditCaseModal({
         ? caseItem.doctor_notes
         : {};
 
+    const effectiveTemplateCount =
+      templateOverride != null
+        ? templateOverride
+        : isRefinement
+        ? 0
+        : isUpperOnly || isLowerOnly
+        ? 1
+        : 2;
+
+    const existingAlignerCounts = (existingNotes as any).aligner_counts || {};
     const updatedDoctorNotes = {
       ...existingNotes,
       doctor_name: resolvedDoctorName || undefined,
@@ -454,6 +470,14 @@ export default function EditCaseModal({
       doctor_id: matchedExistingDoctor?.id || (existingNotes as any).doctor_id || undefined,
       is_refinement: isRefinement,
       clinic_email: resolvedClinicEmail || undefined,
+      aligner_counts: {
+        ...existingAlignerCounts,
+        upper: existingAlignerCounts.upper ?? (isLowerOnly ? 0 : existingUpperStages),
+        lower: existingAlignerCounts.lower ?? (isUpperOnly ? 0 : existingLowerStages),
+        total: existingAlignerCounts.total ?? (isUpperOnly ? existingUpperStages : isLowerOnly ? existingLowerStages : existingUpperStages + existingLowerStages),
+        is_unequal: existingAlignerCounts.is_unequal ?? (!isUpperOnly && !isLowerOnly && existingUpperStages !== existingLowerStages),
+        templates: effectiveTemplateCount,
+      },
     };
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -560,6 +584,9 @@ export default function EditCaseModal({
                     resolvedLowerStages &&
                     resolvedUpperStages !== resolvedLowerStages
                 ),
+              templates: result.templateCount ?? effectiveTemplateCount,
+              upper_templates: result.upperTemplates,
+              lower_templates: result.lowerTemplates,
             },
           },
           updated_at: new Date().toISOString(),
@@ -1023,7 +1050,7 @@ export default function EditCaseModal({
                   </div>
 
                   {/* Refinement Case Checkbox Toggle */}
-                  <div className="pt-2 sm:pt-0">
+                  <div className="pt-2 sm:pt-0 space-y-2">
                     <label
                       className={`inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium cursor-pointer transition-all select-none border w-full justify-center ${
                         isRefinement
@@ -1034,13 +1061,49 @@ export default function EditCaseModal({
                       <input
                         type="checkbox"
                         checked={isRefinement}
-                        onChange={(e) => setIsRefinement(e.target.checked)}
+                        onChange={(e) => {
+                          setIsRefinement(e.target.checked);
+                          if (e.target.checked && templateOverride === null) {
+                            setTemplateOverride(0);
+                          }
+                        }}
                         disabled={isProcessing}
                         className="w-3.5 h-3.5 rounded text-amber-500 focus:ring-amber-500 dark:bg-slate-900 border-slate-300 dark:border-slate-700 cursor-pointer"
                       />
                       <span className="font-semibold">Refinement Case</span>
                       {isRefinement && <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />}
                     </label>
+                    <div className="flex items-center justify-between gap-1.5 px-1">
+                      <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                        Templates:
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {[0, 1, 2].map((cnt) => {
+                          const curT =
+                            templateOverride != null
+                              ? templateOverride
+                              : isRefinement
+                              ? 0
+                              : isUpperOnly || isLowerOnly
+                              ? 1
+                              : 2;
+                          return (
+                            <button
+                              key={cnt}
+                              type="button"
+                              onClick={() => setTemplateOverride(cnt)}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-all ${
+                                curT === cnt
+                                  ? "bg-indigo-600 text-white border-indigo-600 shadow-2xs"
+                                  : "bg-white dark:bg-[#1A2234] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400"
+                              }`}
+                            >
+                              {cnt === 0 ? "0" : `+${cnt}`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { X, Plus, Trash2, Scissors, Check, AlertCircle, Loader2 } from "lucide-react";
+import { X, Plus, Trash2, Scissors, Check, AlertCircle, Loader2, MapPin, RotateCcw, ArrowUpRight } from "lucide-react";
 import { DentalCase } from "./page";
 import {
   UPPER_DENTAL_CONTACTS,
@@ -17,6 +17,7 @@ export interface IprItem {
   stage: number;
   amountMm: number;
   note?: string;
+  customPosition?: [number, number, number];
 }
 
 interface EditIprModalProps {
@@ -137,6 +138,16 @@ export default function EditIprModal({
     };
 
     setIprList((prev) => [...prev, newItem]);
+  }
+
+  function handleResetPin(id: string) {
+    setIprList((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) return item;
+        const { customPosition: _removed, ...rest } = item;
+        return rest;
+      })
+    );
   }
 
   function handleRemoveEntry(id: string) {
@@ -348,15 +359,30 @@ export default function EditIprModal({
 
               {/* Existing IPR Entries Table */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs">
+                <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
                   <span className="font-semibold text-slate-700 dark:text-slate-300">
                     Planned IPR Entries ({iprList.length})
                   </span>
-                  {iprList.length > 0 && (
-                    <span className="text-[11px] font-bold text-amber-600 dark:text-[#ffd166]">
-                      Total Reduction: {totalMm.toFixed(2)} mm
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2.5">
+                    {iprList.length > 0 && (
+                      <span className="text-[11px] font-bold text-amber-600 dark:text-[#ffd166]">
+                        Total Reduction: {totalMm.toFixed(2)} mm
+                      </span>
+                    )}
+                    {iprList.length > 0 && caseItem.share_token && (
+                      <a
+                        href={`/treatment?case=${caseItem.share_token}&mode=ipr-adjust`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800/60 hover:bg-sky-100 dark:hover:bg-sky-900/50 transition-colors"
+                        title="Open 3D viewer as doctor to reposition where IPR arrows point"
+                      >
+                        <MapPin className="w-3 h-3" />
+                        <span>Adjust Pins in 3D</span>
+                        <ArrowUpRight className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
                 </div>
 
                 {iprList.length === 0 ? (
@@ -386,11 +412,30 @@ export default function EditIprModal({
                           <span className="text-slate-400 dark:text-slate-500 text-[11px]">
                             • At Stage {item.stage}
                           </span>
+                          {item.customPosition && (
+                            <span
+                              title="Doctor manually pinned 3D contact position"
+                              className="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800/60 font-semibold text-[10px] inline-flex items-center gap-1"
+                            >
+                              <MapPin className="w-2.5 h-2.5" />
+                              Pinned
+                            </span>
+                          )}
                         </div>
-                        <div className="flex items-center gap-3">
+                        <div className="flex items-center gap-2">
                           <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-[#ffd166] font-bold text-[11px]">
                             {item.amountMm.toFixed(2)} mm
                           </span>
+                          {item.customPosition && (
+                            <button
+                              type="button"
+                              onClick={() => handleResetPin(item.id)}
+                              className="text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 p-1 rounded transition-colors"
+                              title="Reset pin to automatic tooth contact detection"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleRemoveEntry(item.id)}

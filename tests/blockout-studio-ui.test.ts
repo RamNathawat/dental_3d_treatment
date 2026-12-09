@@ -156,6 +156,11 @@ describe("Blockout Studio UI & Interaction", () => {
     expect(paneBlockout?.classList.contains("bo-pane--hidden")).toBe(true);
     expect(paneSculpt?.classList.contains("bo-pane--hidden")).toBe(false);
 
+    // Smart Undercut Boundary toggle is rendered and enabled by default in Wax Carver
+    const smartToggle = container.querySelector<HTMLInputElement>(".bo-chk-smart-sculpt");
+    expect(smartToggle).not.toBeNull();
+    expect(smartToggle?.checked).toBe(true);
+
     // Switch to Print Prep Tab
     studio.setActiveTab("prep");
     expect(activeTabReported).toBe("prep");
@@ -415,6 +420,107 @@ describe("Blockout Studio UI & Interaction", () => {
     studio.setActiveTab("blockout");
     expect((studio as any).sculptor.getConfig().mode).toBe("off");
     expect(offBtn.classList.contains("bo-mode-btn--active")).toBe(true);
+
+    studio.unmount();
+  });
+
+  it("toggles independent GPU wax layers instantly without destroying resident geometry and scales Wax Thickness live", () => {
+    const container = document.createElement("div");
+    const studio = new BlockoutStudio({
+      viewport: mockViewport,
+      manifest,
+      initialArch: "upper",
+    });
+    studio.mount(container);
+
+    const waxMesh = (studio as any).waxMesh as Mesh | null;
+    const gingivalMesh = (studio as any).gingivalMesh as Mesh | null;
+    const undercutMesh = (studio as any).undercutMesh as Mesh | null;
+    const sculptMesh = (studio as any).sculptMesh as Mesh | null;
+    expect(waxMesh).not.toBeNull();
+    expect(gingivalMesh).not.toBeNull();
+    expect(undercutMesh).not.toBeNull();
+    expect(sculptMesh).not.toBeNull();
+
+    // Seed synthetic interproximal geometry to test instant GPU toggle & live thickness preview
+    const sampleGeom = new SphereGeometry(1.0, 8, 8).toNonIndexed();
+    sampleGeom.computeVertexNormals();
+    waxMesh!.geometry = sampleGeom;
+    waxMesh!.visible = true;
+    (studio as any).builtInterproxKey = (studio as any).getInterproxLayerKey(0);
+    (studio as any).builtProxThicknessMm = 0.6;
+
+    const chkProx = container.querySelector<HTMLInputElement>(".bo-chk-prox")!;
+    chkProx.checked = false;
+    chkProx.dispatchEvent(new Event("change"));
+    expect(waxMesh!.visible).toBe(false);
+    // Geometry stays resident in GPU memory for < 0.1 ms instant toggle-back!
+    expect(waxMesh!.geometry).toBe(sampleGeom);
+
+    chkProx.checked = true;
+    chkProx.dispatchEvent(new Event("change"));
+    expect(waxMesh!.visible).toBe(true);
+    expect(waxMesh!.geometry).toBe(sampleGeom);
+
+    // Dragging Wax Thickness slider scales vertex positions live along normals
+    const beforePos0 = sampleGeom.getAttribute("position").getX(0);
+    const rngProx = container.querySelector<HTMLInputElement>(".bo-range-prox")!;
+    rngProx.value = "1.4";
+    rngProx.dispatchEvent(new Event("input"));
+    expect(waxMesh!.geometry).not.toBe(sampleGeom); // Cloned so cached buffer is never corrupted
+    const afterPos0 = waxMesh!.geometry.getAttribute("position").getX(0);
+    const norm0 = sampleGeom.getAttribute("normal").getX(0);
+    if (Math.abs(norm0) > 1e-4) {
+      expect(afterPos0).not.toBeCloseTo(beforePos0, 3);
+    }
+
+    studio.unmount();
+  });
+
+  it("packs RGBA vertex colors to 3-channel RGB for the Web Worker, syncs cyan toggle on Reset, and normalizes cross-arch Single Gap keys", async () => {
+    // 1. Cross-arch Single Gap key ("41-31" saved on Lower, mounted on Upper) resets cleanly to "all"
+    const manifestWithLowerGap: CaseManifest = {
+      ...manifest,
+      blockoutProtocol: {
+        singleGapFocusKey: "41-31",
+        selectedContactKey: "41-31",
+        colorMode: "contrast",
+      },
+    };
+    const container = document.createElement("div");
+    const studio = new BlockoutStudio({
+      viewport: mockViewport,
+      manifest: manifestWithLowerGap,
+      initialArch: "upper",
+    });
+    studio.mount(container);
+
+    expect((studio as any).protocol.singleGapFocusKey).toBe("all");
+    expect((studio as any).protocol.selectedContactKey).toBeNull();
+
+    // 2. Reset unchecks the High-Contrast Wax View (Cyan) checkbox
+    const chkContrast = container.querySelector<HTMLInputElement>(".bo-chk-contrast-wax")!;
+    expect(chkContrast.checked).toBe(true);
+    await studio.resetProtocol();
+    expect(chkContrast.checked).toBe(false);
+
+    // 3. buildRegisterMeshPayload packs 4-component Uint8 RGBA colors into 3-component normalized Float32 RGB
+    const rgbaGeom = new SphereGeometry(2, 6, 6).toNonIndexed();
+    const vCount = rgbaGeom.getAttribute("position").count;
+    const rgbaArr = new Uint8Array(vCount * 4);
+    for (let i = 0; i < vCount; i++) {
+      rgbaArr[i * 4] = 255;
+      rgbaArr[i * 4 + 1] = 128;
+      rgbaArr[i * 4 + 2] = 0;
+      rgbaArr[i * 4 + 3] = 255;
+    }
+    rgbaGeom.setAttribute("color", new BufferAttribute(rgbaArr, 4, true));
+    const payload = (studio as any).buildRegisterMeshPayload("test:U:0", rgbaGeom);
+    expect(payload).not.toBeNull();
+    expect(payload.msg.colors.length).toBe(vCount * 3);
+    expect(payload.msg.colors[0]).toBeCloseTo(1.0, 2);
+    expect(payload.msg.colors[1]).toBeCloseTo(128 / 255, 2);
+    expect(payload.msg.colors[2]).toBeCloseTo(0.0, 2);
 
     studio.unmount();
   });

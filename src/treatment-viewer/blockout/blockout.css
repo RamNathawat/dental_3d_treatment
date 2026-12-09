@@ -571,6 +571,14 @@
   line-height: 1.45;
 }
 
+.bo-smart-boundary-card {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(34, 197, 94, 0.06);
+  border: 1px solid rgba(34, 197, 94, 0.24);
+}
+
 .bo-sculpt-shortcuts kbd {
   display: inline-block;
   padding: 1px 5px;
@@ -1545,6 +1553,77 @@
 
 .tv-cad-view-dock--collapsed .tv-cad-view-dock__buttons {
   display: none !important;
+}
+
+/* ── iPad & Touchscreen Ergonomics (Coarse Pointer Devices) ───────────────── */
+@media (hover: none) and (pointer: coarse) {
+  .bo-studio-panel,
+  .bo-bottom-dock,
+  .tv-cad-top-bar,
+  .tv-cad-view-dock {
+    touch-action: manipulation;
+  }
+
+  .bo-studio-panel button,
+  .bo-studio-panel input,
+  .bo-studio-panel label,
+  .bo-bottom-dock button,
+  .tv-cad-top-bar button,
+  .tv-cad-view-dock button {
+    touch-action: manipulation;
+  }
+
+  .bo-mode-btn,
+  .bo-btn-undo,
+  .bo-btn-redo,
+  .bo-btn-clear-sculpt,
+  .bo-btn-action,
+  .tv-cad-view-dock .tv-cam-btn {
+    min-height: 36px;
+  }
+
+  .bo-range-input {
+    height: 28px;
+    padding: 4px 0;
+  }
+
+  .bo-range-input::-webkit-slider-thumb {
+    width: 20px;
+    height: 20px;
+  }
+
+  .bo-range-input::-moz-range-thumb {
+    width: 20px;
+    height: 20px;
+  }
+
+  .bo-tooth-btn {
+    padding: 7px 0;
+    font-size: 11px;
+  }
+
+  .bo-sculpt-shortcuts {
+    display: none;
+  }
+}
+
+/* iPad Portrait (768px - 900px touchscreen): clean bottom-sheet layout */
+@media (max-width: 900px) and (hover: none) and (pointer: coarse) {
+  .tv-app--blockout-mode .bo-studio-panel {
+    top: auto;
+    left: 10px;
+    right: 10px;
+    bottom: 62px;
+    width: auto;
+    max-width: none;
+    max-height: 44vh;
+    border-radius: 20px 20px 14px 14px;
+    box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.25);
+  }
+
+  .bo-mobile-steps {
+    display: inline-flex;
+  }
 }
 
 

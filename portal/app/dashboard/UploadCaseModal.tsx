@@ -185,6 +185,7 @@ export default function UploadCaseModal({
   const [lowerFile, setLowerFile] = useState<File | null>(null);
   const [upperMeta, setUpperMeta] = useState<DentalZipMetadata | null>(null);
   const [lowerMeta, setLowerMeta] = useState<DentalZipMetadata | null>(null);
+  const [templateOverride, setTemplateOverride] = useState<number | null>(null);
 
   const [isInspectingUpper, setIsInspectingUpper] = useState(false);
   const [isInspectingLower, setIsInspectingLower] = useState(false);
@@ -496,6 +497,21 @@ export default function UploadCaseModal({
       const resolvedSex = patientSex.trim() || undefined;
       const resolvedClinicEmail = clinicEmail.trim() || undefined;
 
+      const detectedUpperT = upperMeta?.hasDetectedTemplates ? upperMeta.templateCount : (upperFile ? (isRefinement ? 0 : 1) : 0);
+      const detectedLowerT = lowerMeta?.hasDetectedTemplates ? lowerMeta.templateCount : (lowerFile ? (isRefinement ? 0 : 1) : 0);
+      const defaultT =
+        (upperMeta?.hasDetectedTemplates || lowerMeta?.hasDetectedTemplates)
+          ? (upperMeta?.templateCount || 0) + (lowerMeta?.templateCount || 0)
+          : isRefinement
+          ? 0
+          : detectedUpperT + detectedLowerT;
+      const effectiveTemplates = templateOverride ?? defaultT;
+      const uT =
+        upperFile && effectiveTemplates > 0
+          ? (lowerFile && effectiveTemplates >= 2 ? 1 : upperFile && !lowerFile ? effectiveTemplates : (upperMeta?.hasDetectedTemplates ? upperMeta.templateCount : 1))
+          : 0;
+      const lT = lowerFile && effectiveTemplates > 0 ? Math.max(0, effectiveTemplates - uT) : 0;
+
       const result: IngestResult = await processDentalZipInBrowser(
         {
           upperZip: upperFile,
@@ -509,7 +525,14 @@ export default function UploadCaseModal({
           setProgressPct(pct);
         },
         iprList,
-        undefined,
+        {
+          is_refinement: isRefinement,
+          aligner_counts: {
+            templates: effectiveTemplates,
+            upper_templates: uT,
+            lower_templates: lT,
+          },
+        },
         resolvedPatientId,
         clinicName.trim() || undefined,
         resolvedAge,
@@ -601,6 +624,9 @@ export default function UploadCaseModal({
               lower: result.lowerStages,
               total: result.totalAligners,
               is_unequal: result.isUnequal,
+              templates: result.templateCount ?? effectiveTemplates,
+              upper_templates: result.upperTemplates ?? uT,
+              lower_templates: result.lowerTemplates ?? lT,
             },
             is_refinement: isRefinement,
             assigned_doctor: doctorName.trim() || undefined,
@@ -1203,9 +1229,16 @@ export default function UploadCaseModal({
                             <span>Inspecting Maxilla...</span>
                           </div>
                         ) : upperMeta ? (
-                          <div className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-sky-100/70 dark:bg-sky-900/40 rounded-md text-[10px] font-semibold text-sky-800 dark:text-sky-300">
-                            <span className="w-1.5 h-1.5 rounded-full bg-sky-500" />
-                            <span>{upperMeta.totalStages} Stages Detected</span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-sky-100/70 dark:bg-sky-900/40 rounded-md text-[10px] font-semibold text-sky-800 dark:text-sky-300">
+                              <span className="w-1.5 h-1.5 rounded-full bg-sky-500" />
+                              <span>{upperMeta.totalStages} Stages Detected</span>
+                            </div>
+                            {upperMeta.hasDetectedTemplates && (
+                              <span className="px-2 py-0.5 bg-indigo-100/80 dark:bg-indigo-900/40 rounded-md text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                                +{upperMeta.templateCount} Template (00)
+                              </span>
+                            )}
                           </div>
                         ) : null}
                       </div>
@@ -1296,9 +1329,16 @@ export default function UploadCaseModal({
                             <span>Inspecting Mandible...</span>
                           </div>
                         ) : lowerMeta ? (
-                          <div className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-purple-100/70 dark:bg-purple-900/40 rounded-md text-[10px] font-semibold text-purple-800 dark:text-purple-300">
-                            <span className="w-1.5 h-1.5 rounded-full bg-purple-500" />
-                            <span>{lowerMeta.totalStages} Stages Detected</span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-purple-100/70 dark:bg-purple-900/40 rounded-md text-[10px] font-semibold text-purple-800 dark:text-purple-300">
+                              <span className="w-1.5 h-1.5 rounded-full bg-purple-500" />
+                              <span>{lowerMeta.totalStages} Stages Detected</span>
+                            </div>
+                            {lowerMeta.hasDetectedTemplates && (
+                              <span className="px-2 py-0.5 bg-indigo-100/80 dark:bg-indigo-900/40 rounded-md text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                                +{lowerMeta.templateCount} Template (00)
+                              </span>
+                            )}
                           </div>
                         ) : null}
                       </div>
@@ -1319,32 +1359,71 @@ export default function UploadCaseModal({
                 </div>
               </div>
 
-              {/* Case Configuration Pill */}
-              {hasFiles && (
-                <div className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0D121D] flex items-center justify-between gap-3 text-xs">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        isDualArch
-                          ? "bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.5)]"
-                          : isUpperOnly
-                          ? "bg-sky-500 shadow-[0_0_8px_rgba(14,165,233,0.5)]"
-                          : "bg-purple-500 shadow-[0_0_8px_rgba(168,85,247,0.5)]"
-                      }`}
-                    />
-                    <span className="font-semibold text-slate-800 dark:text-slate-200">
-                      {isDualArch
-                        ? `Dual-Arch Case: Upper (${upperMeta?.totalStages || "?"} stg) + Lower (${lowerMeta?.totalStages || "?"} stg)`
-                        : isUpperOnly
-                        ? `Single-Arch Case: Maxilla Only (${upperMeta?.totalStages || "?"} stages)`
-                        : `Single-Arch Case: Mandible Only (${lowerMeta?.totalStages || "?"} stages)`}
-                    </span>
+              {/* Case Configuration Pill & Template Counter */}
+              {hasFiles && (() => {
+                const zipTemplates =
+                  (upperMeta?.hasDetectedTemplates ? upperMeta.templateCount : 0) +
+                  (lowerMeta?.hasDetectedTemplates ? lowerMeta.templateCount : 0);
+                const autoTemplates =
+                  upperMeta?.hasDetectedTemplates || lowerMeta?.hasDetectedTemplates
+                    ? zipTemplates
+                    : isRefinement
+                    ? 0
+                    : isDualArch
+                    ? 2
+                    : 1;
+                const activeTemplates = templateOverride ?? autoTemplates;
+
+                return (
+                  <div className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0D121D] space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            isDualArch
+                              ? "bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.5)]"
+                              : isUpperOnly
+                              ? "bg-sky-500 shadow-[0_0_8px_rgba(14,165,233,0.5)]"
+                              : "bg-purple-500 shadow-[0_0_8px_rgba(168,85,247,0.5)]"
+                          }`}
+                        />
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                          {isDualArch
+                            ? `Dual-Arch Case: Upper (${upperMeta?.totalStages || "?"} stg) + Lower (${lowerMeta?.totalStages || "?"} stg)`
+                            : isUpperOnly
+                            ? `Single-Arch Case: Maxilla Only (${upperMeta?.totalStages || "?"} stages)`
+                            : `Single-Arch Case: Mandible Only (${lowerMeta?.totalStages || "?"} stages)`}
+                        </span>
+                      </div>
+                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        {isDualArch ? "Dual Arch" : isUpperOnly ? "Upper Only" : "Lower Only"}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-slate-800/80 flex-wrap">
+                      <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                        Templates (00 / Attachment Placement):
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {[0, 1, 2].map((cnt) => (
+                          <button
+                            key={cnt}
+                            type="button"
+                            onClick={() => setTemplateOverride(cnt)}
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-all ${
+                              activeTemplates === cnt
+                                ? "bg-indigo-600 text-white border-indigo-600 shadow-2xs"
+                                : "bg-white dark:bg-[#1A2234] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400"
+                            }`}
+                          >
+                            {cnt === 0 ? "0 (Refinement)" : `+${cnt} Template${cnt > 1 ? "s" : ""}`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
-                  <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                    {isDualArch ? "Dual Arch" : isUpperOnly ? "Upper Only" : "Lower Only"}
-                  </span>
-                </div>
-              )}
+                );
+              })()}
             </div>
           ) : (
             /* Progress State */

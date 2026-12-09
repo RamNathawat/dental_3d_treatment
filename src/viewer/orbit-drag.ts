@@ -35,16 +35,21 @@ export function installOrbitDrag(
     y: number;
   } | null = null;
   let turned = false;
+  const activeTouchPointers = new Set<number>();
 
   canvas.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "touch") {
+      activeTouchPointers.add(event.pointerId);
+    }
     if (event.defaultPrevented || handlers.isLocked?.()) {
       dragging = null;
       return;
     }
-    // A second finger is the page's gesture, and it ends whatever drag was under way; the other mouse
-    // buttons are the pan and the browser's own menu.
-    if (!event.isPrimary || event.button !== 0) {
+    // A second finger is the multi-touch pan/pinch gesture, so cancel any 1-finger drag immediately.
+    if (!event.isPrimary || event.button !== 0 || activeTouchPointers.size >= 2) {
+      if (dragging !== null && turned) handlers.onEnd();
       dragging = null;
+      turned = false;
       return;
     }
     if (dragging !== null) return;
@@ -58,7 +63,7 @@ export function installOrbitDrag(
   });
 
   canvas.addEventListener("pointermove", (event) => {
-    if (handlers.isLocked?.()) {
+    if (handlers.isLocked?.() || activeTouchPointers.size >= 2) {
       dragging = null;
       return;
     }
@@ -83,6 +88,9 @@ export function installOrbitDrag(
   });
 
   const release = (event: PointerEvent): void => {
+    if (event.pointerType === "touch") {
+      activeTouchPointers.delete(event.pointerId);
+    }
     if (dragging === null || event.pointerId !== dragging.pointerId) return;
 
     dragging = null;

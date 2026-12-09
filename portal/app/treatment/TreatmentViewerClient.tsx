@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useRef } from "react";
 import { Lock, Clock, Mail, AlertCircle, ArrowLeft } from "lucide-react";
+import { createClient } from "@/lib/supabase/client";
 
 interface SecurityGateData {
   type: "revoked" | "expired";
@@ -35,6 +36,7 @@ export default function TreatmentViewerClient() {
         return;
       }
 
+      let caseOwnerId: string | null = null;
       try {
         const supabaseUrl =
           process.env.NEXT_PUBLIC_SUPABASE_URL ||
@@ -65,6 +67,7 @@ export default function TreatmentViewerClient() {
           const rows = await res.json();
           if (rows && rows.length > 0) {
             const caseRecord = rows[0];
+            caseOwnerId = caseRecord.dentist_id ?? null;
             const patientName = caseRecord.patient_name || "Patient";
             const clinicName = caseRecord.clinic_name || null;
             const clinicEmail = caseRecord.clinic_email || null;
@@ -155,7 +158,26 @@ export default function TreatmentViewerClient() {
       if (!isMounted) return;
       setIsCheckingAccess(false);
 
-      // Access is valid — initialize 3D viewer
+      // Strictly gate doctor IPR adjustment to the case uploader opening from Dashboard (`&mode=ipr-adjust`).
+      // Normal share links (`/treatment?case=...`) NEVER expose edit controls even in an active doctor browser.
+      let isDoctorSession = false;
+      try {
+        const isIprAdjustMode = params.get("mode") === "ipr-adjust";
+        if (isIprAdjustMode) {
+          const supabaseClient = createClient();
+          const { data: sessionData } = await supabaseClient.auth.getSession();
+          const signedInUserId = sessionData?.session?.user?.id ?? null;
+          isDoctorSession = Boolean(
+            signedInUserId && (!caseOwnerId || signedInUserId === caseOwnerId),
+          );
+        }
+      } catch {
+        isDoctorSession = false;
+      }
+      if (typeof window !== "undefined") {
+        (window as any).__dentalIsDoctorSession = isDoctorSession;
+      }
+
       // 1. Ensure stylesheet is loaded
       const expectedCss = "/assets/treatment-main.css";
       const existingLink = document.querySelector('link[href*="treatment-main"]');

@@ -10,6 +10,7 @@ import {
   PerspectiveCamera,
   Scene,
   SphereGeometry,
+  Vector3,
 } from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
@@ -20,6 +21,7 @@ import {
   createWaxWedgeGeometry,
 } from "../src/treatment-viewer/blockout/wax-wedge-generator";
 import { WaxSculptor } from "../src/treatment-viewer/blockout/wax-sculptor";
+import { generateVolumetricSculptWax } from "../src/treatment-viewer/blockout/volumetric-wax-brush";
 import { capPlanarOpenings } from "../src/viewer/cap-planar";
 import { pruneCrossPalateTriangles } from "../src/treatment-viewer/model-loader";
 import {
@@ -341,15 +343,251 @@ describe("Milestone 4: Automated Undercut & Blockout Workflow", () => {
       );
 
       expect(carved.interproximalGeometry).not.toBeNull();
-      const carvedCount = carved.interproximalGeometry!.getAttribute("position").count;
-      expect(carvedCount).toBeLessThan(baseCount);
+      const carvedPos = carved.interproximalGeometry!.getAttribute("position");
+      expect(carvedPos.count).toBe(baseCount); // Remains a solid watertight mesh (never rips open a hollow shell!)
+      let maxCarveShift = 0;
+      for (let i = 0; i < baseCount; i++) {
+        const shift = Math.hypot(
+          carvedPos.getX(i) - posAttr.getX(i),
+          carvedPos.getY(i) - posAttr.getY(i),
+          carvedPos.getZ(i) - posAttr.getZ(i),
+        );
+        if (shift > maxCarveShift) maxCarveShift = shift;
+      }
+      expect(maxCarveShift).toBeGreaterThan(0.15);
+
+      // Adding wax back over the carved spot smoothly heals/restores the wedge (never permanently stuck!)
+      const healed = generateBlockout(
+        twoTeeth,
+        false,
+        { ...baseProto, colorMode: "contrast" },
+        1,
+        "stage-01",
+        undefined,
+        {
+          sculptStrokes: [
+            { center: carveCenter, radiusMm: 1.6, mode: "remove", deltaMm: -0.6 },
+            { center: carveCenter, radiusMm: 1.6, mode: "add", deltaMm: 0.6 },
+          ],
+        },
+      );
+      const healedPos = healed.interproximalGeometry!.getAttribute("position");
+      let maxHealedErr = 0;
+      for (let i = 0; i < baseCount; i++) {
+        const dBase = Math.hypot(
+          posAttr.getX(i) - carveCenter[0],
+          posAttr.getY(i) - carveCenter[1],
+          posAttr.getZ(i) - carveCenter[2],
+        );
+        if (dBase < 0.8) {
+          const shift = Math.hypot(
+            healedPos.getX(i) - posAttr.getX(i),
+            healedPos.getY(i) - posAttr.getY(i),
+            healedPos.getZ(i) - posAttr.getZ(i),
+          );
+          if (shift > maxHealedErr) maxHealedErr = shift;
+        }
+      }
+      expect(maxHealedErr).toBeLessThan(maxCarveShift);
 
       // Contrast mode renders wax in bright cyan (blue > red) instead of clinical crimson
       const waxCol = carved.waxGeometry!.getAttribute("color")!;
       expect(waxCol.count).toBeGreaterThan(0);
       expect(waxCol.getZ(0)).toBeGreaterThan(waxCol.getX(0));
     });
+
+    it("confines Add Wax strictly to undercut pockets and tooth gaps in Smart Undercut Boundary mode (zero flat-enamel overspill)", () => {
+      const scene = new Scene();
+      const camera = new PerspectiveCamera(45, 1, 0.1, 1000);
+      const dom = document.createElement("div");
+
+      // Build a high-res surface patch where only X in [-1.0, +1.0], Y in [-1.5, +1.5] has an undercut (0.55 mm)
+      // and surrounding labial enamel (|X| > 1.8) has 0.0 mm undercut.
+      const geom = new BoxGeometry(10, 8, 2, 24, 20, 4);
+      const mesh = new Mesh(geom);
+      scene.add(mesh);
+      const pos = geom.getAttribute("position");
+      const depths = new Float32Array(pos.count);
+      const flatLabialVerts: number[] = [];
+      const undercutVerts: number[] = [];
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i);
+        const y = pos.getY(i);
+        const z = pos.getZ(i);
+        if (Math.abs(x) <= 1.0 && Math.abs(y) <= 1.5 && z > 0.5) {
+          depths[i] = 0.55;
+          undercutVerts.push(i);
+        } else if (Math.abs(x) >= 2.2 && Math.abs(x) <= 3.6 && Math.abs(y) <= 1.5 && z > 0.5) {
+          depths[i] = 0.0;
+          flatLabialVerts.push(i);
+        }
+      }
+      expect(undercutVerts.length).toBeGreaterThan(0);
+      expect(flatLabialVerts.length).toBeGreaterThan(0);
+
+      const sculptor = new WaxSculptor(scene, camera, dom);
+      sculptor.setTargetMesh(mesh, "stage-01");
+      sculptor.setBoundaryContext({
+        undercutDepths: depths,
+        isUpper: false,
+        contacts: [],
+      });
+      // Large 4.2 mm circular brush centered on the undercut pocket overlaps flatLabialVerts
+      sculptor.setConfig({ mode: "add", radiusMm: 4.2, strength: 1.0, boundaryMode: "smart" });
+      for (let rep = 0; rep < 6; rep++) {
+        sculptor.applyStrokeAtWorldPoint(new Vector3(0, 0, 1.0), "add");
+      }
+
+      const smartDeltas = sculptor.getStageDeltas();
+      // Undercut pocket filled smoothly, capped cleanly near flush (~0.55 + 0.14 = 0.69 mm, never > 1.0 mm!)
+      let filledCount = 0;
+      let maxUcDelta = 0;
+      for (const vi of undercutVerts) {
+        const d = smartDeltas.get(vi)?.[0] ?? 0;
+        if (d > 0.2) filledCount++;
+        if (d > maxUcDelta) maxUcDelta = d;
+      }
+      expect(filledCount).toBeGreaterThan(0);
+      expect(maxUcDelta).toBeLessThanOrEqual(0.75);
+
+      // Flat labial enamel vertices inside the 4.2 mm circle received ZERO spillover!
+      for (const vi of flatLabialVerts) {
+        expect(smartDeltas.get(vi)?.[0] ?? 0).toBe(0);
+      }
+
+      // Now switch to Freeform mode: the exact same brush DOES paint onto flat labial enamel
+      sculptor.setConfig({ boundaryMode: "freeform" });
+      sculptor.applyStrokeAtWorldPoint(new Vector3(0, 0, 1.0), "add");
+      const freeDeltas = sculptor.getStageDeltas();
+      let flatPainted = 0;
+      for (const vi of flatLabialVerts) {
+        if ((freeDeltas.get(vi)?.[0] ?? 0) > 0.05) flatPainted++;
+      }
+      expect(flatPainted).toBeGreaterThan(0);
+
+      // Verify lockedContactKey scopes Carve strokes strictly to the targeted interproximal wedge
+      const g1 = new SphereGeometry(3.0, 20, 20); g1.translate(-6.5, 2, 16);
+      const g2 = new SphereGeometry(3.0, 20, 20); g2.translate(0.0, 2, 16);
+      const g3 = new SphereGeometry(3.0, 20, 20); g3.translate(6.5, 2, 16);
+      const threeTeeth = mergeGeometries([g1.toNonIndexed(), g2.toNonIndexed(), g3.toNonIndexed()], false)!;
+      threeTeeth.computeVertexNormals();
+      const twoGapProto: BlockoutProtocol = {
+        ...defaultProtocol,
+        gingival: { ...defaultProtocol.gingival, enabled: false },
+        undercut: { ...defaultProtocol.undercut, enabled: false },
+        customContacts: [
+          { key: "gap-left", position: [-3.25, 2, 16] },
+          { key: "gap-right", position: [3.25, 2, 16] },
+        ],
+      };
+      const baseTwo = generateBlockout(threeTeeth, false, twoGapProto, 1, "stage-01");
+      const baseRightTris = countTrisNearX(baseTwo.interproximalGeometry!, 3.25);
+      const baseLeftTris = countTrisNearX(baseTwo.interproximalGeometry!, -3.25);
+      expect(baseLeftTris).toBeGreaterThan(0);
+      expect(baseRightTris).toBeGreaterThan(0);
+
+      const basePosTwo = baseTwo.interproximalGeometry!.getAttribute("position");
+      // Huge 9mm carve stroke locked ONLY to "gap-left" must indent "gap-left" and leave "gap-right" untouched!
+      const carvedLeftOnly = generateBlockout(threeTeeth, false, twoGapProto, 1, "stage-01", undefined, {
+        sculptStrokes: [
+          {
+            center: [-3.25, 2, 16],
+            radiusMm: 9.0,
+            mode: "remove",
+            deltaMm: -0.9,
+            smartBounded: true,
+            lockedContactKey: "gap-left",
+          },
+        ],
+      });
+      const afterPosTwo = carvedLeftOnly.interproximalGeometry!.getAttribute("position");
+      expect(afterPosTwo.count).toBe(basePosTwo.count);
+      let leftMaxMove = 0;
+      let rightMaxMove = 0;
+      for (let i = 0; i < basePosTwo.count; i++) {
+        const bx = basePosTwo.getX(i);
+        const move = Math.hypot(
+          afterPosTwo.getX(i) - bx,
+          afterPosTwo.getY(i) - basePosTwo.getY(i),
+          afterPosTwo.getZ(i) - basePosTwo.getZ(i),
+        );
+        if (Math.abs(bx - -3.25) < 2.2 && move > leftMaxMove) leftMaxMove = move;
+        if (Math.abs(bx - 3.25) < 2.2 && move > rightMaxMove) rightMaxMove = move;
+      }
+      expect(leftMaxMove).toBeGreaterThan(0.15);
+      expect(rightMaxMove).toBe(0);
+
+      // Verify Step 2 Volumetric Liquid-Wax engine builds smooth watertight solids (baked into printable STL)
+      const volBase = generateBlockout(
+        geom,
+        false,
+        {
+          ...defaultProtocol,
+          interproximal: { ...defaultProtocol.interproximal, enabled: false },
+          gingival: { ...defaultProtocol.gingival, enabled: false },
+          undercut: { ...defaultProtocol.undercut, enabled: false },
+        },
+        1,
+        "stage-01",
+        undefined,
+        {
+          sculptStrokes: [
+            { center: [0, 0, 1.0], radiusMm: 1.8, mode: "add", deltaMm: 0.7 },
+            { center: [0.6, 0, 1.0], radiusMm: 1.8, mode: "add", deltaMm: 0.7 },
+          ],
+        },
+      );
+      expect(volBase.waxGeometry).not.toBeNull();
+      expect(volBase.interproximalGeometry).not.toBeNull(); // Baked into printable STL via interproximalGeometry!
+      const volPos = volBase.waxGeometry!.getAttribute("position");
+      const volNorm = volBase.waxGeometry!.getAttribute("normal");
+      expect(volPos.count).toBeGreaterThan(100);
+      // Every vertex normal must be a valid normalized unit vector (smooth shading, no NaN/zero normals)
+      for (let i = 0; i < Math.min(volNorm.count, 300); i++) {
+        const nLen = Math.hypot(volNorm.getX(i), volNorm.getY(i), volNorm.getZ(i));
+        expect(nLen).toBeGreaterThan(0.95);
+        expect(nLen).toBeLessThan(1.05);
+      }
+
+      // Carving the volumetric solid smoothly reduces its enclosed volume without crashing
+      const volCarved = generateBlockout(
+        geom,
+        false,
+        {
+          ...defaultProtocol,
+          interproximal: { ...defaultProtocol.interproximal, enabled: false },
+          gingival: { ...defaultProtocol.gingival, enabled: false },
+          undercut: { ...defaultProtocol.undercut, enabled: false },
+        },
+        1,
+        "stage-01",
+        undefined,
+        {
+          sculptStrokes: [
+            { center: [0, 0, 1.0], radiusMm: 1.8, mode: "add", deltaMm: 0.7 },
+            { center: [0.6, 0, 1.0], radiusMm: 1.8, mode: "add", deltaMm: 0.7 },
+            { center: [0.3, 0, 1.0], radiusMm: 1.4, mode: "remove", deltaMm: -0.9 },
+          ],
+        },
+      );
+      expect(volCarved.fittingSummary!.totalWaxVolumeMm3).toBeLessThan(
+        volBase.fittingSummary!.totalWaxVolumeMm3,
+      );
+
+      sculptor.dispose();
+    });
   });
+
+  function countTrisNearX(geom: BufferGeometry, targetX: number): number {
+    const pos = geom.getAttribute("position");
+    if (!pos) return 0;
+    let count = 0;
+    for (let i = 0; i < pos.count; i += 3) {
+      const mx = (pos.getX(i) + pos.getX(i + 1) + pos.getX(i + 2)) / 3;
+      if (Math.abs(mx - targetX) < 2.2) count++;
+    }
+    return count;
+  }
 
   describe("4. Print Preparation & Binary STL Export", () => {
     it("applies shrinkage scaling and punches base suction holes", () => {
@@ -943,5 +1181,295 @@ describe("Milestone 4: Automated Undercut & Blockout Workflow", () => {
       }
       expect(highFacialWaxVerts).toBe(0);
     });
+
+    it("shapes Freeform Add Wax as a flattened surface-aligned spatula pad (not a tall sphere/marble)", () => {
+      // Flat enamel wall at Z = 0 facing +Z (20 x 20 mm)
+      const wall = new BoxGeometry(20, 20, 4, 24, 24, 2);
+      wall.translate(0, 0, -2); // Front face sits at Z = 0 with normal (0, 0, +1)
+      wall.computeVertexNormals();
+
+      const out = generateVolumetricSculptWax(
+        [
+          {
+            center: [0, 0, 0],
+            radiusMm: 1.6,
+            mode: "add",
+            deltaMm: 0.65,
+            smartBounded: false,
+          },
+        ],
+        {
+          isUpper: false,
+          voxelSizeMm: 0.16,
+          taubinIterations: 6,
+          baseGeometry: wall,
+        },
+      );
+
+      expect(out).not.toBeNull();
+      expect(out!.positions.length).toBeGreaterThan(90);
+
+      let minX = Infinity, maxX = -Infinity;
+      let minY = Infinity, maxY = -Infinity;
+      let maxZ = -Infinity;
+      for (let i = 0; i < out!.positions.length; i += 3) {
+        const x = out!.positions[i]!;
+        const y = out!.positions[i + 1]!;
+        const z = out!.positions[i + 2]!;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z > maxZ) maxZ = z;
+      }
+
+      const tangentWidth = Math.max(maxX - minX, maxY - minY);
+      // Wide feathered spatula pad along the enamel, sleek low protrusion outward (NOT a 1.6 mm tall sphere!)
+      expect(tangentWidth).toBeGreaterThan(1.5);
+      expect(maxZ).toBeGreaterThan(0.18);
+      expect(maxZ).toBeLessThan(0.95);
+      expect(maxZ).toBeLessThan(tangentWidth * 0.55);
+    });
+
+    it("fuses Step 2 Add Wax + Smooth into Step 1 wedges without shrinking and emits 4 independent overlay layers", () => {
+      const wall = new BoxGeometry(16, 16, 4, 20, 20, 2);
+      wall.translate(0, 0, -2);
+      wall.computeVertexNormals();
+
+      // Synthetic Step 1 wedge sitting right next to the stroke at Z = 0..0.5
+      const wedgeGeom = new BoxGeometry(1.4, 3.0, 0.5, 4, 6, 2).toNonIndexed();
+      wedgeGeom.translate(0.9, 0, 0.25);
+      wedgeGeom.computeVertexNormals();
+      const wPos = wedgeGeom.getAttribute("position").array as Float32Array;
+      const wNorm = wedgeGeom.getAttribute("normal").array as Float32Array;
+
+      const addOnly = generateVolumetricSculptWax(
+        [
+          {
+            center: [0, 0, 0],
+            radiusMm: 1.5,
+            mode: "add",
+            deltaMm: 0.7,
+            smartBounded: false,
+          },
+        ],
+        {
+          isUpper: false,
+          voxelSizeMm: 0.16,
+          taubinIterations: 6,
+          baseGeometry: wall,
+          existingWedgePositions: wPos,
+          existingWedgeNormals: wNorm,
+        },
+      );
+
+      const addThenSmooth = generateVolumetricSculptWax(
+        [
+          {
+            center: [0, 0, 0],
+            radiusMm: 1.5,
+            mode: "add",
+            deltaMm: 0.7,
+            smartBounded: false,
+          },
+          {
+            center: [0.4, 0, 0.15],
+            radiusMm: 1.4,
+            mode: "smooth",
+            deltaMm: 0.55,
+            smartBounded: false,
+          },
+        ],
+        {
+          isUpper: false,
+          voxelSizeMm: 0.16,
+          taubinIterations: 6,
+          baseGeometry: wall,
+          existingWedgePositions: wPos,
+          existingWedgeNormals: wNorm,
+        },
+      );
+
+      expect(addOnly).not.toBeNull();
+      expect(addThenSmooth).not.toBeNull();
+      // Strictly volume-neutral smooth: must NOT shrink away AND must NOT inflate wax volume!
+      expect(addThenSmooth!.volumeMm3).toBeGreaterThan(addOnly!.volumeMm3 * 0.75);
+      expect(addThenSmooth!.volumeMm3).toBeLessThan(addOnly!.volumeMm3 * 1.12);
+
+      // Strictly subtractive `- Carve Wax`: carving must strictly reduce volume (never add wax!)
+      const addThenCarve = generateVolumetricSculptWax(
+        [
+          {
+            center: [0, 0, 0],
+            radiusMm: 1.5,
+            mode: "add",
+            deltaMm: 0.7,
+            smartBounded: false,
+          },
+          {
+            center: [0, 0, 0.25],
+            radiusMm: 1.1,
+            mode: "remove",
+            deltaMm: -0.65,
+            normal: [0, 0, 1],
+            smartBounded: false,
+          },
+        ],
+        {
+          isUpper: false,
+          voxelSizeMm: 0.16,
+          taubinIterations: 6,
+          baseGeometry: wall,
+          existingWedgePositions: wPos,
+          existingWedgeNormals: wNorm,
+        },
+      );
+      const carvedVol = addThenCarve ? addThenCarve.volumeMm3 : 0;
+      expect(carvedVol).toBeLessThan(addOnly!.volumeMm3 * 0.85);
+
+      // Verify 6 overlapping `+ Add Wax` dabs do NOT balloon outward like stacked snowballs
+      const stackedAdds = generateVolumetricSculptWax(
+        Array.from({ length: 6 }, (_, i) => ({
+          center: [0, -0.3 + i * 0.12, 0] as [number, number, number],
+          radiusMm: 1.5,
+          mode: "add" as const,
+          deltaMm: 0.65,
+          smartBounded: false,
+        })),
+        {
+          isUpper: false,
+          voxelSizeMm: 0.16,
+          taubinIterations: 6,
+          baseGeometry: wall,
+        },
+      );
+      expect(stackedAdds).not.toBeNull();
+      let maxStackedZ = -Infinity;
+      for (let i = 0; i < stackedAdds!.positions.length; i += 3) {
+        const z = stackedAdds!.positions[i + 2]!;
+        if (z > maxStackedZ) maxStackedZ = z;
+      }
+      expect(maxStackedZ).toBeLessThan(0.85);
+
+      // Verify generateBlockout exposes independent split GPU layer geometries
+      const res = generateBlockout(
+        wall,
+        false,
+        {
+          ...defaultProtocol,
+          interproximal: { enabled: false, thicknessMm: 0.6, bridgeSpaces: false },
+          gingival: { enabled: false, reliefMm: 0.3, excludeEdentulous: true },
+          undercut: { enabled: false, maxDepthMm: 0.25, draftAngleDeg: 2.0, perTooth: {} },
+        },
+        1,
+        "stage-01",
+        undefined,
+        {
+          skipMergedGeometry: true,
+          sculptStrokes: [
+            {
+              center: [0, 0, 0],
+              radiusMm: 1.5,
+              mode: "add",
+              deltaMm: 0.7,
+              smartBounded: false,
+            },
+          ],
+        },
+      );
+      expect(res.sculptOverlayGeometry).not.toBeNull();
+      expect(res.interproximalOverlayGeometry).toBeNull();
+      expect(res.gingivalGeometry).toBeNull();
+      expect(res.undercutGeometry).toBeNull();
+    });
+
+    it("produces outward-pointing normals on Lower & Upper wedges and grows monotonically from 0.10mm to 1.45mm", () => {
+      const signedVolume = (geom: BufferGeometry): number => {
+        const pos = geom.getAttribute("position");
+        if (!pos || pos.count < 3) return 0;
+        let vol6 = 0;
+        for (let i = 0; i < pos.count; i += 3) {
+          const ax = pos.getX(i), ay = pos.getY(i), az = pos.getZ(i);
+          const bx = pos.getX(i + 1), by = pos.getY(i + 1), bz = pos.getZ(i + 1);
+          const cx = pos.getX(i + 2), cy = pos.getY(i + 2), cz = pos.getZ(i + 2);
+          vol6 +=
+            ax * (by * cz - bz * cy) +
+            ay * (bz * cx - bx * cz) +
+            az * (bx * cy - by * cx);
+        }
+        return vol6 / 6;
+      };
+
+      const lowerFile = "tests/fixtures/Niya Priority Lower jaw - 01 - Model.stl";
+      if (!fs.existsSync(lowerFile)) return;
+      const loader = new STLLoader();
+      const buf = fs.readFileSync(lowerFile);
+      const lowerGeom = loader.parse(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+      lowerGeom.computeVertexNormals();
+
+      const thin = generateBlockout(
+        lowerGeom,
+        false,
+        { ...defaultProtocol, interproximal: { enabled: true, thicknessMm: 0.10, bridgeSpaces: false } },
+        1,
+        "stage-01",
+        undefined,
+        { skipMergedGeometry: true },
+      );
+      const mid = generateBlockout(
+        lowerGeom,
+        false,
+        { ...defaultProtocol, interproximal: { enabled: true, thicknessMm: 0.60, bridgeSpaces: false } },
+        1,
+        "stage-01",
+        undefined,
+        { skipMergedGeometry: true },
+      );
+      const thick = generateBlockout(
+        lowerGeom,
+        false,
+        { ...defaultProtocol, interproximal: { enabled: true, thicknessMm: 1.45, bridgeSpaces: false } },
+        1,
+        "stage-01",
+        undefined,
+        { skipMergedGeometry: true },
+      );
+
+      expect(thin.interproximalOverlayGeometry).not.toBeNull();
+      expect(mid.interproximalOverlayGeometry).not.toBeNull();
+      expect(thick.interproximalOverlayGeometry).not.toBeNull();
+
+      const volThin = signedVolume(thin.interproximalOverlayGeometry!);
+      const volMid = signedVolume(mid.interproximalOverlayGeometry!);
+      const volThick = signedVolume(thick.interproximalOverlayGeometry!);
+
+      // Strictly positive signed volume proves outward-pointing normals (never inside-out!)
+      expect(volThin).toBeGreaterThan(0);
+      expect(volMid).toBeGreaterThan(volThin);
+      expect(volThick).toBeGreaterThan(volMid);
+
+      // Also verify inverted Y (upper-arch signY = -1) produces strictly positive signed volume
+      const upperGeom = lowerGeom.clone();
+      upperGeom.scale(1, -1, 1);
+      // Flip triangle winding after negative Y scale so the base arch itself stays outward-wound
+      const upPos = upperGeom.getAttribute("position") as BufferAttribute;
+      for (let i = 0; i < upPos.count; i += 3) {
+        const bx = upPos.getX(i + 1), by = upPos.getY(i + 1), bz = upPos.getZ(i + 1);
+        upPos.setXYZ(i + 1, upPos.getX(i + 2), upPos.getY(i + 2), upPos.getZ(i + 2));
+        upPos.setXYZ(i + 2, bx, by, bz);
+      }
+      upperGeom.computeVertexNormals();
+      const upperRes = generateBlockout(
+        upperGeom,
+        true,
+        { ...defaultProtocol, interproximal: { enabled: true, thicknessMm: 0.60, bridgeSpaces: false } },
+        1,
+        "stage-01",
+        undefined,
+        { skipMergedGeometry: true },
+      );
+      expect(upperRes.interproximalOverlayGeometry).not.toBeNull();
+      expect(signedVolume(upperRes.interproximalOverlayGeometry!)).toBeGreaterThan(0);
+    }, 30000);
   });
 });

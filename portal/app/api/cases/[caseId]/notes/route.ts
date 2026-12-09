@@ -182,15 +182,24 @@ export async function POST(
 
     // 3. Choose storage client: admin client if valid JWT service_role key exists, otherwise doctor session client
     const adminSupabase = createAdminClient();
-    const storageClient = adminSupabase || supabase;
-
-    const { error: uploadErr } = await storageClient.storage
+    let { error: uploadErr } = await (adminSupabase || supabase).storage
       .from("treatment-models")
       .upload(`${caseId}/manifest.json`, manifestBlob, {
         contentType: "application/json",
         cacheControl: "0",
         upsert: true,
       });
+
+    if (uploadErr && adminSupabase) {
+      const retry = await supabase.storage
+        .from("treatment-models")
+        .upload(`${caseId}/manifest.json`, manifestBlob, {
+          contentType: "application/json",
+          cacheControl: "0",
+          upsert: true,
+        });
+      uploadErr = retry.error;
+    }
 
     if (uploadErr) {
       console.warn("Storage upload warning for doctor notes:", uploadErr);

@@ -114,6 +114,7 @@ export function applyBiteContacts(
   // 3. Attach vertex color attribute to lower geometry
   lowerGeometry.setAttribute("color", new BufferAttribute(lowerColors, 3));
   lowerGeometry.attributes["color"]!.needsUpdate = true;
+  lowerGeometry.userData.hasContactsColors = true;
 
   // 4. Also build lower jaw peak heightmap to color the upper jaw contact points
   const lowerPeakMap = new Float32Array(GRID_SIZE * GRID_SIZE).fill(-999);
@@ -183,6 +184,7 @@ export function applyBiteContacts(
 
   upperGeometry.setAttribute("color", new BufferAttribute(upperColors, 3));
   upperGeometry.attributes["color"]!.needsUpdate = true;
+  upperGeometry.userData.hasContactsColors = true;
 
   return { heavyCount: heavy, mediumCount: medium, lightCount: light };
 }
@@ -195,14 +197,16 @@ export function clearBiteContacts(
   upperGeometry?: BufferGeometry | null,
   lowerGeometry?: BufferGeometry | null,
 ): void {
-  if (upperGeometry) {
+  if (upperGeometry && upperGeometry.userData.hasContactsColors) {
+    upperGeometry.userData.hasContactsColors = false;
     const baseColors = upperGeometry.userData.baseColors as BufferAttribute | undefined;
     if (baseColors instanceof BufferAttribute) {
       upperGeometry.setAttribute("color", baseColors.clone());
       upperGeometry.attributes["color"]!.needsUpdate = true;
     }
   }
-  if (lowerGeometry) {
+  if (lowerGeometry && lowerGeometry.userData.hasContactsColors) {
+    lowerGeometry.userData.hasContactsColors = false;
     const baseColors = lowerGeometry.userData.baseColors as BufferAttribute | undefined;
     if (baseColors instanceof BufferAttribute) {
       lowerGeometry.setAttribute("color", baseColors.clone());

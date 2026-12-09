@@ -18,6 +18,7 @@ import {
   Scene,
   type Texture,
   Timer,
+  TOUCH,
   Vector3,
   WebGLRenderer,
 } from "three";
@@ -58,6 +59,7 @@ import {
   type SurfaceMaterial,
 } from "./layer-surface";
 import { installLongPress } from "./long-press";
+import { enableAcceleratedRaycast } from "./mesh-bvh";
 import { installOrbitDrag } from "./orbit-drag";
 import { turnAbout, turnFor } from "./orbit";
 import {
@@ -71,7 +73,6 @@ import {
   type SurfaceEvent,
   type SurfacePainter,
 } from "./surface-painter";
-import { installTwoFingerScroll } from "./two-finger-scroll";
 import {
   STATS_INTERVAL_SECONDS,
   createStatsWindow,
@@ -154,8 +155,13 @@ class ThreeViewport implements Viewport {
   private readonly orbitCentre = new Vector3();
   private readonly lastControlsTarget = new Vector3();
   private readonly lastControlsCamPos = new Vector3();
+  private readonly tmpCamDelta = new Vector3();
+  private readonly tmpTargetDelta = new Vector3();
   private readonly canvas: HTMLCanvasElement;
   private isDisposed = false;
+  private needsRender = true;
+  private hoverEnabled = true;
+  private isOrbitDragging = false;
 
   private readonly handleContextLost = (event: Event): void => {
     event.preventDefault();
@@ -176,6 +182,7 @@ class ThreeViewport implements Viewport {
       this.environment = pmrem.fromScene(this.roomEnvironment, 0.04).texture;
       pmrem.dispose();
       this.scene.environment = this.environment;
+      this.needsRender = true;
       this.renderer.setAnimationLoop(this.render);
     } catch (e) {
       console.warn("ThreeViewport: Error restoring context resources:", e);
@@ -264,29 +271,31 @@ class ThreeViewport implements Viewport {
     this.controls.dampingFactor = 0.08;
     this.controls.screenSpacePanning = true;
     this.controls.zoomToCursor = true;
-    // Turning is left to `orbit.ts`: `OrbitControls` turns about the point it looks at, and this
-    // viewer turns about the point the user set, wherever that is. Panning and zooming stay here.
+    // Turning is left to `orbit.ts` (one finger / primary drag rotates about the user's orbitCentre).
+    // Two-finger touch gestures pan and pinch-zoom natively via OrbitControls (`TOUCH.DOLLY_PAN`).
     this.controls.enableRotate = false;
-    // Mouse: drag orbits, wheel zooms, right-drag pans.
-    // Touch: one finger orbits and nothing else, so a drag never scrolls as well; two fingers
-    // scroll the page. OrbitControls would otherwise set `touch-action: none` and claim both.
+    this.controls.enablePan = true;
+    this.controls.enableZoom = true;
+    this.controls.touches = {
+      ONE: TOUCH.ROTATE,
+      TWO: TOUCH.DOLLY_PAN,
+    };
+    this.controls.addEventListener("change", this.handleControlsChanged);
     this.controls.addEventListener("end", this.handleCameraSettled);
     canvas.style.touchAction = "none";
-    installTwoFingerScroll(canvas, {
-      setPanning: (enabled) => {
-        this.controls.enablePan = enabled;
-      },
-    });
     installOrbitDrag(canvas, {
       onTurn: (drag) => {
         if (this.isCameraLocked) return;
+        this.isOrbitDragging = true;
         this.turnCamera(drag);
       },
       onPan: (drag) => {
         if (this.isCameraLocked) return;
+        this.isOrbitDragging = true;
         this.panCamera(drag);
       },
       onEnd: () => {
+        this.isOrbitDragging = false;
         this.handleCameraSettled();
       },
       isLocked: () => this.isCameraLocked,
@@ -316,13 +325,21 @@ class ThreeViewport implements Viewport {
     // Curvature is measured off the main thread; what comes back is turned into colours here.
     this.painter.onEvent(this.handleSurface);
 
-    // Hover raycasting — throttled with rAF so we never fire more than once per frame.
+    // Hover raycasting — throttled with rAF and skipped during active drag or when disabled.
     if (options.onToothHover) {
       canvas.addEventListener("mousemove", (e: MouseEvent) => {
+        if (!this.hoverEnabled || this.isOrbitDragging || (e.buttons & 7) !== 0) {
+          if (this.hoveredLayerId !== null) {
+            this.hoveredLayerId = null;
+            this.options.onToothHover?.(null);
+          }
+          return;
+        }
         if (this.hoverRafPending) return;
         this.hoverRafPending = true;
         requestAnimationFrame(() => {
           this.hoverRafPending = false;
+          if (!this.hoverEnabled || this.isOrbitDragging || (e.buttons & 7) !== 0) return;
           this.handleHoverMove(e);
         });
       });
@@ -457,6 +474,7 @@ class ThreeViewport implements Viewport {
     mesh.name = spec.label;
     // Placement is composed by hand, so three must not overwrite it each frame.
     mesh.matrixAutoUpdate = false;
+    enableAcceleratedRaycast(mesh);
 
     return {
       id: spec.id,
@@ -501,6 +519,7 @@ class ThreeViewport implements Viewport {
     // Whatever the thread was measuring was measured from meshes that no longer exist, and a new
     // bundle's layers can reuse the same ids, so its work is stopped rather than inherited.
     this.painter.discard();
+    this.needsRender = true;
   }
 
   removeLayer(id: string): void {
@@ -522,6 +541,7 @@ class ThreeViewport implements Viewport {
     this.layers.delete(id);
     if (this.isolatedId === id) this.isolatedId = null;
     if (this.hoveredLayerId === id) this.hoveredLayerId = null;
+    this.needsRender = true;
   }
 
   getLayerGeometry(id: string): BufferGeometry | null {
@@ -585,6 +605,18 @@ class ThreeViewport implements Viewport {
     return this.panMode;
   }
 
+  setHoverEnabled(enabled: boolean): void {
+    this.hoverEnabled = enabled;
+    if (!enabled && this.hoveredLayerId !== null) {
+      this.hoveredLayerId = null;
+      this.options.onToothHover?.(null);
+    }
+  }
+
+  requestRender(): void {
+    this.needsRender = true;
+  }
+
   projectPoint(
     point: { x: number; y: number; z: number },
     layerId?: string,
@@ -610,6 +642,59 @@ class ThreeViewport implements Viewport {
     return { x, y, visible, depth: v.z };
   }
 
+  pickLayerPoint(
+    clientX: number,
+    clientY: number,
+    targetLayerId?: string,
+  ): { layerId: string; point: { x: number; y: number; z: number } } | null {
+    const canvas = this.renderer.domElement;
+    const { left, top, width, height } = canvas.getBoundingClientRect();
+    if (width <= 0 || height <= 0) return null;
+    const x = clientX - left;
+    const y = clientY - top;
+
+    let surfaces: Mesh[];
+    if (targetLayerId) {
+      const targetLayer = this.layers.get(targetLayerId);
+      if (!targetLayer || !targetLayer.mesh.visible) return null;
+      surfaces = [targetLayer.mesh];
+    } else {
+      surfaces = [...this.layers.values()]
+        .map((l) => l.mesh)
+        .filter((m) => m.visible);
+    }
+
+    const hit = pickedMesh({
+      camera: this.camera,
+      surfaces,
+      point: { x, y },
+      size: { width, height },
+    });
+    if (!hit) return null;
+
+    let hitLayerId: string | null = null;
+    for (const [id, layer] of this.layers) {
+      if (layer.mesh === hit.mesh) {
+        hitLayerId = id;
+        break;
+      }
+    }
+    if (!hitLayerId) return null;
+
+    hit.mesh.updateWorldMatrix(true, false);
+    const localPt = hit.point.clone();
+    hit.mesh.worldToLocal(localPt);
+
+    return {
+      layerId: hitLayerId,
+      point: {
+        x: Number(localPt.x.toFixed(3)),
+        y: Number(localPt.y.toFixed(3)),
+        z: Number(localPt.z.toFixed(3)),
+      },
+    };
+  }
+
   setLayerGeometry(id: string, geometry: BufferGeometry): void {
     const layer = this.layers.get(id);
     if (!layer) return;
@@ -632,18 +717,24 @@ class ThreeViewport implements Viewport {
       }
     }
     this.refreshSeparation();
+    this.needsRender = true;
   }
 
   setLayerVisible(id: string, visible: boolean): void {
     const layer = this.layerFor(id);
+    if (layer.visible === visible) return;
     layer.visible = visible;
     this.applyLayerState(layer);
+    this.needsRender = true;
   }
 
   setLayerOpacity(id: string, opacity: number): void {
     const layer = this.layerFor(id);
-    layer.opacity = clampUnit(opacity);
+    const clamped = clampUnit(opacity);
+    if (layer.opacity === clamped) return;
+    layer.opacity = clamped;
     this.applyLayerState(layer);
+    this.needsRender = true;
   }
 
   setLayerColour(id: string, colour: string): void {
@@ -679,12 +770,14 @@ class ThreeViewport implements Viewport {
       layer.material.color.set(colour);
     }
     layer.material.needsUpdate = true;
+    this.needsRender = true;
   }
 
   setLayerTransform(id: string, transform: Matrix4Entries | null): void {
     const layer = this.layerFor(id);
     layer.transform = transform;
     this.applyPlacement(layer);
+    this.needsRender = true;
   }
 
   setLayerSurface(id: string, surface: LayerSurface): void {
@@ -693,6 +786,7 @@ class ThreeViewport implements Viewport {
 
     layer.surface = surface;
     this.refreshSurface(layer);
+    this.needsRender = true;
   }
 
   setLayerSmoothing(id: string, smoothing: number): void {
@@ -702,6 +796,7 @@ class ThreeViewport implements Viewport {
 
     layer.smoothing = passes;
     this.refreshSurface(layer);
+    this.needsRender = true;
   }
 
   /**
@@ -728,6 +823,7 @@ class ThreeViewport implements Viewport {
     for (const layer of this.layers.values()) {
       this.applyLayerState(layer);
     }
+    this.needsRender = true;
   }
 
   fitAll(): void {
@@ -736,6 +832,7 @@ class ThreeViewport implements Viewport {
 
     this.frame(box, this.currentDirection());
     this.syncGrid(box);
+    this.needsRender = true;
   }
 
   fitLayer(id: string): void {
@@ -743,6 +840,7 @@ class ThreeViewport implements Viewport {
       new Box3().setFromObject(this.layerFor(id).mesh),
       this.currentDirection(),
     );
+    this.needsRender = true;
   }
 
   setView(view: StandardView): void {
@@ -752,10 +850,12 @@ class ThreeViewport implements Viewport {
 
     const box = this.contentBounds();
     if (box !== null) this.frame(box, pose.direction);
+    this.needsRender = true;
   }
 
   setGridVisible(visible: boolean): void {
     this.grid.visible = visible;
+    this.needsRender = true;
   }
 
   setGridTheme(isDark: boolean): void {
@@ -778,6 +878,7 @@ class ThreeViewport implements Viewport {
       colors.setXYZ(i + 1, col.r, col.g, col.b);
     }
     colors.needsUpdate = true;
+    this.needsRender = true;
   }
 
   setBackgroundColor(color: number | string): void {
@@ -789,6 +890,7 @@ class ThreeViewport implements Viewport {
     }
     const luminance = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
     this.setGridTheme(luminance < 0.5);
+    this.needsRender = true;
   }
 
   setOrbitCentreAt(point: ScreenPoint): boolean {
@@ -878,6 +980,7 @@ class ThreeViewport implements Viewport {
     this.syncControlsUpAxis();
     this.controls.update();
     this.syncTrackedControlsState();
+    this.needsRender = true;
   }
 
   dispose(): void {
@@ -895,6 +998,7 @@ class ThreeViewport implements Viewport {
     } catch {}
     this.timer.dispose();
     this.resizeObserver.disconnect();
+    this.controls.removeEventListener("change", this.handleControlsChanged);
     this.controls.removeEventListener("end", this.handleCameraSettled);
     this.clearLayers();
     this.painter.dispose();
@@ -928,6 +1032,7 @@ class ThreeViewport implements Viewport {
 
   setExposure(exposure: number): void {
     this.renderer.toneMappingExposure = Math.max(0.2, Math.min(2.0, exposure));
+    this.needsRender = true;
   }
 
   getExposure(): number {
@@ -1117,6 +1222,7 @@ class ThreeViewport implements Viewport {
         }
       }
     }
+    this.needsRender = true;
   };
 
   /** Keeps OrbitControls' internal up-vector quaternion synchronized with free-tumble `camera.up`. */
@@ -1148,6 +1254,7 @@ class ThreeViewport implements Viewport {
       .addScaledVector(this.viewDirection(), reach);
     this.controls.update();
     this.syncTrackedControlsState();
+    this.needsRender = true;
   }
 
   /** Translates camera, target, and orbit pivot flat across the screen without tilting the view. */
@@ -1169,6 +1276,7 @@ class ThreeViewport implements Viewport {
     this.orbitCentre.add(offset);
     this.controls.update();
     this.syncTrackedControlsState();
+    this.needsRender = true;
   }
 
   /** The way the camera looks, which is the line the point it looks at has to sit on. */
@@ -1252,9 +1360,15 @@ class ThreeViewport implements Viewport {
     this.renderer.setSize(size.width, size.height, false);
     this.camera.aspect = size.aspect;
     this.camera.updateProjectionMatrix();
+    this.needsRender = true;
+  };
+
+  private readonly handleControlsChanged = (): void => {
+    this.needsRender = true;
   };
 
   private readonly handleCameraSettled = (): void => {
+    this.needsRender = true;
     this.options.onCameraSettled?.();
   };
 
@@ -1269,6 +1383,7 @@ class ThreeViewport implements Viewport {
     if (layer === undefined) return;
 
     applySurfaceReply(layer, replyFor(event, layer), this.tell);
+    this.needsRender = true;
   };
 
   /** Says how a layer's surfacing is going, when there is anyone to say it to. */
@@ -1286,18 +1401,28 @@ class ThreeViewport implements Viewport {
     } catch {}
     this.timer.update(timestamp);
     const elapsed = this.timer.getDelta();
-    this.controls.update();
-    const camDelta = this.camera.position.clone().sub(this.lastControlsCamPos);
-    const targetDelta = this.controls.target
-      .clone()
-      .sub(this.lastControlsTarget);
-    if (
-      targetDelta.lengthSq() > 1e-10 &&
-      camDelta.distanceToSquared(targetDelta) < 1e-4
-    ) {
-      this.orbitCentre.add(targetDelta);
+    const controlsMoved = this.controls.update();
+    if (controlsMoved) {
+      this.needsRender = true;
+    }
+    this.tmpCamDelta.copy(this.camera.position).sub(this.lastControlsCamPos);
+    this.tmpTargetDelta.copy(this.controls.target).sub(this.lastControlsTarget);
+    if (this.tmpTargetDelta.lengthSq() > 1e-10) {
+      // Shift orbitCentre along any lateral screen-plane pan translation even if simultaneous
+      // pinch-zoom moves the camera along the view ray.
+      const viewDir = this.viewDirection();
+      const diff = this.tmpCamDelta.clone().sub(this.tmpTargetDelta);
+      const alongView = viewDir.multiplyScalar(diff.dot(viewDir));
+      const lateralDiffSq = diff.sub(alongView).lengthSq();
+      if (lateralDiffSq < 1e-3) {
+        this.orbitCentre.add(this.tmpTargetDelta);
+      }
     }
     this.syncTrackedControlsState();
+    if (!this.needsRender) {
+      return;
+    }
+    this.needsRender = false;
     this.renderer.render(this.scene, this.camera);
     this.reportStats(elapsed);
   };

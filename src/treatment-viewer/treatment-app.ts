@@ -48,13 +48,15 @@ import {
   clearStageGeometryCache,
 } from "./model-loader";
 import { applyBiteContacts, clearBiteContacts } from "./bite-contacts";
+import type { BufferGeometry } from "three";
 import {
   identifyToothAtPoint,
   computeToothCentroids,
   computeToothDisplacements,
   getClinicalToothList,
-  getContactPoint,
+  resolveIprContactAnchor,
 } from "./tooth-data";
+import { detectMeshContacts, type DetectedContact } from "./blockout/mesh-contact-detector";
 import { BlockoutStudio } from "./blockout/blockout-studio";
 
 // ─── Layer IDs ───────────────────────────────────────────────────────────────
@@ -100,6 +102,8 @@ export interface AppState {
   overlayBlend: number;
   /** Whether Interproximal Reduction (IPR) values and contact callouts are active. */
   iprActive: boolean;
+  /** Whether tooth-hover info tooltip labels are enabled (defaults to false to keep teeth unobstructed). */
+  toothInfoActive: boolean;
   /** Whether the doctor's notes and clinical remarks drawer is open. */
   notesOpen: boolean;
   /** AbortController for the in-flight fetch, cancelled on new navigation. */
@@ -129,6 +133,8 @@ export interface TreatmentAppOptions {
   readonly autoLoad?: boolean;
   /** Optional initial view mode (e.g. 'blockout' launches the Undercut & Blockout Studio). */
   readonly initialMode?: string | null;
+  /** Whether the viewer was opened inside an authenticated doctor portal session. */
+  readonly isDoctorSession?: boolean;
 }
 
 export interface TreatmentAppHandle {
@@ -147,6 +153,8 @@ export interface TreatmentAppHandle {
   readonly setAttachmentsVisible: (visible: boolean) => void;
   readonly toggleIpr: () => void;
   readonly setIprActive: (active: boolean) => void;
+  readonly toggleToothInfo: () => void;
+  readonly setToothInfoActive: (active: boolean) => void;
   readonly toggleNotes: () => void;
   readonly setNotesOpen: (open: boolean) => void;
   readonly toggleBlockoutStudio: () => void;
@@ -182,11 +190,14 @@ export function createTreatmentApp(
   const isSingleArchUpper = caseHasUpper && !caseHasLower;
   const isSingleArchLower = !caseHasUpper && caseHasLower;
 
-  // Milestone 4: CAD blockout mode flag
-  let isBlockoutStudioActive =
-    options.initialMode === "blockout" ||
-    (typeof window !== "undefined" &&
-      new URLSearchParams(window.location.search).get("mode") === "blockout");
+  // Milestone 4: CAD blockout mode & Doctor IPR pin adjustment gating
+  const urlMode =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("mode")
+      : null;
+  const effectiveInitialMode = options.initialMode ?? urlMode;
+  const isDoctorIprAllowed = Boolean(options.isDoctorSession);
+  let isBlockoutStudioActive = effectiveInitialMode === "blockout";
 
   const state: AppState = {
     manifest,
@@ -203,6 +214,7 @@ export function createTreatmentApp(
     overlayActive: false,
     overlayBlend: 0.5,
     iprActive: false,
+    toothInfoActive: false,
     notesOpen: false,
     abortController: null,
     metricsPanelOpen: false,
@@ -252,8 +264,8 @@ export function createTreatmentApp(
       hudEl.textContent = `${(stats.visibleTriangles / 1_000_000).toFixed(1)}M tri · ${stats.fps} fps`;
     },
     onToothHover: (hit) => {
-      // Completely disable tooth hover tooltip when in Undercut & Blockout Studio
-      if (isBlockoutStudioActive || blockoutStudioInstance) {
+      // Only show hover tooltip when Tooth Info toggle is enabled and neither playback nor Blockout Studio is active
+      if (!state.toothInfoActive || state.isPlaying || isBlockoutStudioActive || blockoutStudioInstance) {
         toothTooltipEl.hidden = true;
         return;
       }
@@ -265,7 +277,7 @@ export function createTreatmentApp(
       const geom = viewport.getLayerGeometry?.(hit.layerId);
       let bounds: { minX: number; maxX: number; minZ: number; maxZ: number } | undefined;
       if (geom) {
-        geom.computeBoundingBox();
+        if (!geom.boundingBox) geom.computeBoundingBox();
         const b = geom.boundingBox;
         if (b) {
           bounds = { minX: b.min.x, maxX: b.max.x, minZ: b.min.z, maxZ: b.max.z };
@@ -311,6 +323,7 @@ export function createTreatmentApp(
 
   // Remove the default background grid mesh behind the model
   viewport.setGridVisible(false);
+  viewport.setHoverEnabled?.(false);
 
   // Arch selection pill ([ Lower | Upper | Both ])
   const pillLowerBtn = document.createElement("button");
@@ -698,7 +711,7 @@ export function createTreatmentApp(
     viewport.setPanMode?.(next);
     cadCamPanBtn.classList.toggle("tv-cam-btn--active", next);
   }, "tv-cam-btn");
-  cadCamPanBtn.title = "Toggle flat Pan/Move mode (or hold Shift + Drag anytime)";
+  cadCamPanBtn.title = "Toggle 1-finger Pan mode (2-finger drag pans & zooms anytime · Shift+Drag on desktop)";
 
   const cadViewButtonsEl = div("tv-cad-view-dock__buttons", [
     cadCamFrontBtn,
@@ -824,6 +837,7 @@ export function createTreatmentApp(
       }
       viewport.setLayerVisible(activeUpperId, state.upperVisible);
       viewport.setLayerVisible(activeLowerId, state.lowerVisible);
+      viewport.setHoverEnabled?.(state.toothInfoActive && !state.isPlaying);
       syncUI();
     } else {
       // Save progression arch visibility
@@ -833,6 +847,7 @@ export function createTreatmentApp(
       };
 
       isBlockoutStudioActive = true;
+      viewport.setHoverEnabled?.(false);
       const initialArch = state.upperVisible ? "upper" : "lower";
       const isInitialUpper = initialArch === "upper";
 
@@ -863,6 +878,7 @@ export function createTreatmentApp(
         manifest: state.manifest,
         initialArch,
         initialStageIndex: Math.max(0, state.currentIndex),
+        isAttachmentsVisible: () => state.attachmentsVisible,
         onExit: () => {
           toggleBlockoutStudio();
         },
@@ -872,7 +888,11 @@ export function createTreatmentApp(
         onStageChange: (idx) => {
           void navigate(idx).then(() => {
             syncCadTopBar(blockoutStudioInstance?.getArch() ?? "upper", idx);
-            blockoutStudioInstance?.reloadCurrentStage();
+            // If `loadAndDisplayStage` already applied synchronously in the fast cached path,
+            // this guarantees non-cached paths also sync once loaded.
+            if (blockoutStudioInstance?.getStageIndex() === idx) {
+              blockoutStudioInstance.applyCurrentStageBlockout();
+            }
           });
         },
         onArchChange: (arch) => {
@@ -972,7 +992,7 @@ export function createTreatmentApp(
     viewport.setPanMode?.(next);
     camPanBtn.classList.toggle("tv-cam-btn--active", next);
   }, "tv-cam-btn");
-  camPanBtn.title = "Toggle flat Pan/Move mode (or hold Shift + Drag anytime)";
+  camPanBtn.title = "Toggle 1-finger Pan mode (2-finger drag pans & zooms anytime · Shift+Drag on desktop)";
 
   const cameraDockEl = div("tv-camera-dock", [
     camFrontBtn,
@@ -1110,6 +1130,16 @@ export function createTreatmentApp(
   iprBtn.title = "Toggle planned Interproximal Reduction (IPR) values and contact callouts";
   iprBtn.setAttribute("aria-pressed", "false");
 
+  // Feature 12: Tooth Info hover tooltip toggle (default: off so hover labels never obscure teeth unless enabled)
+  const toothInfoBtn = makeBtn(
+    "Tooth Info",
+    () => toggleToothInfo(),
+    "tv-ba-btn tv-dock-tool-btn",
+  );
+  toothInfoBtn.title = "Toggle tooth number and movement hover labels while pointing over teeth";
+  toothInfoBtn.setAttribute("aria-pressed", "false");
+  toothInfoBtn.dataset.tool = "tooth-info";
+
   // ── Minimise / Expand Play Control Bar ────────────────────────────────────
   let isDockMinimized = false;
 
@@ -1204,6 +1234,7 @@ export function createTreatmentApp(
     overlayBtn,
     attachmentsBtn,
     iprBtn,
+    toothInfoBtn,
   ]);
 
   // Interactive scrubber dots container
@@ -1829,6 +1860,8 @@ export function createTreatmentApp(
     prioritizeStages(priorityIds);
 
     state.isPlaying = true;
+    viewport.setHoverEnabled?.(false);
+    toothTooltipEl.hidden = true;
     playBtn.textContent = "⏸ Pause";
     playBtn.classList.add("tv-btn--active");
     circularPlayBtn.textContent = "⏸";
@@ -1844,6 +1877,7 @@ export function createTreatmentApp(
 
   function stopPlay(): void {
     state.isPlaying = false;
+    viewport.setHoverEnabled?.(state.toothInfoActive && !isBlockoutStudioActive && !blockoutStudioInstance);
     if (playTimer !== null) {
       clearTimeout(playTimer);
       playTimer = null;
@@ -1961,6 +1995,12 @@ export function createTreatmentApp(
           lastValidLowerGeom = targetLower;
           viewport.setLayerGeometry(activeLowerId, targetLower);
           viewport.setLayerOpacity(activeLowerId, 1);
+        }
+
+        // Swap Blockout Studio wax layers synchronously in the EXACT SAME GPU frame as the jaw mesh
+        // so pressing Play never shows a 1-frame double-snap (teeth jumping before wax)!
+        if (blockoutStudioInstance && blockoutStudioInstance.getStageIndex() === displayProgressionIndex) {
+          blockoutStudioInstance.applyCurrentStageBlockout();
         }
 
         if (displayProgressionIndex === 0) {
@@ -2593,6 +2633,8 @@ export function createTreatmentApp(
       const counts = notes?.aligner_counts;
       const upperStages = counts?.upper ?? state.manifest.upperStagesCount;
       const lowerStages = counts?.lower ?? state.manifest.lowerStagesCount;
+      const tplCount = counts?.templates;
+      const tplSuffix = tplCount && tplCount > 0 ? ` + ${tplCount} ${tplCount === 1 ? "Template" : "Templates"}` : "";
       if (upperStages && lowerStages) {
         const isUnequal = upperStages !== lowerStages;
         chips.push(
@@ -2601,8 +2643,8 @@ export function createTreatmentApp(
             span(
               "tv-notes-guideline-val",
               isUnequal
-                ? `Upper: ${upperStages} · Lower: ${lowerStages} (${upperStages + lowerStages} Total)`
-                : `${upperStages} Each (${upperStages + lowerStages} Total)`,
+                ? `Upper: ${upperStages} · Lower: ${lowerStages} (${upperStages + lowerStages} Aligners${tplSuffix})`
+                : `${upperStages} Each (${upperStages + lowerStages} Aligners${tplSuffix})`,
             ),
           ]),
         );
@@ -2612,6 +2654,8 @@ export function createTreatmentApp(
       const counts = notes?.aligner_counts;
       const upperStages = counts?.upper ?? state.manifest.upperStagesCount;
       const lowerStages = counts?.lower ?? state.manifest.lowerStagesCount;
+      const tplCount = counts?.templates;
+      const tplSuffix = tplCount && tplCount > 0 ? ` + ${tplCount} ${tplCount === 1 ? "Template" : "Templates"}` : "";
       if (upperStages && lowerStages) {
         const isUnequal = upperStages !== lowerStages;
         notesDrawerGuidelinesEl.appendChild(
@@ -2621,8 +2665,8 @@ export function createTreatmentApp(
               span(
                 "tv-notes-guideline-val",
                 isUnequal
-                  ? `Upper: ${upperStages} · Lower: ${lowerStages} (${upperStages + lowerStages} Total)`
-                  : `${upperStages} Each (${upperStages + lowerStages} Total)`,
+                  ? `Upper: ${upperStages} · Lower: ${lowerStages} (${upperStages + lowerStages} Aligners${tplSuffix})`
+                  : `${upperStages} Each (${upperStages + lowerStages} Aligners${tplSuffix})`,
               ),
             ]),
           ]),
@@ -2879,6 +2923,41 @@ export function createTreatmentApp(
   // ── Feature 11: Interproximal Reduction (IPR) Toggle & Display ────────────
 
   let iprAnimFrameId: number | null = null;
+  let iprAdjustActive = false;
+  let activeAdjustIprId: string | null = null;
+  let iprPinsDirty = false;
+  let iprSaveStatus: "idle" | "saving" | "saved" | "error" = "idle";
+  let iprPointerDownPos: { x: number; y: number } | null = null;
+  const stageMeshContactsCache = new Map<string, DetectedContact[]>();
+
+  function getStageDetectedContacts(
+    stageId: string,
+    geom: BufferGeometry | undefined,
+    isUpper: boolean,
+  ): DetectedContact[] {
+    if (!geom) return [];
+    const cacheKey = `${stageId}:${isUpper ? "U" : "L"}`;
+    const cached = stageMeshContactsCache.get(cacheKey);
+    if (cached) return cached;
+    const detected = detectMeshContacts(geom, isUpper);
+    stageMeshContactsCache.set(cacheKey, detected);
+    return detected;
+  }
+
+  function setToothInfoActive(active: boolean): void {
+    state.toothInfoActive = active;
+    if (!active) {
+      toothTooltipEl.hidden = true;
+    }
+    viewport.setHoverEnabled?.(active && !state.isPlaying && !isBlockoutStudioActive && !blockoutStudioInstance);
+    toothInfoBtn.classList.toggle("tv-dock-tool-btn--active", active);
+    toothInfoBtn.classList.toggle("tv-ba-btn--active", active);
+    toothInfoBtn.setAttribute("aria-pressed", String(active));
+  }
+
+  function toggleToothInfo(): void {
+    setToothInfoActive(!state.toothInfoActive);
+  }
 
   function toggleIpr(): void {
     setIprActive(!state.iprActive);
@@ -2892,16 +2971,132 @@ export function createTreatmentApp(
     iprLegendEl.hidden = !active;
 
     if (active) {
+      if (active && !isDoctorIprAllowed) {
+        iprAdjustActive = false;
+      }
+      if (!active) {
+        iprAdjustActive = false;
+        canvas.style.cursor = "";
+      }
       refreshIprPanel();
       startIprLoop();
-      renderIprOverlay();
+      renderIprOverlay(true);
       if (!state.manifest.ipr || state.manifest.ipr.length === 0) {
         void checkFreshIpr();
       }
     } else {
+      iprAdjustActive = false;
+      canvas.style.cursor = "";
       stopIprLoop();
     }
   }
+
+  function setIprAdjustMode(enabled: boolean, preferredId?: string): void {
+    if (!isDoctorIprAllowed) {
+      iprAdjustActive = false;
+      canvas.style.cursor = "";
+      return;
+    }
+    iprAdjustActive = enabled;
+    toothTooltipEl.hidden = true;
+    const allIpr = state.manifest.ipr || [];
+    if (enabled) {
+      if (preferredId) {
+        activeAdjustIprId = preferredId;
+      } else if (!activeAdjustIprId || !allIpr.some((it) => it.id === activeAdjustIprId)) {
+        const curStageNum =
+          state.manifest.treatmentStages[state.currentIndex]?.stageNumber ??
+          state.currentIndex + 1;
+        const stageMatch = allIpr.find((it) => it.stage === curStageNum);
+        activeAdjustIprId = stageMatch?.id ?? allIpr[0]?.id ?? null;
+      }
+      canvas.style.cursor = "crosshair";
+    } else {
+      canvas.style.cursor = "";
+    }
+    refreshIprPanel();
+    renderIprOverlay(true);
+  }
+
+  async function saveAdjustedIprPins(): Promise<void> {
+    if (!isDoctorIprAllowed) return;
+    const caseId = state.manifest.caseId;
+    const allIpr = state.manifest.ipr || [];
+    if (!caseId) return;
+
+    iprSaveStatus = "saving";
+    refreshIprPanel();
+    try {
+      const res = await fetch(`/api/cases/${caseId}/ipr`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ipr: allIpr }),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      iprPinsDirty = false;
+      iprSaveStatus = "saved";
+      try {
+        localStorage.setItem(
+          "dental_viewer_sync",
+          JSON.stringify({
+            caseId,
+            type: "ipr",
+            count: allIpr.length,
+            timestamp: Date.now(),
+          }),
+        );
+      } catch {}
+    } catch {
+      iprSaveStatus = "error";
+    } finally {
+      refreshIprPanel();
+    }
+  }
+
+  const onCanvasIprPointerDown = (e: PointerEvent): void => {
+    if (!state.iprActive || !iprAdjustActive || !isDoctorIprAllowed || e.button !== 0) return;
+    iprPointerDownPos = { x: e.clientX, y: e.clientY };
+  };
+
+  const onCanvasIprPointerUp = (e: PointerEvent): void => {
+    if (!state.iprActive || !iprAdjustActive || !isDoctorIprAllowed || e.button !== 0) return;
+    const down = iprPointerDownPos;
+    iprPointerDownPos = null;
+    if (!down) return;
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 5) return;
+
+    const allIpr = state.manifest.ipr || [];
+    if (allIpr.length === 0) return;
+    const targetIdx = allIpr.findIndex((it) => it.id === activeAdjustIprId);
+    const activeIdx = targetIdx !== -1 ? targetIdx : 0;
+    const targetItem = allIpr[activeIdx];
+    if (!targetItem) return;
+
+    const isUpper = targetItem.arch === "upper" || targetItem.toothA < 30;
+    const layerId = isUpper ? activeUpperId : activeLowerId;
+    const hit = viewport.pickLayerPoint?.(e.clientX, e.clientY, layerId);
+    if (!hit) return;
+
+    const nextList = allIpr.map((entry, idx) =>
+      idx === activeIdx
+        ? {
+            ...entry,
+            customPosition: [hit.point.x, hit.point.y, hit.point.z] as const,
+          }
+        : entry,
+    );
+    (state.manifest as any).ipr = nextList;
+    activeAdjustIprId = targetItem.id;
+    iprPinsDirty = true;
+    iprSaveStatus = "idle";
+    refreshIprPanel();
+    renderIprOverlay(true);
+  };
+
+  canvas.addEventListener("pointerdown", onCanvasIprPointerDown);
+  canvas.addEventListener("pointerup", onCanvasIprPointerUp);
 
   async function checkFreshIpr(): Promise<void> {
     const caseId = state.manifest.caseId;
@@ -3014,39 +3209,162 @@ export function createTreatmentApp(
     const sorted = [...allIpr].sort((a, b) => a.stage - b.stage || a.toothA - b.toothA);
     for (const item of sorted) {
       const isCurrentStage = item.stage === currentStageNum;
+      const isAdjustTarget = iprAdjustActive && activeAdjustIprId === item.id;
+      const hasCustomPin = Boolean(item.customPosition && item.customPosition.length === 3);
+
       const tr = document.createElement("tr");
-      tr.className = `tv-ipr-row ${isCurrentStage ? "tv-ipr-row--current" : ""}`;
-      tr.title = `Click to navigate to Stage ${item.stage}`;
+      tr.className = `tv-ipr-row ${isCurrentStage ? "tv-ipr-row--current" : ""} ${isAdjustTarget ? "tv-ipr-row--adjusting" : ""}`;
+      tr.title = isDoctorIprAllowed && iprAdjustActive
+        ? `Click to select ${item.contact} pin, then click tooth gap in 3D`
+        : `Click to navigate to Stage ${item.stage}`;
       tr.addEventListener("click", () => {
+        if (isDoctorIprAllowed && iprAdjustActive) {
+          activeAdjustIprId = item.id;
+        }
         const stageIdx = state.manifest.treatmentStages.findIndex(
           (s) => (s.stageNumber ?? -1) === item.stage,
         );
         if (stageIdx !== -1) void navigate(stageIdx);
         else if (item.stage <= state.manifest.treatmentStages.length) void navigate(item.stage - 1);
+        if (isDoctorIprAllowed && iprAdjustActive) {
+          refreshIprPanel();
+          renderIprOverlay(true);
+        }
       });
 
       const tdStage = document.createElement("td");
       tdStage.className = "tv-ipr-td-stage";
-      tdStage.textContent = item.stage === 1 ? "Stage 1 (Initial)" : `Stage ${item.stage}`;
+      tdStage.textContent = item.stage === 1 ? "Stage 1" : `Stage ${item.stage}`;
 
       const tdContact = document.createElement("td");
       tdContact.className = "tv-ipr-td-contact";
       tdContact.textContent = `${item.arch === "upper" ? "Upper" : "Lower"} ${item.contact}`;
+      if (hasCustomPin) {
+        const pinTag = document.createElement("span");
+        pinTag.className = "tv-ipr-pin-tag";
+        pinTag.textContent = "Pinned";
+        tdContact.appendChild(pinTag);
+      }
 
       const tdAmount = document.createElement("td");
       tdAmount.className = "tv-ipr-td-amount";
       tdAmount.textContent = `${item.amountMm.toFixed(2)} mm`;
 
       tr.append(tdStage, tdContact, tdAmount);
+
+      if (isDoctorIprAllowed) {
+        const tdActions = document.createElement("td");
+        tdActions.className = "tv-ipr-td-actions";
+
+        const moveBtn = document.createElement("button");
+        moveBtn.type = "button";
+        moveBtn.className = `tv-ipr-row-btn ${isAdjustTarget ? "tv-ipr-row-btn--active" : ""}`;
+        moveBtn.title = "Place this IPR pin manually on the 3D model";
+        moveBtn.textContent = isAdjustTarget ? "Place" : "Move";
+        moveBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          setIprAdjustMode(!isAdjustTarget, item.id);
+          const stageIdx = state.manifest.treatmentStages.findIndex(
+            (s) => (s.stageNumber ?? -1) === item.stage,
+          );
+          if (stageIdx !== -1) void navigate(stageIdx);
+        });
+        tdActions.appendChild(moveBtn);
+
+        if (hasCustomPin) {
+          const resetBtn = document.createElement("button");
+          resetBtn.type = "button";
+          resetBtn.className = "tv-ipr-row-btn tv-ipr-row-btn--reset";
+          resetBtn.title = "Reset to automatic contact position";
+          resetBtn.textContent = "↺";
+          resetBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const updated = (state.manifest.ipr || []).map((entry) => {
+              if (entry.id !== item.id) return entry;
+              const { customPosition: _removed, ...rest } = entry as any;
+              return rest;
+            });
+            (state.manifest as any).ipr = updated;
+            iprPinsDirty = true;
+            iprSaveStatus = "idle";
+            refreshIprPanel();
+            renderIprOverlay(true);
+          });
+          tdActions.appendChild(resetBtn);
+        }
+
+        tr.appendChild(tdActions);
+      }
+
       tbody.appendChild(tr);
     }
     tableEl.appendChild(tbody);
     iprLegendBodyEl.appendChild(tableEl);
+
+    if (isDoctorIprAllowed) {
+      const activeEntry = allIpr.find((it) => it.id === activeAdjustIprId);
+      const doctorBar = div("tv-ipr-doctor-bar");
+
+      const adjustBtn = makeBtn(
+        iprAdjustActive ? "Done Placing" : "Adjust Pins (Doctor)",
+        () => setIprAdjustMode(!iprAdjustActive),
+        `tv-ipr-doc-btn ${iprAdjustActive ? "tv-ipr-doc-btn--active" : ""}`,
+      );
+      adjustBtn.title = "Manually click the 3D teeth to reposition where an IPR arrow points";
+
+      const saveBtn = makeBtn(
+        iprSaveStatus === "saving"
+          ? "Saving..."
+          : iprSaveStatus === "saved" && !iprPinsDirty
+          ? "Saved ✓"
+          : iprSaveStatus === "error"
+          ? "Retry Save"
+          : "Save Pins",
+        () => {
+          void saveAdjustedIprPins();
+        },
+        `tv-ipr-save-btn ${iprPinsDirty ? "tv-ipr-save-btn--dirty" : ""}`,
+      );
+      saveBtn.disabled = (!iprPinsDirty && iprSaveStatus !== "error") || iprSaveStatus === "saving";
+
+      doctorBar.append(adjustBtn, saveBtn);
+      iprLegendBodyEl.appendChild(doctorBar);
+
+      if (iprAdjustActive && activeEntry) {
+        iprLegendBodyEl.appendChild(
+          div("tv-ipr-adjust-hint", [
+            `Click on ${activeEntry.arch === "upper" ? "Upper" : "Lower"} tooth gap for ${activeEntry.contact} (${activeEntry.amountMm.toFixed(2)} mm)`,
+          ]),
+        );
+      }
+    }
   }
 
-  function renderIprOverlay(): void {
+  let lastIprRenderKey = "";
+
+  function renderIprOverlay(force = false): void {
+    if (!state.iprActive || !viewport.projectPoint) {
+      if (iprSvgOverlay.childNodes.length > 0) {
+        iprSvgOverlay.replaceChildren();
+      }
+      lastIprRenderKey = "";
+      return;
+    }
+
+    const cam = viewport.getThreeCamera?.();
+    const m = cam ? cam.matrixWorldInverse.elements : null;
+    const camKey = m
+      ? `${m[0]!.toFixed(4)},${m[1]!.toFixed(4)},${m[2]!.toFixed(4)},${m[4]!.toFixed(4)},${m[5]!.toFixed(4)},${m[6]!.toFixed(4)},${m[8]!.toFixed(4)},${m[9]!.toFixed(4)},${m[10]!.toFixed(4)},${m[12]!.toFixed(3)},${m[13]!.toFixed(3)},${m[14]!.toFixed(3)}`
+      : "";
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    const nextKey = `${state.currentIndex}|${state.upperVisible ? 1 : 0}${state.lowerVisible ? 1 : 0}|${width}x${height}|${camKey}`;
+    if (!force && nextKey === lastIprRenderKey) {
+      return;
+    }
+    lastIprRenderKey = nextKey;
+
     iprSvgOverlay.replaceChildren();
-    if (!state.iprActive || !viewport.projectPoint) return;
 
     const allIpr = state.manifest.ipr || [];
     if (allIpr.length === 0) return;
@@ -3060,9 +3378,12 @@ export function createTreatmentApp(
     const cachedGeoms = currentStage ? getCachedStageGeometries(currentStage.id) : null;
     const currentUpperCentroids = cachedGeoms?.upperCentroids || stage1UpperCentroids;
     const currentLowerCentroids = cachedGeoms?.lowerCentroids || stage1LowerCentroids;
+    const stageIdKey = currentStage?.id || `stage-${currentStageNum}`;
+    const upperArchGeom = cachedGeoms?.upper || viewport.getLayerGeometry?.(activeUpperId) || undefined;
+    const lowerArchGeom = cachedGeoms?.lower || viewport.getLayerGeometry?.(activeLowerId) || undefined;
+    let upperDetectedContacts: DetectedContact[] | null = null;
+    let lowerDetectedContacts: DetectedContact[] | null = null;
 
-    const width = canvas.clientWidth;
-    const height = canvas.clientHeight;
     iprSvgOverlay.setAttribute("viewBox", `0 0 ${width} ${height}`);
 
     // Reusable crisp SVG arrow marker
@@ -3087,11 +3408,17 @@ export function createTreatmentApp(
       if (isUpper && !state.upperVisible) continue;
       if (!isUpper && !state.lowerVisible) continue;
 
-      const pt = getContactPoint(
+      const archDetected = isUpper
+        ? (upperDetectedContacts ??= getStageDetectedContacts(stageIdKey, upperArchGeom, true))
+        : (lowerDetectedContacts ??= getStageDetectedContacts(stageIdKey, lowerArchGeom, false));
+
+      const pt = resolveIprContactAnchor(
         item.toothA,
         item.toothB,
+        archDetected,
         currentUpperCentroids || undefined,
         currentLowerCentroids || undefined,
+        item.customPosition,
       );
       if (!pt) continue;
 
@@ -3150,6 +3477,8 @@ export function createTreatmentApp(
       g.style.cursor = "pointer";
       g.style.pointerEvents = "auto";
 
+      const isSelectedAdjustPin = isDoctorIprAllowed && iprAdjustActive && activeAdjustIprId === item.id;
+
       const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
       rect.setAttribute("x", "-14");
       rect.setAttribute("y", "-14");
@@ -3157,9 +3486,9 @@ export function createTreatmentApp(
       rect.setAttribute("height", "28");
       rect.setAttribute("rx", "4.5");
       rect.setAttribute("transform", "rotate(45)");
-      rect.setAttribute("fill", "#2563eb");
-      rect.setAttribute("stroke", "#ffffff");
-      rect.setAttribute("stroke-width", "1.8");
+      rect.setAttribute("fill", isSelectedAdjustPin ? "#d97706" : "#2563eb");
+      rect.setAttribute("stroke", isSelectedAdjustPin ? "#fef08a" : "#ffffff");
+      rect.setAttribute("stroke-width", isSelectedAdjustPin ? "2.4" : "1.8");
       rect.setAttribute("filter", "drop-shadow(0 3px 6px rgba(0,0,0,0.55)) drop-shadow(0 1px 3px rgba(37,99,235,0.45))");
 
       const text = document.createElementNS("http://www.w3.org/2000/svg", "text");
@@ -3173,9 +3502,23 @@ export function createTreatmentApp(
       const valStr = (Number.isInteger(item.amountMm * 10) ? item.amountMm.toFixed(1) : item.amountMm.toFixed(2)).replace(/^0/, "");
       text.textContent = valStr;
 
-      g.append(rect, text);
+      const innerG = document.createElementNS("http://www.w3.org/2000/svg", "g");
+      innerG.setAttribute("class", "tv-ipr-badge__inner");
+      innerG.append(rect, text);
+      g.appendChild(innerG);
+
+      g.addEventListener("click", (ev) => {
+        if (isDoctorIprAllowed && iprAdjustActive) {
+          ev.stopPropagation();
+          setIprAdjustMode(true, item.id);
+        }
+      });
 
       g.addEventListener("mouseenter", () => {
+        if (iprAdjustActive || !state.toothInfoActive) {
+          toothTooltipEl.hidden = true;
+          return;
+        }
         tooltipBadgeEl.textContent = `IPR ${item.amountMm.toFixed(2)} mm`;
         tooltipNotationEl.textContent = `Stage ${item.stage}`;
         tooltipQuadrantEl.textContent = isUpper ? "Upper Arch (Maxilla)" : "Lower Arch (Mandible)";
@@ -3220,6 +3563,7 @@ export function createTreatmentApp(
   // ── Load a new Case Manifest ──────────────────────────────────────────────
 
   async function loadManifest(newManifest: CaseManifest): Promise<void> {
+    stageMeshContactsCache.clear();
     stopPlay();
     if (transitionAnimId !== null) {
       cancelAnimationFrame(transitionAnimId);
@@ -3398,7 +3742,7 @@ export function createTreatmentApp(
         "tv-stage-card--loading",
         !state.isPlaying && idx === pendingStageIndex && pendingStageIndex !== state.currentIndex,
       );
-      if (isActive && appEl.classList.contains("tv-app--sidebar-open") && typeof card.scrollIntoView === "function") {
+      if (!state.isPlaying && isActive && appEl.classList.contains("tv-app--sidebar-open") && typeof card.scrollIntoView === "function") {
         card.scrollIntoView({ block: "nearest", behavior: "smooth" });
       }
     });
@@ -3467,6 +3811,9 @@ export function createTreatmentApp(
     iprBtn.classList.toggle("tv-dock-tool-btn--active", state.iprActive);
     iprBtn.classList.toggle("tv-ba-btn--active", state.iprActive);
     iprBtn.setAttribute("aria-pressed", String(state.iprActive));
+    toothInfoBtn.classList.toggle("tv-dock-tool-btn--active", state.toothInfoActive);
+    toothInfoBtn.classList.toggle("tv-ba-btn--active", state.toothInfoActive);
+    toothInfoBtn.setAttribute("aria-pressed", String(state.toothInfoActive));
     notesHeaderBtn.classList.toggle("tv-btn--active", state.notesOpen);
 
     const hasNotes = Boolean(
@@ -3729,12 +4076,36 @@ export function createTreatmentApp(
       // 2. Mount stage 0 into viewport behind loading overlay
       await navigate(0);
 
-      // 3. Wait for all stages to be prewarmed into RAM / GPU cache
+      const isBlockoutMode =
+        options.initialMode === "blockout" ||
+        (typeof window !== "undefined" &&
+          new URLSearchParams(window.location.search).get("mode") === "blockout");
+
+      // 3. Wait for all 3D stage models to finish optimizing into RAM / GPU cache so Play never lags
       const safetyTimeout = isTestEnv ? 60 : 35000;
       await Promise.race([
         prewarmPromise,
         new Promise<void>((resolve) => setTimeout(resolve, safetyTimeout)),
       ]);
+
+      if (isBlockoutMode && !isTestEnv) {
+        if (!blockoutStudioInstance) {
+          toggleBlockoutStudio();
+        }
+        if (blockoutStudioInstance) {
+          // Powered by a parallel multi-core Web Worker pool (~3x faster, zero UI freeze)
+          // so every stage has its own per-stage digital wax ready before Play!
+          await blockoutStudioInstance.precomputeAllStages(
+            stages.length,
+            navigate,
+            (done, total) => {
+              const pct = Math.min(100, Math.round((done / total) * 100));
+              loadingTextEl.textContent = `Pre-computing blockout cache: ${done} of ${total} stages ready (${pct}%)`;
+              loadingBarFillEl.style.width = `${pct}%`;
+            },
+          );
+        }
+      }
 
       if (!isTestEnv) {
         updateOptimizationProgress(stages.length, stages.length);
@@ -3753,6 +4124,11 @@ export function createTreatmentApp(
           new URLSearchParams(window.location.search).get("mode") === "blockout");
       if (isBlockoutMode && !blockoutStudioInstance) {
         toggleBlockoutStudio();
+      } else if (effectiveInitialMode === "ipr-adjust" || effectiveInitialMode === "ipr") {
+        setIprActive(true);
+        if (effectiveInitialMode === "ipr-adjust" && isDoctorIprAllowed) {
+          setIprAdjustMode(true);
+        }
       }
     }
   }
@@ -3788,6 +4164,8 @@ export function createTreatmentApp(
       }
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("storage", onStorageSync);
+      canvas.removeEventListener("pointerdown", onCanvasIprPointerDown);
+      canvas.removeEventListener("pointerup", onCanvasIprPointerUp);
       if (blockoutStudioInstance) {
         blockoutStudioInstance.unmount();
         blockoutStudioInstance = null;
@@ -3812,6 +4190,8 @@ export function createTreatmentApp(
     setAttachmentsVisible,
     toggleIpr,
     setIprActive,
+    toggleToothInfo,
+    setToothInfoActive,
     toggleNotes: toggleNotesDrawer,
     setNotesOpen,
     toggleBlockoutStudio,

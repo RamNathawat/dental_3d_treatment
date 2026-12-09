@@ -416,3 +416,66 @@ export function getContactPoint(
   return null;
 }
 
+export interface IprContactAnchorCandidate {
+  readonly toothA: number;
+  readonly toothB: number;
+  readonly position: readonly [number, number, number];
+}
+
+/**
+ * Resolves the 3D anchor position for an IPR badge between `toothA` and `toothB`.
+ * 1. Exact symmetric FDI match from mesh-detected interproximal contact notches.
+ * 2. Nearest detected interproximal contact within 4.2 mm of the expected centroid
+ *    midpoint (handles crowded/rotated arches where estimated FDI labels shift).
+ * 3. Centroid midpoint fallback when an open space/diastema has no touching contact.
+ */
+export function resolveIprContactAnchor(
+  toothA: number,
+  toothB: number,
+  detectedContacts?: readonly IprContactAnchorCandidate[],
+  upperCentroids?: Record<number, [number, number, number]>,
+  lowerCentroids?: Record<number, [number, number, number]>,
+  customPosition?: readonly [number, number, number],
+): [number, number, number] | null {
+  if (
+    customPosition &&
+    customPosition.length === 3 &&
+    Number.isFinite(customPosition[0]) &&
+    Number.isFinite(customPosition[1]) &&
+    Number.isFinite(customPosition[2])
+  ) {
+    return [customPosition[0], customPosition[1], customPosition[2]];
+  }
+
+  if (detectedContacts && detectedContacts.length > 0) {
+    const exact = detectedContacts.find(
+      (c) =>
+        (c.toothA === toothA && c.toothB === toothB) ||
+        (c.toothA === toothB && c.toothB === toothA),
+    );
+    if (exact) {
+      return [exact.position[0], exact.position[1], exact.position[2]];
+    }
+  }
+
+  const centroidMid = getContactPoint(toothA, toothB, upperCentroids, lowerCentroids);
+  if (centroidMid && detectedContacts && detectedContacts.length > 0) {
+    let best: IprContactAnchorCandidate | null = null;
+    let bestDistSq = 4.2 * 4.2;
+    for (const c of detectedContacts) {
+      const dx = c.position[0] - centroidMid[0];
+      const dz = c.position[2] - centroidMid[2];
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        best = c;
+      }
+    }
+    if (best) {
+      return [best.position[0], best.position[1], best.position[2]];
+    }
+  }
+
+  return centroidMid;
+}
+
