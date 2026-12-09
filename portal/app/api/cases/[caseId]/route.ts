@@ -180,3 +180,92 @@ export async function POST(
   return PATCH(req, props);
 }
 
+export async function DELETE(
+  _req: Request,
+  props: { params: Promise<{ caseId: string }> }
+) {
+  try {
+    const params = await props.params;
+    const { caseId } = params;
+    if (!caseId) {
+      return NextResponse.json({ error: "Missing caseId parameter." }, { status: 400 });
+    }
+
+    const supabase = await createServerClient();
+    const {
+      data: { user },
+      error: authErr,
+    } = await supabase.auth.getUser();
+    if (authErr || !user) {
+      return NextResponse.json({ error: "Unauthorized. Please sign in." }, { status: 401 });
+    }
+
+    const adminClient = createAdminClient();
+    const dbClient = adminClient || supabase;
+
+    // Verify ownership before deleting DB row or storage files
+    const { data: existing } = await dbClient
+      .from("cases")
+      .select("id, dentist_id")
+      .eq("id", caseId)
+      .maybeSingle();
+
+    if (existing && existing.dentist_id && existing.dentist_id !== user.id) {
+      return NextResponse.json({ error: "Forbidden." }, { status: 403 });
+    }
+
+    // 1. Delete database row
+    const { error: dbErr } = await dbClient.from("cases").delete().eq("id", caseId);
+    if (dbErr) {
+      return NextResponse.json({ error: dbErr.message }, { status: 500 });
+    }
+
+    // 2. Purge all associated 3D model files from Supabase Storage so deleted cases never leave orphan GBs
+    let deletedFiles = 0;
+    try {
+      const storageClient = adminClient || supabase;
+      const listAndCollect = async (prefix: string): Promise<string[]> => {
+        const collected: string[] = [];
+        let offset = 0;
+        const limit = 1000;
+        while (true) {
+          const { data, error } = await storageClient.storage
+            .from("treatment-models")
+            .list(prefix, { limit, offset });
+          if (error || !data || data.length === 0) break;
+          for (const item of data) {
+            const fullPath = `${prefix}/${item.name}`;
+            if (item.id === null) {
+              collected.push(...(await listAndCollect(fullPath)));
+            } else {
+              collected.push(fullPath);
+            }
+          }
+          if (data.length < limit) break;
+          offset += limit;
+        }
+        return collected;
+      };
+
+      const filePaths = await listAndCollect(caseId);
+      for (let i = 0; i < filePaths.length; i += 50) {
+        const batch = filePaths.slice(i, i + 50);
+        const { error: rmErr } = await storageClient.storage
+          .from("treatment-models")
+          .remove(batch);
+        if (!rmErr) deletedFiles += batch.length;
+      }
+    } catch (storageErr) {
+      console.warn("Storage cleanup warning while deleting case:", storageErr);
+    }
+
+    return NextResponse.json({ ok: true, deletedFiles });
+  } catch (err: any) {
+    console.error("Error in case delete API route:", err);
+    return NextResponse.json(
+      { error: err?.message || "Internal server error." },
+      { status: 500 }
+    );
+  }
+}
+

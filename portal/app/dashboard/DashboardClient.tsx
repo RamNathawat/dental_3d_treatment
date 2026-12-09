@@ -369,16 +369,22 @@ export default function DashboardClient({
   }
 
   async function handleDeleteCase(caseId: string, patientName: string) {
-    if (!confirm(`Are you sure you want to delete case "${patientName}"? This action cannot be undone.`)) {
+    if (!confirm(`Are you sure you want to delete case "${patientName}"? This will also remove its 3D model files and cannot be undone.`)) {
       return;
     }
 
-    const { error } = await supabase.from("cases").delete().eq("id", caseId);
-    if (error) {
-      alert("Failed to delete case: " + error.message);
-    } else {
+    try {
+      const res = await fetch(`/api/cases/${encodeURIComponent(caseId)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
       setCases((prev) => prev.filter((c) => c.id !== caseId));
-      showToast(`Case "${patientName}" removed.`);
+      showToast(`Case "${patientName}" and its 3D files removed.`);
+    } catch (err: any) {
+      alert("Failed to delete case: " + (err?.message || "Unknown error"));
     }
   }
 
