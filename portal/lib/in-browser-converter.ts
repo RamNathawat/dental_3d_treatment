@@ -64,13 +64,30 @@ interface EdgeEntry {
 export function parseIndexedObj(text: string): THREE.BufferGeometry {
   const lines = text.split("\n");
   const positions: number[] = [];
+  const colors: number[] = [];
   const indices: number[] = [];
+  let hasVertexColor = false;
+  let maxColorVal = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.trim();
     if (line.startsWith("v ")) {
       const parts = line.split(/\s+/);
       positions.push(parseFloat(parts[1]!), parseFloat(parts[2]!), parseFloat(parts[3]!));
+      if (parts.length >= 7) {
+        const r = parseFloat(parts[4]!);
+        const g = parseFloat(parts[5]!);
+        const b = parseFloat(parts[6]!);
+        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+          hasVertexColor = true;
+          if (r > maxColorVal) maxColorVal = r;
+          if (g > maxColorVal) maxColorVal = g;
+          if (b > maxColorVal) maxColorVal = b;
+          colors.push(r, g, b);
+          continue;
+        }
+      }
+      colors.push(0.82, 0.76, 0.68);
     } else if (line.startsWith("f ")) {
       const parts = line.split(/\s+/);
       if (parts.length < 4) continue;
@@ -88,6 +105,12 @@ export function parseIndexedObj(text: string): THREE.BufferGeometry {
 
   const geom = new THREE.BufferGeometry();
   geom.setAttribute("position", new THREE.BufferAttribute(new Float32Array(positions), 3));
+  if (hasVertexColor && colors.length === positions.length) {
+    if (maxColorVal > 1.05) {
+      for (let i = 0; i < colors.length; i++) colors[i] = colors[i]! / 255;
+    }
+    geom.setAttribute("color", new THREE.BufferAttribute(new Float32Array(colors), 3));
+  }
   geom.setIndex(
     new THREE.BufferAttribute(
       positions.length / 3 < 65535 ? new Uint16Array(indices) : new Uint32Array(indices),
@@ -1723,9 +1746,57 @@ export async function processDentalZipInBrowser(
 
         // 4. Process Solid / Combined Model if unsegmented
         if (stageData.combined && !stageData.gum && stageData.teeth.length === 0) {
-          let geom = parseMeshBuffer(stageData.combined, "model.stl");
+          const isStl = isStlBuffer(stageData.combined);
+          let geom = parseMeshBuffer(stageData.combined, isStl ? "model.stl" : "model.obj");
+
+          // Convert Z-up CAD exports (y span >> z height) to Three.js Y-up before capping & coloring
+          geom.computeBoundingBox();
+          const bb = geom.boundingBox;
+          if (bb && (bb.max.y - bb.min.y) > (bb.max.z - bb.min.z) * 1.5 && (bb.max.z - bb.min.z) < 28) {
+            geom.rotateX(-Math.PI / 2);
+            geom.computeVertexNormals();
+          }
+
+          // Check whether native OBJ vertex colors already cleanly separate gingiva & enamel
+          let hasNativeAnatomicalColors = false;
+          const colorAttr = geom.getAttribute("color");
+          const posAttr = geom.getAttribute("position");
+          if (colorAttr && posAttr && colorAttr.count > 0) {
+            let gumCount = 0;
+            let toothCount = 0;
+            let gumY = 0;
+            let toothY = 0;
+            const stride = Math.max(1, Math.floor(colorAttr.count / 5000));
+            for (let ci = 0; ci < colorAttr.count; ci += stride) {
+              const r = colorAttr.getX(ci);
+              const g = colorAttr.getY(ci);
+              const b = colorAttr.getZ(ci);
+              const isGum = (r > 0.35 && r - g > 0.08) || (r > 0.40 && g < 0.35 && b < 0.35);
+              if (isGum) {
+                gumCount++;
+                gumY += posAttr.getY(ci);
+              } else {
+                toothCount++;
+                toothY += posAttr.getY(ci);
+              }
+            }
+            const totalSampled = gumCount + toothCount;
+            if (totalSampled > 0 && gumCount > totalSampled * 0.03 && toothCount > totalSampled * 0.03) {
+              hasNativeAnatomicalColors = true;
+              const isUpperArch = arch === "Upper";
+              const teethAboveGum = toothY / toothCount > gumY / gumCount;
+              // If Z-up rotation put teeth upside-down vs arch polarity, rotate 180 deg around X
+              if ((isUpperArch && teethAboveGum) || (!isUpperArch && !teethAboveGum)) {
+                geom.rotateX(Math.PI);
+                geom.computeVertexNormals();
+              }
+            }
+          }
+
           geom = capPlanarOpenings(geom, arch === "Upper");
-          computeAnatomicalColors(geom, { isUpper: arch === "Upper" });
+          if (!hasNativeAnatomicalColors) {
+            computeAnatomicalColors(geom, { isUpper: arch === "Upper" });
+          }
           quantizeColorAttribute(geom);
           solidGeom = geom;
           jawGeoms.push(geom);

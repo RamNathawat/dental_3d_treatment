@@ -14,6 +14,8 @@ export interface InsertionAxis {
   tiltX: number;
   /** Manual tilt adjustment in degrees along Y/Z (buccal-lingual) */
   tiltY: number;
+  /** When true (default), auto-adapts pull-off angle per treatment stage; set false when user locks manual tilt. */
+  autoOptimize?: boolean;
 }
 
 /** Result of automated surveying and undercut depth analysis. */
@@ -196,7 +198,7 @@ export const DEFAULT_BLOCKOUT_PROTOCOL: BlockoutProtocol = {
   singleGapFocusKey: "all",
   gingival: { enabled: false, reliefMm: 0.3, excludeEdentulous: true },
   undercut: {
-    enabled: false,
+    enabled: true,
     maxDepthMm: 0.25,
     draftAngleDeg: 2.0,
     perTooth: {},
@@ -262,4 +264,10 @@ export interface StageBlockoutResult {
   lastUpdated: number;
   /** Real-time 3D model vs wax fitting verification summary. */
   fittingSummary?: ModelFittingSummary;
+  /** Auto-adapted pull-off axis computed for transitional stages (stage > 1). */
+  readonly adaptedAxis?: {
+    readonly tiltXDeg: number;
+    readonly tiltYDeg: number;
+    readonly reductionPercent: number;
+  };
 }

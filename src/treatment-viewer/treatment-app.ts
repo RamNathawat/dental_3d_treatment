@@ -4081,12 +4081,16 @@ export function createTreatmentApp(
         (typeof window !== "undefined" &&
           new URLSearchParams(window.location.search).get("mode") === "blockout");
 
-      // 3. Wait for all 3D stage models to finish optimizing into RAM / GPU cache so Play never lags
-      const safetyTimeout = isTestEnv ? 60 : 35000;
-      await Promise.race([
-        prewarmPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, safetyTimeout)),
-      ]);
+      // 3. Wait for all 3D stage models to finish optimizing into RAM / GPU cache so Play never lags.
+      //    In Blockout Studio mode, Stage 0 is already mounted — skip the 35s blocking wait so
+      //    even 100MB+ 23-stage cases open in seconds while remaining stages decode in the background!
+      if (!isBlockoutMode) {
+        const safetyTimeout = isTestEnv ? 60 : 35000;
+        await Promise.race([
+          prewarmPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, safetyTimeout)),
+        ]);
+      }
 
       if (isBlockoutMode && !isTestEnv) {
         if (!blockoutStudioInstance) {

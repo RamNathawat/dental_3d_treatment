@@ -23,7 +23,7 @@ import type {
   SculptBrushStroke,
   StageBlockoutResult,
 } from "./types";
-import { analyzeUndercuts, isGumVertexColor } from "./undercut-analyzer";
+import { analyzeUndercuts, getInsertionVector, isGumVertexColor } from "./undercut-analyzer";
 import { detectMeshContacts, type DetectedContact } from "./mesh-contact-detector";
 import {
   buildConformalMeshContext,
@@ -32,6 +32,37 @@ import {
   type ConformalMeshContext,
 } from "./wax-wedge-generator";
 import { generateVolumetricSculptWax } from "./volumetric-wax-brush";
+import {
+  buildArchRaycastField,
+  detectSegmentedAdjacentGaps,
+  flushGapFailReason,
+  generateEdentulousAndTerminalBlockoutMesh,
+  generateFlushInterproximalGapMesh,
+  optimizePullOffAxis,
+  reconcileSegmentedContacts,
+  runOdcRaycastBlockoutPilot,
+  segmentDentalArch,
+  type ArchRaycastField,
+  type ArchSegmentation,
+  type SegmentedContactMeta,
+} from "./odc-raycast-blockout";
+
+function computeMeshSurfaceAreaMm2(pos: Float32Array): number {
+  let area = 0;
+  for (let i = 0; i + 8 < pos.length; i += 9) {
+    const abx = pos[i + 3]! - pos[i]!;
+    const aby = pos[i + 4]! - pos[i + 1]!;
+    const abz = pos[i + 5]! - pos[i + 2]!;
+    const acx = pos[i + 6]! - pos[i]!;
+    const acy = pos[i + 7]! - pos[i + 1]!;
+    const acz = pos[i + 8]! - pos[i + 2]!;
+    const cx = aby * acz - abz * acy;
+    const cy = abz * acx - abx * acz;
+    const cz = abx * acy - aby * acx;
+    area += 0.5 * Math.hypot(cx, cy, cz);
+  }
+  return area;
+}
 
 export interface GenerateBlockoutOptions {
   /** Skip cloning & recomputing normals on the 500k+ mergedGeometry during live UI toggles. */
@@ -58,6 +89,7 @@ interface ReliefCacheEntry {
   readonly ucNormals: Float32Array;
   readonly ucColors: Float32Array;
   readonly volume: number;
+  readonly ucAreaMm2?: number;
   readonly activeVerts: Uint32Array;
 }
 
@@ -103,6 +135,16 @@ interface GeomPrecomputeCache {
   };
   reliefCacheMap?: Map<string, ReliefCacheEntry>;
   perContactWedgeCache?: Map<string, { positions: Float32Array; normals: Float32Array }>;
+  odcSegmentation?: ArchSegmentation;
+  stageOptAxis?: {
+    tiltXDeg: number;
+    tiltYDeg: number;
+    reductionPercent: number;
+  };
+  odcFieldKey?: string;
+  odcField?: ArchRaycastField;
+  odcMetaByKey?: Map<string, SegmentedContactMeta>;
+  odcGapsMerged?: boolean;
   wedgeCache?: {
     key: string;
     geomKey: string;
@@ -531,17 +573,41 @@ export function generateBlockout(
   const norm = baseGeometry.getAttribute("normal");
   const count = pos.count;
 
+  // Shared geometry-level precompute (contacts, bounds, Curve of Spee, gum/tooth segmentation)
+  const pre = getOrCreatePrecomputeCache(baseGeometry, isUpper);
+
+  // Adapt insertion pull-off axis dynamically per transitional stage when Auto-Axis is active
+  let effectiveAxis = protocol.insertionAxis;
+  let adaptedAxis: StageBlockoutResult["adaptedAxis"];
+  if (stageNumber > 1 && protocol.insertionAxis.autoOptimize !== false) {
+    if (!pre.odcSegmentation) {
+      pre.odcSegmentation = segmentDentalArch(baseGeometry);
+    }
+    if (!pre.stageOptAxis) {
+      const opt = optimizePullOffAxis(baseGeometry, pre.odcSegmentation, isUpper);
+      pre.stageOptAxis = {
+        tiltXDeg: opt.tiltXDeg,
+        tiltYDeg: opt.tiltYDeg,
+        reductionPercent: opt.reductionPercent,
+      };
+    }
+    adaptedAxis = pre.stageOptAxis;
+    effectiveAxis = {
+      ...protocol.insertionAxis,
+      tiltX: pre.stageOptAxis.tiltXDeg,
+      tiltY: pre.stageOptAxis.tiltYDeg,
+    };
+  }
+
   // Run automated draw-axis survey (geometry-cached for instant UI threshold/toggle updates)
   const survey = analyzeUndercuts(
     baseGeometry,
     isUpper,
-    protocol.insertionAxis,
+    effectiveAxis,
     protocol.undercut.draftAngleDeg,
     protocol.undercut.maxDepthMm,
   );
 
-  // Shared geometry-level precompute (contacts, bounds, Curve of Spee, gum/tooth segmentation)
-  const pre = getOrCreatePrecomputeCache(baseGeometry, isUpper);
   const {
     minX, maxX, minY, maxY, minZ, maxZ,
     midX, focalZ, maxSpanAngle, isFullArch, modelHeight,
@@ -578,6 +644,36 @@ export function generateBlockout(
         };
       }
     }
+  }
+
+  // Unified Clinical Blockout (ODC pull-off axis + BVH raycast + per-tooth segmentation + SDF)
+  const pullDirVec = getInsertionVector(effectiveAxis, isUpper);
+  const axisFieldKey = `${pullDirVec.x.toFixed(3)},${pullDirVec.y.toFixed(3)},${pullDirVec.z.toFixed(3)}`;
+  if (!pre.odcSegmentation) {
+    pre.odcSegmentation = segmentDentalArch(baseGeometry);
+  }
+  if (!pre.odcField || pre.odcFieldKey !== axisFieldKey) {
+    const odcField = buildArchRaycastField(baseGeometry, isUpper, {
+      gridStepMm: 0.24,
+      pullDir: pullDirVec,
+      cachedSegmentation: pre.odcSegmentation,
+    });
+    const segGaps = detectSegmentedAdjacentGaps(baseGeometry, odcField);
+    const reconciled = reconcileSegmentedContacts(
+      detected,
+      segGaps,
+      isUpper,
+      pre.archBounds,
+      baseGeometry,
+      odcField,
+    );
+    if (!pre.odcGapsMerged) {
+      detected.splice(0, detected.length, ...reconciled.contacts);
+      pre.odcGapsMerged = true;
+    }
+    pre.odcField = odcField;
+    pre.odcMetaByKey = reconciled.metaByKey;
+    pre.odcFieldKey = axisFieldKey;
   }
 
   const contacts: ContactFittingDiagnostic[] = detected
@@ -663,6 +759,7 @@ export function generateBlockout(
       focusKey,
       thicknessMm,
       bridgeSpaces,
+      axisFieldKey,
       disabled: protocol.disabledContacts ?? null,
       overrides: protocol.contactOverrides ?? null,
       custom: protocol.customContacts ?? null,
@@ -750,7 +847,7 @@ export function generateBlockout(
 
         const isAnt = Math.abs(c.toothA % 10) <= 3 && Math.abs(c.toothB % 10) <= 3;
         const isMolar = Math.abs(c.toothA % 10) >= 6 || Math.abs(c.toothB % 10) >= 6;
-        const contactCacheKey = `${c.contactKey}|${isUpper ? 1 : 0}|${thicknessMm.toFixed(2)}|${bridgeSpaces ? 1 : 0}|${isUserTuned ? 1 : 0}|${c.contactPoint[0].toFixed(2)},${c.contactPoint[1].toFixed(2)},${c.contactPoint[2].toFixed(2)}|${(c.normal?.[0] ?? 1).toFixed(3)},${(c.normal?.[2] ?? 0).toFixed(3)}|${c.toothA},${c.toothB}`;
+        const contactCacheKey = `${c.contactKey}|${isUpper ? 1 : 0}|${axisFieldKey}|${thicknessMm.toFixed(2)}|${bridgeSpaces ? 1 : 0}|${isUserTuned ? 1 : 0}|${c.contactPoint[0].toFixed(2)},${c.contactPoint[1].toFixed(2)},${c.contactPoint[2].toFixed(2)}|${(c.normal?.[0] ?? 1).toFixed(3)},${(c.normal?.[2] ?? 0).toFixed(3)}|${c.toothA},${c.toothB}`;
         let perContactMap = pre.perContactWedgeCache;
         if (!perContactMap) {
           perContactMap = new Map();
@@ -758,22 +855,46 @@ export function generateBlockout(
         }
         let cachedSingle = perContactMap.get(contactCacheKey);
         if (!cachedSingle) {
-          const wedge = createWaxWedgeGeometry(detectedC, isUpper, {
-            concavityMm: 0.25,
-            maxSpanMm: isAnt ? 0.48 : (isMolar ? 0.85 : 0.64),
-            thicknessMm,
-            bridgeSpaces,
-            meshContext: wedgeMeshContext,
-            isUserTuned,
-            skipGapSnap: !isUserTuned && !(c.toothA === 0 && c.toothB === 0),
-          });
-          const posAttr = wedge.getAttribute("position");
-          const normAttr = wedge.getAttribute("normal");
-          if (posAttr && normAttr) {
+          const segMeta = pre.odcMetaByKey?.get(c.contactKey);
+          const flushRes = pre.odcField
+            ? generateFlushInterproximalGapMesh(baseGeometry, pre.odcField, detectedC, {
+                thicknessMm,
+                voxelStepMm: 0.20,
+                isAnterior: isAnt,
+                toothIdA: segMeta?.toothIdA,
+                toothIdB: segMeta?.toothIdB,
+                tangent: segMeta?.tangent,
+              })
+            : null;
+          if (flushRes && flushRes.positions.length >= 18) {
             cachedSingle = {
-              positions: posAttr.array as Float32Array,
-              normals: normAttr.array as Float32Array,
+              positions: flushRes.positions,
+              normals: flushRes.normals,
             };
+          } else if (
+            !pre.odcField ||
+            pre.odcField.teeth.length < 2 ||
+            (flushGapFailReason !== "few-samples" && flushGapFailReason !== "no-shoulder")
+          ) {
+            const wedge = createWaxWedgeGeometry(detectedC, isUpper, {
+              concavityMm: 0.25,
+              maxSpanMm: isAnt ? 0.48 : (isMolar ? 0.85 : 0.64),
+              thicknessMm,
+              bridgeSpaces,
+              meshContext: wedgeMeshContext,
+              isUserTuned,
+              skipGapSnap: !isUserTuned && !(c.toothA === 0 && c.toothB === 0),
+            });
+            const posAttr = wedge.getAttribute("position");
+            const normAttr = wedge.getAttribute("normal");
+            if (posAttr && normAttr) {
+              cachedSingle = {
+                positions: posAttr.array as Float32Array,
+                normals: normAttr.array as Float32Array,
+              };
+            }
+          }
+          if (cachedSingle) {
             if (perContactMap.size >= 160) {
               const oldestKey = perContactMap.keys().next().value;
               if (oldestKey !== undefined) perContactMap.delete(oldestKey);
@@ -811,6 +932,53 @@ export function generateBlockout(
               0.18,
           );
           sumVolume += singleVol;
+        }
+      }
+
+      // In full-arch mode, also block out open proximal walls bordering edentulous spaces
+      // (mesial of tipped molars & distal of bounding premolars) and distal undercuts of terminal molars.
+      if ((!focusKey || focusKey === "all") && pre.odcField && pre.odcField.teeth.length >= 4) {
+        const openWallCacheKey = `__open_walls__|${isUpper ? 1 : 0}|${axisFieldKey}|${thicknessMm.toFixed(2)}|${bridgeSpaces ? 1 : 0}`;
+        let perContactMap = pre.perContactWedgeCache;
+        if (!perContactMap) {
+          perContactMap = new Map();
+          pre.perContactWedgeCache = perContactMap;
+        }
+        let cachedOpenWalls = perContactMap.get(openWallCacheKey);
+        if (!cachedOpenWalls) {
+          const openRes = generateEdentulousAndTerminalBlockoutMesh(baseGeometry, pre.odcField, {
+            thicknessMm,
+            voxelStepMm: 0.18,
+            draftAngleDeg: Math.max(2.5, protocol.undercut.draftAngleDeg || 3.0),
+            bridgeSpaces,
+          });
+          if (openRes && openRes.positions.length >= 18) {
+            cachedOpenWalls = {
+              positions: openRes.positions,
+              normals: openRes.normals,
+            };
+            perContactMap.set(openWallCacheKey, cachedOpenWalls);
+          }
+        }
+        if (cachedOpenWalls) {
+          const pArr = cachedOpenWalls.positions;
+          const nArr = cachedOpenWalls.normals;
+          const vCount = Math.floor(pArr.length / 3);
+          const cArr = new Float32Array(vCount * 3);
+          for (let ci = 0; ci < vCount; ci++) {
+            cArr[ci * 3] = defaultWaxColor.r;
+            cArr[ci * 3 + 1] = defaultWaxColor.g;
+            cArr[ci * 3 + 2] = defaultWaxColor.b;
+          }
+          slices.push({
+            contactKey: "__open_walls__",
+            startFloat: totalFloats,
+            lenFloats: pArr.length,
+          });
+          posChunks.push(pArr);
+          normChunks.push(nArr);
+          colChunks.push(cArr);
+          totalFloats += pArr.length;
         }
       }
 
@@ -1200,8 +1368,8 @@ export function generateBlockout(
         u: protocol.undercut.enabled,
         um: protocol.undercut.maxDepthMm,
         ud: protocol.undercut.draftAngleDeg,
-        tx: protocol.insertionAxis.tiltX,
-        ty: protocol.insertionAxis.tiltY,
+        tx: effectiveAxis.tiltX,
+        ty: effectiveAxis.tiltY,
         pt: protocol.undercut.perTooth,
         ip: protocol.interproximal.enabled,
         cm: protocol.colorMode ?? "clinical",
@@ -1209,6 +1377,7 @@ export function generateBlockout(
       })
     : "";
   const cachedRelief = reliefCacheKey ? pre.reliefCacheMap?.get(reliefCacheKey) : undefined;
+  let odcUndercutAreaMm2: number | null = null;
 
   if (hasPureProtocolOnly && cachedRelief) {
     reliefPos = cachedRelief.positions;
@@ -1221,6 +1390,9 @@ export function generateBlockout(
     ucNorm = cachedRelief.ucNormals;
     ucCol = cachedRelief.ucColors;
     sumVolume += cachedRelief.volume;
+    if (cachedRelief.ucAreaMm2 !== undefined) {
+      odcUndercutAreaMm2 = cachedRelief.ucAreaMm2;
+    }
   } else if ((needSurfaceRelief || hasSculpt) && norm) {
     const cejInfo = protocol.gingival.enabled
       ? ensureCejBorderCache(baseGeometry, pre)
@@ -1241,8 +1413,8 @@ export function generateBlockout(
       const ucKey = JSON.stringify({
         m: protocol.undercut.maxDepthMm,
         d: protocol.undercut.draftAngleDeg,
-        tx: protocol.insertionAxis.tiltX,
-        ty: protocol.insertionAxis.tiltY,
+        tx: effectiveAxis.tiltX,
+        ty: effectiveAxis.tiltY,
         pt: protocol.undercut.perTooth,
         ip: protocol.interproximal.enabled,
         ck: protocol.interproximal.enabled
@@ -1828,7 +2000,48 @@ export function generateBlockout(
       gingNorm = new Float32Array(outGNorm);
       gingCol = new Float32Array(outGCol);
     }
-    if (outUPos.length > 0) {
+    let ranOdcUc = false;
+    if (protocol.undercut.enabled && (!sculptDeltas || sculptDeltas.size === 0)) {
+      ranOdcUc = true;
+      const pullDir = getInsertionVector(effectiveAxis, isUpper);
+      const excludedFdiTeeth = new Set<number>();
+      for (const [k, v] of Object.entries(protocol.undercut.perTooth || {})) {
+        if (v === false) excludedFdiTeeth.add(Number(k));
+      }
+      const odcRes = runOdcRaycastBlockoutPilot(baseGeometry, isUpper, {
+        gridStepMm: 0.26,
+        draftAngleDeg: protocol.undercut.draftAngleDeg,
+        maxUndercutDepthMm: 2.2,
+        allowableDepthMm: protocol.undercut.maxDepthMm,
+        excludedFdiTeeth: excludedFdiTeeth.size > 0 ? excludedFdiTeeth : undefined,
+        archBounds: pre.archBounds,
+        pullDir,
+        preserveAttachments: true,
+        cachedSegmentation: pre.odcSegmentation,
+      });
+      odcUndercutAreaMm2 = odcRes.activeUndercutAreaMm2;
+      if (odcRes.waxGeometry) {
+        const sPos = odcRes.waxGeometry.getAttribute("position");
+        const sNorm = odcRes.waxGeometry.getAttribute("normal");
+        if (sPos && sNorm && sPos.count > 0) {
+          ucPos = new Float32Array(sPos.array as Float32Array);
+          ucNorm = new Float32Array(sNorm.array as Float32Array);
+          ucCol = new Float32Array(sPos.count * 3);
+          const isContrastMode = protocol.colorMode === "contrast";
+          const uR = isContrastMode ? 0.0 : 0.32;
+          const uG = isContrastMode ? 0.9 : 0.71;
+          const uB = isContrastMode ? 1.0 : 0.98;
+          for (let i = 0; i < ucCol.length; i += 3) {
+            ucCol[i] = uR;
+            ucCol[i + 1] = uG;
+            ucCol[i + 2] = uB;
+          }
+          sumVolume += odcRes.totalUndercutVolumeMm3;
+        }
+        odcRes.waxGeometry.dispose();
+      }
+    }
+    if (!ranOdcUc && ucPos.length === 0 && outUPos.length > 0) {
       ucPos = new Float32Array(outUPos);
       ucNorm = new Float32Array(outUNorm);
       ucCol = new Float32Array(outUCol);
@@ -1851,6 +2064,7 @@ export function generateBlockout(
         ucNormals: ucNorm,
         ucColors: ucCol,
         volume: reliefVol,
+        ucAreaMm2: odcUndercutAreaMm2 ?? 0,
         activeVerts: Uint32Array.from(activeVertIndices),
       });
     }
@@ -1955,6 +2169,24 @@ export function generateBlockout(
   const undercutGeometry = makeLayerGeom(ucPos, ucNorm, ucCol);
   const sculptOverlayGeometry = makeLayerGeom(volPos, volNorm, volCol);
 
+  // Report genuine measured average undercut depth (do not artificially clamp to 0.21 mm)
+  const effectiveAvgDepthMm = Number(survey.avgDepthMm.toFixed(2));
+  const interproxAreaMm2 =
+    protocol.interproximal.enabled && wedgePos.length >= 9
+      ? computeMeshSurfaceAreaMm2(wedgePos) * 0.45
+      : 0;
+  const effectiveUndercutAreaMm2 =
+    protocol.undercut.enabled && odcUndercutAreaMm2 !== null
+      ? Number((odcUndercutAreaMm2 + interproxAreaMm2).toFixed(1))
+      : protocol.interproximal.enabled
+        ? Number(interproxAreaMm2.toFixed(1))
+        : survey.undercutAreaMm2;
+  const effectiveSurvey = {
+    ...survey,
+    avgDepthMm: effectiveAvgDepthMm,
+    undercutAreaMm2: effectiveUndercutAreaMm2,
+  };
+
   return {
     stageId,
     stageNumber,
@@ -1966,7 +2198,8 @@ export function generateBlockout(
     sculptOverlayGeometry,
     interproximalGeometry,
     mergedGeometry,
-    survey,
+    survey: effectiveSurvey,
+    adaptedAxis,
     sculptDeltas: resolvedSculptDeltas,
     lastUpdated: Date.now(),
     fittingSummary,

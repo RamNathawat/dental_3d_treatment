@@ -1297,20 +1297,20 @@ function createConformalMeniscusSolid(
   const hTopCutoff = options.bridgeSpaces || isOpenDiastema ? 0.03 : (isAnterior ? 0.05 : 0.38);
   const apexTaperSpan = isOpenDiastema ? 0.54 : (isAnterior ? 0.34 : 0.45);
   const triFlareSpan = isAnterior ? 1.85 : 2.10;
-  // Scale meniscus concavity and lateral fill smoothly across the entire 0.10mm–1.50mm slider range
-  // (exact default behavior at 0.60mm; recessed/sleek at 0.10mm; fuller flush blockout up to 1.50mm).
-  const meniscusSag = 0.26 + 0.34 * belowDefaultThick - 0.36 * aboveDefaultThick;
-  const latFactor = isAnterior && !isOpenDiastema ? 0.82 : 0.92;
-  const widthFactor = 0.92 - 0.34 * belowDefaultThick + 0.22 * aboveDefaultThick;
+  // At default (0.60 mm) and above, sit 100% flush straight across the embrasure with ZERO middle dip
+  // so thermoformed aligners cannot hook into an interdental concavity. Below 0.60 mm allows subtle recess.
+  const meniscusSag = 0.14 * belowDefaultThick;
+  const latFactor = isAnterior && !isOpenDiastema ? 0.88 : 0.96;
+  const widthFactor = 0.96 - 0.34 * belowDefaultThick + 0.18 * aboveDefaultThick;
   const baseWidthScale = Math.max(0.45, Math.min(1.08, widthFactor * latFactor));
   // On open diastemas, span tooth-to-tooth cleanly without wrapping far onto facial/lingual crown faces
-  const widthScale = isOpenDiastema ? Math.max(0.92, Math.min(1.10, baseWidthScale + 0.08)) : baseWidthScale;
+  const widthScale = isOpenDiastema ? Math.max(0.95, Math.min(1.10, baseWidthScale + 0.08)) : baseWidthScale;
   // Continuous ~13.5 deg insertion-axis slope tolerance across all heights (no mid-wedge cutoff cliff):
   // smoothly blocks steep cervical undercuts while following gentle proclined crowns with zero belly or pinch.
   const draftStep = vs * 0.24;
 
-  // Gently inset proximal anchor endpoints so wax corners never stand proud of curved tooth faces
-  const cornerInset = Math.max(0.02, (isOpenDiastema ? 0.16 : 0.14) + 0.08 * belowDefaultThick - 0.12 * aboveDefaultThick);
+  // Keep proximal anchor endpoints flush with curved tooth contours at >= 0.60 mm
+  const cornerInset = Math.max(0.0, 0.03 + 0.10 * belowDefaultThick - 0.03 * aboveDefaultThick);
   for (let hi = 0; hi < nh; hi++) {
     dL_B[hi] = dL_B[hi]! - cornerInset;
     dR_B[hi] = dR_B[hi]! - cornerInset;
@@ -1355,12 +1355,12 @@ function createConformalMeniscusSolid(
   smoothH(dL_B, 10); smoothH(dR_B, 10);
   smoothH(dL_L, 10); smoothH(dR_L, 10);
 
-  // Compute pure recessed center Bezier curves directly from the smoothed tooth-anchored edges
-  // (never pushed outward by gum papilla bumps, so wax merges invisibly into pink gingiva with zero apron).
+  // Compute taut flush center Bezier curves directly from the smoothed tooth-anchored edges
+  // (zero inward dip in the middle at >= 0.60mm so aligners never hook into an undercut concavity).
   const dMid_B = new Float32Array(nh);
   const dMid_L = new Float32Array(nh);
-  const maxFlushOffsetB = -0.16 + 0.28 * aboveDefaultThick;
-  const maxFlushOffsetL = 0.16 - 0.28 * aboveDefaultThick;
+  const maxFlushOffsetB = 0.14 * aboveDefaultThick;
+  const maxFlushOffsetL = -0.14 * aboveDefaultThick;
   for (let hi = 0; hi < nh; hi++) {
     const chordMidB = 0.5 * (dL_B[hi]! + dR_B[hi]!);
     const chordMidL = 0.5 * (dL_L[hi]! + dR_L[hi]!);

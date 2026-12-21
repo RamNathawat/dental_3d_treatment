@@ -186,6 +186,7 @@ interface GeomSegmentationCache {
 interface SurveyResultCache {
   key: string;
   depths: Float32Array;
+  heatmapDepths: Float32Array;
   maxDepthMm: number;
   avgDepthMm: number;
   undercutAreaMm2: number;
@@ -382,19 +383,22 @@ function paintHeatmapFromDepths(
     const depth = depths[i]!;
     const cIdx = i * 3;
     if (depth <= 0.05) {
-      heatmapColors[cIdx] = baseR[i]! * 0.80 + 0.12;
-      heatmapColors[cIdx + 1] = baseG[i]! * 0.80 + 0.12;
-      heatmapColors[cIdx + 2] = baseB[i]! * 0.80 + 0.12;
+      // Slightly muted anatomical base so vivid yellow/red undercut pockets pop clearly
+      heatmapColors[cIdx] = baseR[i]! * 0.78 + 0.10;
+      heatmapColors[cIdx + 1] = baseG[i]! * 0.78 + 0.10;
+      heatmapColors[cIdx + 2] = baseB[i]! * 0.78 + 0.10;
     } else if (depth <= safeMaxDepth) {
+      // Allowable shallow undercut: vivid Amber-Yellow -> Orange
       const t = (depth - 0.05) / Math.max(0.02, safeMaxDepth - 0.05);
-      heatmapColors[cIdx] = 0.98 - t * 0.02;
-      heatmapColors[cIdx + 1] = 0.84 - t * 0.24;
-      heatmapColors[cIdx + 2] = 0.14 - t * 0.10;
+      heatmapColors[cIdx] = 0.99;
+      heatmapColors[cIdx + 1] = 0.85 - t * 0.35;
+      heatmapColors[cIdx + 2] = 0.08 - t * 0.06;
     } else {
+      // Retentive tray-locking undercut (> maxDepthMm): vivid Crimson Red -> Deep Magenta-Red
       const t = Math.min(1.0, (depth - safeMaxDepth) / 0.55);
-      heatmapColors[cIdx] = 0.98 - t * 0.05;
-      heatmapColors[cIdx + 1] = 0.45 - t * 0.31;
-      heatmapColors[cIdx + 2] = 0.09 + t * 0.05;
+      heatmapColors[cIdx] = 0.96 - t * 0.14;
+      heatmapColors[cIdx + 1] = 0.18 - t * 0.14;
+      heatmapColors[cIdx + 2] = 0.12 + t * 0.14;
     }
   }
   return heatmapColors;
@@ -436,7 +440,7 @@ export function analyzeUndercuts(
   if (existingSurvey && existingSurvey.key === surveyKey) {
     return {
       depths: existingSurvey.depths,
-      heatmapColors: paintHeatmapFromDepths(existingSurvey.depths, seg, maxDepthMm),
+      heatmapColors: paintHeatmapFromDepths(existingSurvey.heatmapDepths, seg, maxDepthMm),
       maxDepthMm: existingSurvey.maxDepthMm,
       avgDepthMm: existingSurvey.avgDepthMm,
       undercutAreaMm2: existingSurvey.undercutAreaMm2,
@@ -638,6 +642,7 @@ export function analyzeUndercuts(
   };
 
   const depths = new Float32Array(count);
+  const heatmapDepths = new Float32Array(count);
   const undercutList: number[] = [];
   let maxDepth = 0;
   let totalDepthSum = 0;
@@ -664,6 +669,7 @@ export function analyzeUndercuts(
     const hAbove = hSilhouette[gi * nw + gw]!;
 
     let depth = 0;
+    let rawVisualDepth = 0;
 
     if (dot < minUndercutDot && hAbove > hVertex + 0.12) {
       const nuComp = vNorm.dot(e1);
@@ -686,6 +692,19 @@ export function analyzeUndercuts(
           if (esc < minEsc) minEsc = esc;
         }
         depth = minEsc;
+      }
+
+      // Preserve true geometric crown undercut depth for clinical Heatmap visualization
+      // (gated strictly to enamel within 3.2mm of CEJ so clinicians see EVERY real undercut,
+      // even on crowded lower incisors where aligner flexAllowance suppresses auto-wax).
+      if (hasToothGumSegmentation) {
+        const dGumVis = distToGumMm[i]!;
+        if (dGumVis < 3.2) {
+          const visFade = dGumVis > 2.2 ? 1.0 - (dGumVis - 2.2) / 1.0 : 1.0;
+          rawVisualDepth = Math.min(2.5, Math.max(0, depth * visFade));
+        }
+      } else {
+        rawVisualDepth = Math.min(2.5, Math.max(0, depth));
       }
 
       // Restrict crown undercuts to biomechanical aligner cervical envelope on segmented full arches:
@@ -751,6 +770,7 @@ export function analyzeUndercuts(
     }
 
     depths[i] = depth;
+    heatmapDepths[i] = Math.max(depth, rawVisualDepth);
     if (depth > 0.05) {
       undercutList.push(i);
       if (depth > maxDepth) maxDepth = depth;
@@ -765,6 +785,7 @@ export function analyzeUndercuts(
   const resultCache: SurveyResultCache = {
     key: surveyKey,
     depths,
+    heatmapDepths,
     maxDepthMm: Number(maxDepth.toFixed(2)),
     avgDepthMm: Number(avgDepth.toFixed(2)),
     undercutAreaMm2: Number(approxArea.toFixed(1)),
@@ -774,7 +795,7 @@ export function analyzeUndercuts(
 
   return {
     depths: resultCache.depths,
-    heatmapColors: paintHeatmapFromDepths(resultCache.depths, seg, maxDepthMm),
+    heatmapColors: paintHeatmapFromDepths(resultCache.heatmapDepths, seg, maxDepthMm),
     maxDepthMm: resultCache.maxDepthMm,
     avgDepthMm: resultCache.avgDepthMm,
     undercutAreaMm2: resultCache.undercutAreaMm2,

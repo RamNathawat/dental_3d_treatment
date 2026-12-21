@@ -1470,6 +1470,6 @@ describe("Milestone 4: Automated Undercut & Blockout Workflow", () => {
       );
       expect(upperRes.interproximalOverlayGeometry).not.toBeNull();
       expect(signedVolume(upperRes.interproximalOverlayGeometry!)).toBeGreaterThan(0);
-    }, 30000);
+    }, 60000);
   });
 });

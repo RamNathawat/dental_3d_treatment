@@ -12,10 +12,12 @@
 
 import { BufferAttribute, BufferGeometry } from "three";
 import { generateBlockout } from "./blockout-generator";
+import { optimizePullOffAxis, segmentDentalArch } from "./odc-raycast-blockout";
 import type {
   BlockoutProtocol,
   ModelFittingSummary,
   SculptBrushStroke,
+  StageBlockoutResult,
 } from "./types";
 
 export interface WorkerRegisterMeshMsg {
@@ -40,6 +42,13 @@ export interface WorkerComputeMsg {
   readonly includeSurvey?: boolean;
 }
 
+export interface WorkerOptimizeAxisMsg {
+  readonly type: "optimize-axis";
+  readonly jobId: number;
+  readonly meshKey: string;
+  readonly isUpper: boolean;
+}
+
 export interface WorkerClearCacheMsg {
   readonly type: "clear";
 }
@@ -47,6 +56,7 @@ export interface WorkerClearCacheMsg {
 export type BlockoutWorkerRequest =
   | WorkerRegisterMeshMsg
   | WorkerComputeMsg
+  | WorkerOptimizeAxisMsg
   | WorkerClearCacheMsg;
 
 export interface SerializedLayerBuffers {
@@ -56,18 +66,26 @@ export interface SerializedLayerBuffers {
 }
 
 export interface BlockoutWorkerResponse {
-  readonly type: "result" | "error";
+  readonly type: "result" | "axis-optimized" | "error";
   readonly jobId: number;
   readonly meshKey: string;
   readonly stageId: string;
   readonly stageNum: number;
   readonly error?: string;
+  readonly axisOptimization?: {
+    readonly tiltXDeg: number;
+    readonly tiltYDeg: number;
+    readonly reductionPercent: number;
+  };
   readonly wax?: SerializedLayerBuffers | null;
   readonly interproximal?: SerializedLayerBuffers | null;
   readonly gingival?: SerializedLayerBuffers | null;
   readonly undercut?: SerializedLayerBuffers | null;
   readonly sculpt?: SerializedLayerBuffers | null;
   readonly fittingSummary?: ModelFittingSummary;
+  readonly surveyAvgDepthMm?: number;
+  readonly surveyUndercutAreaMm2?: number;
+  readonly adaptedAxis?: StageBlockoutResult["adaptedAxis"];
   readonly survey?: {
     readonly depths: Float32Array;
     readonly heatmapColors: Float32Array;
@@ -133,6 +151,36 @@ self.addEventListener("message", (ev: MessageEvent<BlockoutWorkerRequest>) => {
       geom.setIndex(new BufferAttribute(msg.index, 1));
     }
     meshCache.set(msg.meshKey, geom);
+    return;
+  }
+
+  if (msg.type === "optimize-axis") {
+    const geom = meshCache.get(msg.meshKey);
+    if (!geom) {
+      self.postMessage({
+        type: "error",
+        jobId: msg.jobId,
+        meshKey: msg.meshKey,
+        stageId: "",
+        stageNum: 0,
+        error: `Mesh ${msg.meshKey} not registered in blockout worker`,
+      } satisfies BlockoutWorkerResponse);
+      return;
+    }
+    const seg = segmentDentalArch(geom);
+    const opt = optimizePullOffAxis(geom, seg, msg.isUpper);
+    self.postMessage({
+      type: "axis-optimized",
+      jobId: msg.jobId,
+      meshKey: msg.meshKey,
+      stageId: "",
+      stageNum: 0,
+      axisOptimization: {
+        tiltXDeg: opt.tiltXDeg,
+        tiltYDeg: opt.tiltYDeg,
+        reductionPercent: opt.reductionPercent,
+      },
+    } satisfies BlockoutWorkerResponse);
     return;
   }
 
@@ -207,6 +255,9 @@ self.addEventListener("message", (ev: MessageEvent<BlockoutWorkerRequest>) => {
         undercut,
         sculpt,
         fittingSummary: result.fittingSummary,
+        surveyAvgDepthMm: result.survey?.avgDepthMm,
+        surveyUndercutAreaMm2: result.survey?.undercutAreaMm2,
+        adaptedAxis: result.adaptedAxis,
         survey: surveyPayload,
       };
       self.postMessage(resp, { transfer });

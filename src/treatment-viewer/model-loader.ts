@@ -12,7 +12,7 @@
 import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
-import { BufferAttribute, type BufferGeometry, type Mesh } from "three";
+import { BufferAttribute, BufferGeometry, type Mesh } from "three";
 import { get as idbGet, set as idbSet, keys as idbKeys, delMany as idbDelMany, createStore } from "idb-keyval";
 import * as fflate from "fflate";
 import { computeAnatomicalColors } from "../viewer/three-viewport";
@@ -542,6 +542,7 @@ export function clearStlBufferCache(): void {
 }
 
 function calibrateGeometryColors(geom: BufferGeometry): void {
+  sanitizeNonFiniteGeometryInPlace(geom);
   sanitizeColorAttribute(geom);
   if (!geom.getAttribute("normal")) {
     geom.computeVertexNormals();
@@ -919,10 +920,102 @@ export function pruneCrossPalateTriangles(geom: BufferGeometry): BufferGeometry 
   return newGeom;
 }
 
+/**
+ * Strips any triangle containing NaN or Infinite vertex positions (and compacts
+ * position/color/index buffers in place) so corrupt intraoral STL/GLB scans can
+ * never trigger Three.js NaN bounding-box errors, BigInt RangeErrors, or WebGL
+ * GL_INVALID_OPERATION blank viewports.
+ */
+export function sanitizeNonFiniteGeometryInPlace(geom: BufferGeometry): boolean {
+  const pos = geom.getAttribute("position");
+  if (!pos || pos.count === 0) return false;
+  const posArr = pos.array as ArrayLike<number>;
+  let hasBadPos = false;
+  for (let i = 0; i < posArr.length; i++) {
+    if (!Number.isFinite(posArr[i]!)) {
+      hasBadPos = true;
+      break;
+    }
+  }
+  const index = geom.getIndex();
+  let hasBadIdx = false;
+  if (index) {
+    const idxArr = index.array as ArrayLike<number>;
+    for (let i = 0; i < idxArr.length; i++) {
+      const idx = idxArr[i]!;
+      if (!Number.isFinite(idx) || idx < 0 || idx >= pos.count) {
+        hasBadIdx = true;
+        break;
+      }
+    }
+  }
+  if (!hasBadPos && !hasBadIdx) return false;
+
+  const col = geom.getAttribute("color");
+  const colItemSize = col ? col.itemSize : 0;
+  const triCount = index ? Math.floor(index.count / 3) : Math.floor(pos.count / 3);
+  const cleanPos: number[] = [];
+  const cleanCol: number[] = [];
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = index ? index.getX(t * 3) : t * 3;
+    const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+    const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+    if (
+      i0 < 0 || i0 >= pos.count ||
+      i1 < 0 || i1 >= pos.count ||
+      i2 < 0 || i2 >= pos.count
+    ) {
+      continue;
+    }
+    const x0 = pos.getX(i0), y0 = pos.getY(i0), z0 = pos.getZ(i0);
+    const x1 = pos.getX(i1), y1 = pos.getY(i1), z1 = pos.getZ(i1);
+    const x2 = pos.getX(i2), y2 = pos.getY(i2), z2 = pos.getZ(i2);
+    if (
+      !Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(z0) ||
+      !Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(z1) ||
+      !Number.isFinite(x2) || !Number.isFinite(y2) || !Number.isFinite(z2)
+    ) {
+      continue;
+    }
+    cleanPos.push(x0, y0, z0, x1, y1, z1, x2, y2, z2);
+    if (col) {
+      for (const vi of [i0, i1, i2]) {
+        const r = col.getX(vi);
+        const g = col.getY(vi);
+        const b = col.getZ(vi);
+        cleanCol.push(
+          Number.isFinite(r) ? r : 0.85,
+          Number.isFinite(g) ? g : 0.85,
+          Number.isFinite(b) ? b : 0.85,
+        );
+        if (colItemSize === 4) {
+          const a = col.getW(vi);
+          cleanCol.push(Number.isFinite(a) ? a : 1.0);
+        }
+      }
+    }
+  }
+
+  geom.setIndex(null);
+  geom.setAttribute("position", new BufferAttribute(new Float32Array(cleanPos), 3));
+  if (col) {
+    geom.setAttribute("color", new BufferAttribute(new Float32Array(cleanCol), colItemSize));
+  }
+  geom.deleteAttribute("normal");
+  geom.deleteAttribute("uv");
+  if (geom.groups && geom.groups.length > 0) {
+    geom.clearGroups();
+  }
+  geom.computeVertexNormals();
+  return true;
+}
+
 function finalizeLoadedArchGeometry(
   geom: BufferGeometry,
   isUpper: boolean,
 ): BufferGeometry {
+  sanitizeNonFiniteGeometryInPlace(geom);
   // Prune bogus cross-arch bridge triangles FIRST so genuine base-cap triangles added next are never stripped
   let finalized = pruneCrossPalateTriangles(geom);
   finalized = capPlanarOpenings(finalized, isUpper);

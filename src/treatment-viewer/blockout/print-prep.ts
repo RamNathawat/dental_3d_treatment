@@ -20,6 +20,37 @@ import { STLExporter } from "three/examples/jsm/exporters/STLExporter.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import * as fflate from "fflate";
 import type { DrainHole, PrintPrepConfig, StageBlockoutResult } from "./types";
+import { verifyWatertightBlockoutMesh, type BlockoutValidationReport } from "./odc-raycast-blockout";
+
+export interface PrintableMeshVerification {
+  readonly passed: boolean;
+  readonly report: BlockoutValidationReport;
+  readonly summary: string;
+}
+
+/**
+ * Verify-Before-Export gate: validates watertightness, face orientation, and residual undercuts
+ * on the printable geometry before binary STL serialization.
+ */
+export function verifyPrintableStlMesh(
+  geometry: BufferGeometry | null,
+  pullDir?: Vector3,
+): PrintableMeshVerification {
+  const report = verifyWatertightBlockoutMesh(geometry, pullDir);
+  const issues: string[] = [];
+  if (report.boundaryEdgeCount > 0) issues.push(`${report.boundaryEdgeCount} open boundary edges`);
+  if (report.nonManifoldEdgeCount > 0) issues.push(`${report.nonManifoldEdgeCount} non-manifold edges`);
+  if (report.invertedFaceCount > 0) issues.push(`${report.invertedFaceCount} inverted faces`);
+  const summary =
+    issues.length === 0
+      ? `Verified Watertight (${report.signedVolumeMm3.toFixed(0)} mm³, 0 holes, ${report.residualUndercutPct.toFixed(1)}% residual undercut)`
+      : `Mesh check warning: ${issues.join(", ")}`;
+  return {
+    passed: report.passed,
+    report,
+    summary,
+  };
+}
 
 /**
  * Applies shrinkage scaling and punches drain/suction holes into the model geometry.

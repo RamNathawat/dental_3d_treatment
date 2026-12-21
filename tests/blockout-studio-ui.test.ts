@@ -524,4 +524,79 @@ describe("Blockout Studio UI & Interaction", () => {
 
     studio.unmount();
   });
+
+  it("isolates Upper vs Lower tilt axes, bounds stage cache with disposal, and updates Print Prep verify status", () => {
+    const container = document.createElement("div");
+    const studio = new BlockoutStudio({
+      viewport: mockViewport,
+      manifest,
+      initialArch: "upper",
+    });
+    studio.mount(container);
+
+    // 1. Set Upper tilt and confirm Lower does NOT inherit Upper tilt on setArch("lower")
+    (studio as any).protocol.insertionAxis.tiltX = 9.5;
+    (studio as any).protocol.insertionAxis.tiltY = -4.0;
+    (studio as any).archAxisByKey.set("U", {
+      tiltX: 9.5,
+      tiltY: -4.0,
+      reductionPercent: 18.2,
+      autoOptimize: true,
+    });
+
+    studio.setArch("lower");
+    expect((studio as any).protocol.insertionAxis.y).toBe(1);
+    expect((studio as any).protocol.insertionAxis.tiltX).toBe(0);
+    expect((studio as any).protocol.insertionAxis.tiltY).toBe(0);
+
+    // Lower gets its own independent tilt; switching back to Upper restores Upper tilt
+    (studio as any).protocol.insertionAxis.tiltX = -6.0;
+    (studio as any).protocol.insertionAxis.tiltY = 3.0;
+    studio.setArch("upper");
+    expect((studio as any).protocol.insertionAxis.y).toBe(-1);
+    expect((studio as any).protocol.insertionAxis.tiltX).toBe(9.5);
+    expect((studio as any).protocol.insertionAxis.tiltY).toBe(-4.0);
+    expect(container.querySelector(".bo-axis-status")?.textContent).toContain("18.2%");
+
+    // 2. Bounded LRU stage cache disposes evicted off-screen geometries while pinning Stage 0 & currentStageIndex
+    const disposedIndices: number[] = [];
+    const makeFakeResult = (idx: number) => {
+      const g = new BufferGeometry();
+      vi.spyOn(g, "dispose").mockImplementation(() => {
+        disposedIndices.push(idx);
+      });
+      return {
+        stageId: `stage-${idx + 1}`,
+        stageNumber: idx + 1,
+        baseGeometry: mockGeom,
+        waxGeometry: g,
+        interproximalOverlayGeometry: null,
+        gingivalGeometry: null,
+        undercutGeometry: null,
+        sculptOverlayGeometry: null,
+        interproximalGeometry: null,
+        mergedGeometry: null,
+        lastUpdated: Date.now(),
+      };
+    };
+
+    (studio as any).currentStageIndex = 50;
+    for (let i = 0; i < 52; i++) {
+      (studio as any).setStageResultCached(i, makeFakeResult(i));
+    }
+    const cachedMap = (studio as any).stageResults as Map<number, unknown>;
+    expect(cachedMap.size).toBeLessThanOrEqual(48);
+    expect(cachedMap.has(0)).toBe(true);
+    expect(cachedMap.has(50)).toBe(true);
+    expect(disposedIndices.length).toBeGreaterThanOrEqual(4);
+    expect(disposedIndices).not.toContain(0);
+    expect(disposedIndices).not.toContain(50);
+
+    // 3. Switching to Print Prep refreshes verify-before-export status text
+    studio.setActiveTab("prep");
+    const verifyText = container.querySelector(".bo-verify-export-status")?.textContent ?? "";
+    expect(verifyText.length).toBeGreaterThan(0);
+
+    studio.unmount();
+  });
 });

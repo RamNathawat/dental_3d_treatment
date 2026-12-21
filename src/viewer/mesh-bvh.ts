@@ -469,3 +469,93 @@ export function enableAcceleratedRaycast(mesh: Mesh): void {
     raycastMeshAccelerated(this, raycaster, intersects);
   };
 }
+
+/**
+ * Zero-allocation multi-hit BVH raycast against raw local-space BufferGeometry.
+ * Invokes `onHit(distance, triIdx, normalDotDir)` for every triangle intersection.
+ */
+export function intersectRayGeometryBvh(
+  geometry: BufferGeometry,
+  ox: number, oy: number, oz: number,
+  dx: number, dy: number, dz: number,
+  onHit: (distance: number, triIdx: number, normalDotDir: number) => void,
+): void {
+  const pos = geometry.getAttribute("position");
+  if (!pos || pos.count < 3) return;
+  const index = geometry.getIndex();
+  const rawPos = !(pos as unknown as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute &&
+    pos.array instanceof Float32Array &&
+    pos.itemSize === 3
+    ? pos.array
+    : null;
+  const rawIdx = index ? index.array : null;
+
+  _localRay.origin.set(ox, oy, oz);
+  _localRay.direction.set(dx, dy, dz);
+
+  const bvh = getGeometryBvh(geometry);
+  if (!bvh) {
+    const triCount = index ? Math.floor(index.count / 3) : Math.floor(pos.count / 3);
+    for (let t = 0; t < triCount; t++) {
+      const i0 = rawIdx ? rawIdx[t * 3]! : t * 3;
+      const i1 = rawIdx ? rawIdx[t * 3 + 1]! : t * 3 + 1;
+      const i2 = rawIdx ? rawIdx[t * 3 + 2]! : t * 3 + 2;
+      _vA.fromBufferAttribute(pos, i0);
+      _vB.fromBufferAttribute(pos, i1);
+      _vC.fromBufferAttribute(pos, i2);
+      if (_localRay.intersectTriangle(_vA, _vB, _vC, false, _hitLocal)) {
+        const dist = (_hitLocal.x - ox) * dx + (_hitLocal.y - oy) * dy + (_hitLocal.z - oz) * dz;
+        if (dist >= 0) {
+          Triangle.getNormal(_vA, _vB, _vC, _triNormal);
+          onHit(dist, t, _triNormal.x * dx + _triNormal.y * dy + _triNormal.z * dz);
+        }
+      }
+    }
+    return;
+  }
+
+  const invX = dx === 0 ? 1e30 : 1 / dx;
+  const invY = dy === 0 ? 1e30 : 1 / dy;
+  const invZ = dz === 0 ? 1e30 : 1 / dz;
+  const { bounds, leftOrStart, rightOrCount, triOrder } = bvh;
+
+  let stackPtr = 0;
+  _traversalStack[stackPtr++] = 0;
+
+  while (stackPtr > 0) {
+    const nodeIdx = _traversalStack[--stackPtr]!;
+    if (!intersectBoxFast(ox, oy, oz, invX, invY, invZ, bounds, nodeIdx * 6)) continue;
+
+    const leftVal = leftOrStart[nodeIdx]!;
+    if (leftVal < 0) {
+      const start = ~leftVal;
+      const count = rightOrCount[nodeIdx]!;
+      for (let k = 0; k < count; k++) {
+        const triIdx = triOrder[start + k]!;
+        const i0 = rawIdx ? rawIdx[triIdx * 3]! : triIdx * 3;
+        const i1 = rawIdx ? rawIdx[triIdx * 3 + 1]! : triIdx * 3 + 1;
+        const i2 = rawIdx ? rawIdx[triIdx * 3 + 2]! : triIdx * 3 + 2;
+        if (rawPos) {
+          const p0 = i0 * 3, p1 = i1 * 3, p2 = i2 * 3;
+          _vA.set(rawPos[p0]!, rawPos[p0 + 1]!, rawPos[p0 + 2]!);
+          _vB.set(rawPos[p1]!, rawPos[p1 + 1]!, rawPos[p1 + 2]!);
+          _vC.set(rawPos[p2]!, rawPos[p2 + 1]!, rawPos[p2 + 2]!);
+        } else {
+          _vA.fromBufferAttribute(pos, i0);
+          _vB.fromBufferAttribute(pos, i1);
+          _vC.fromBufferAttribute(pos, i2);
+        }
+        if (_localRay.intersectTriangle(_vA, _vB, _vC, false, _hitLocal)) {
+          const dist = (_hitLocal.x - ox) * dx + (_hitLocal.y - oy) * dy + (_hitLocal.z - oz) * dz;
+          if (dist >= 0) {
+            Triangle.getNormal(_vA, _vB, _vC, _triNormal);
+            onHit(dist, triIdx, _triNormal.x * dx + _triNormal.y * dy + _triNormal.z * dz);
+          }
+        }
+      }
+    } else {
+      _traversalStack[stackPtr++] = rightOrCount[nodeIdx]!;
+      _traversalStack[stackPtr++] = leftVal;
+    }
+  }
+}

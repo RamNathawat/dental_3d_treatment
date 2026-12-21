@@ -33,8 +33,16 @@ import {
 import type { Viewport } from "../../viewer/viewport";
 import { enableAcceleratedRaycast } from "../../viewer/mesh-bvh";
 import { computeAnatomicalColors } from "../../viewer/three-viewport";
+import { analyzeUndercuts } from "./undercut-analyzer";
 import type { CaseManifest } from "../stage-manifest";
 import { loadStageGeometries } from "../model-loader";
+import {
+  buildIdbStageKey,
+  getIdbCachedStage,
+  putIdbCachedStage,
+  type CachedStagePayload,
+  type SerializedLayerBuffer,
+} from "./blockout-idb-cache";
 import {
   DEFAULT_BLOCKOUT_PROTOCOL,
   type BlockoutProtocol,
@@ -63,7 +71,10 @@ import {
   downloadFile,
   exportBinaryStl,
   prepareGeometryForPrint,
+  verifyPrintableStlMesh,
 } from "./print-prep";
+import { optimizePullOffAxis, segmentDentalArch } from "./odc-raycast-blockout";
+import { getInsertionVector } from "./undercut-analyzer";
 import {
   extractEmbrasureSilhouettes,
   createSilhouette3DObject,
@@ -95,16 +106,27 @@ export class BlockoutStudio {
   private isUpper = true;
   private currentStageIndex = 0;
   private isBatchProcessing = false;
+  private autoOptimizedArchKeys = new Set<string>();
+  private archAxisByKey = new Map<
+    "U" | "L",
+    {
+      tiltX: number;
+      tiltY: number;
+      reductionPercent: number;
+      autoOptimize: boolean;
+    }
+  >();
+  private readonly maxStageResultsCache = 48;
 
   // Active protocol (starts on Stage 1 as the reference)
   private protocol: BlockoutProtocol = {
-    insertionAxis: { x: 0, y: -1, z: 0, tiltX: 0, tiltY: 0 },
+    insertionAxis: { x: 0, y: -1, z: 0, tiltX: 0, tiltY: 0, autoOptimize: true },
     interproximal: { enabled: true, thicknessMm: 0.6, bridgeSpaces: false },
     singleGapFocusKey: "all",
     selectedContactKey: null,
     gingival: { enabled: false, reliefMm: 0.3, excludeEdentulous: true },
     undercut: {
-      enabled: false,
+      enabled: true,
       maxDepthMm: 0.25,
       draftAngleDeg: 2.0,
       perTooth: {},
@@ -282,6 +304,7 @@ export class BlockoutStudio {
     this.renderUI();
     try {
       this.loadCurrentStageBlockout();
+      this.maybeAutoOptimizeInitialAxis();
       this.scheduleBackgroundPrewarm();
     } catch (e) {
       console.warn("loadCurrentStageBlockout warning:", e);
@@ -484,6 +507,9 @@ export class BlockoutStudio {
         });
     }
     this.updateActiveTabPanes();
+    if (tab === "prep") {
+      this.refreshPreExportStatus();
+    }
     if (this.onTabChangeCallback) {
       this.onTabChangeCallback(tab);
     }
@@ -658,7 +684,6 @@ export class BlockoutStudio {
     return JSON.stringify({
       ip: this.protocol.interproximal,
       sg: this.protocol.singleGapFocusKey ?? "all",
-      cm: this.protocol.colorMode ?? "clinical",
       g: this.protocol.gingival,
       uc: {
         enabled: this.protocol.undercut.enabled,
@@ -668,15 +693,71 @@ export class BlockoutStudio {
       },
       tx: this.protocol.insertionAxis.tiltX,
       ty: this.protocol.insertionAxis.tiltY,
+      ao: this.protocol.insertionAxis.autoOptimize ?? true,
       co: this.protocol.contactOverrides ?? null,
       cc: this.protocol.customContacts ?? null,
       dc: this.protocol.disabledContacts ?? null,
     });
   }
 
+  /** Fast deterministic geometry fingerprint to detect identical passive-arch stages. */
+  private computeArchGeomFingerprint(geom: BufferGeometry): string {
+    const pos = geom.getAttribute("position");
+    if (!pos || pos.count === 0) return "empty";
+    const n = pos.count;
+    const step = Math.max(1, Math.floor(n / 7));
+    const parts: number[] = [n];
+    for (let i = 0; i < n && parts.length < 22; i += step) {
+      parts.push(
+        Math.round(pos.getX(i) * 100),
+        Math.round(pos.getY(i) * 100),
+        Math.round(pos.getZ(i) * 100),
+      );
+    }
+    return parts.join(",");
+  }
+
+  /** Clones a cached StageBlockoutResult for an identical passive-arch stage (< 1 ms). */
+  private cloneCachedStageResult(
+    src: StageBlockoutResult,
+    stageIdx: number,
+    baseGeom: BufferGeometry,
+  ): StageBlockoutResult {
+    const stageNum = stageIdx + 1;
+    const stageId = `stage-${String(stageNum).padStart(2, "0")}`;
+    return {
+      stageId,
+      stageNumber: stageNum,
+      baseGeometry: baseGeom,
+      waxGeometry: src.waxGeometry ? src.waxGeometry.clone() : null,
+      interproximalOverlayGeometry: src.interproximalOverlayGeometry
+        ? src.interproximalOverlayGeometry.clone()
+        : null,
+      gingivalGeometry: src.gingivalGeometry ? src.gingivalGeometry.clone() : null,
+      undercutGeometry: src.undercutGeometry ? src.undercutGeometry.clone() : null,
+      sculptOverlayGeometry: src.sculptOverlayGeometry
+        ? src.sculptOverlayGeometry.clone()
+        : null,
+      interproximalGeometry: null,
+      mergedGeometry: null,
+      survey: src.survey,
+      lastUpdated: Date.now(),
+      fittingSummary: src.fittingSummary,
+      adaptedAxis: src.adaptedAxis,
+    };
+  }
+
   public setArch(arch: "upper" | "lower"): void {
     if ((arch === "upper") === this.isUpper) return;
     const outgoingArch: "upper" | "lower" = this.isUpper ? "upper" : "lower";
+    const outgoingKey: "U" | "L" = this.isUpper ? "U" : "L";
+    const prevAxis = this.archAxisByKey.get(outgoingKey);
+    this.archAxisByKey.set(outgoingKey, {
+      tiltX: this.protocol.insertionAxis.tiltX,
+      tiltY: this.protocol.insertionAxis.tiltY,
+      reductionPercent: prevAxis?.reductionPercent ?? 0,
+      autoOptimize: this.protocol.insertionAxis.autoOptimize ?? true,
+    });
     const outgoingSig = this.buildArchProtocolSignature();
     if (
       this.stageResults.size > 0 &&
@@ -704,13 +785,27 @@ export class BlockoutStudio {
     }
     this.stopPlayback();
     this.cancelBackgroundPrewarm();
+    const incomingKey: "U" | "L" = this.isUpper ? "U" : "L";
+    const savedIncomingAxis = this.archAxisByKey.get(incomingKey);
     this.protocol.insertionAxis.y = this.isUpper ? -1 : 1;
-    this.stageResults.clear();
+    this.protocol.insertionAxis.tiltX = savedIncomingAxis?.tiltX ?? 0;
+    this.protocol.insertionAxis.tiltY = savedIncomingAxis?.tiltY ?? 0;
+    this.protocol.insertionAxis.autoOptimize =
+      savedIncomingAxis?.autoOptimize ?? true;
+    const statusEl = this.panelEl?.querySelector<HTMLElement>(".bo-axis-status");
+    if (statusEl) {
+      const pctText =
+        savedIncomingAxis && savedIncomingAxis.reductionPercent > 0
+          ? ` • -${savedIncomingAxis.reductionPercent.toFixed(1)}% undercut`
+          : "";
+      statusEl.textContent = `Tilt (${this.protocol.insertionAxis.tiltX.toFixed(1)}°, ${this.protocol.insertionAxis.tiltY.toFixed(1)}°)${pctText}`;
+    }
+    this.clearStageResultsSafely();
     this.protocolResultCache.clear();
     const incomingSig = this.buildArchProtocolSignature();
     const cachedArch = this.archStageCache.get(arch);
     if (cachedArch && cachedArch.protocolKey === incomingSig) {
-      cachedArch.results.forEach((res, k) => this.stageResults.set(k, res));
+      cachedArch.results.forEach((res, k) => this.setStageResultCached(k, res));
     }
     this.lastAppliedResultRef = null;
     this.clearBuiltLayerKeys();
@@ -726,6 +821,13 @@ export class BlockoutStudio {
     ]) {
       if (meshRef) {
         meshRef.visible = false;
+        if (
+          meshRef.geometry &&
+          !this.isWaxGeomCachedElsewhere(meshRef.geometry)
+        ) {
+          meshRef.geometry.dispose();
+        }
+        meshRef.geometry = new BufferGeometry();
         if (meshRef.parent) {
           meshRef.parent.remove(meshRef);
         }
@@ -759,6 +861,7 @@ export class BlockoutStudio {
       this.onArchChangeCallback(arch);
     }
     this.loadCurrentStageBlockout();
+    this.maybeAutoOptimizeInitialAxis();
     this.scheduleBackgroundPrewarm();
     this.updateUI();
     this.syncWaxModeUI();
@@ -837,7 +940,7 @@ export class BlockoutStudio {
       (snap.singleGapFocusKey && snap.singleGapFocusKey !== "all"
         ? snap.singleGapFocusKey
         : null);
-    this.stageResults.clear();
+    this.clearStageResultsSafely();
     this.archStageCache.clear();
     this.protocolResultCache.clear();
     this.lastAppliedResultRef = null;
@@ -1293,9 +1396,13 @@ export class BlockoutStudio {
   }
 
   private storeProtocolCache(key: string, result: StageBlockoutResult): void {
-    if (this.protocolResultCache.size >= 16) {
+    if (this.protocolResultCache.size >= 48) {
       const oldest = this.protocolResultCache.keys().next().value;
-      if (oldest !== undefined) this.protocolResultCache.delete(oldest);
+      if (oldest !== undefined) {
+        const evicted = this.protocolResultCache.get(oldest);
+        this.protocolResultCache.delete(oldest);
+        this.disposeStageResult(evicted);
+      }
     }
     this.protocolResultCache.set(key, result);
   }
@@ -1595,7 +1702,9 @@ export class BlockoutStudio {
   }
 
   public reloadCurrentStage(): void {
+    const prev = this.stageResults.get(this.currentStageIndex);
     this.stageResults.delete(this.currentStageIndex);
+    this.disposeStageResult(prev);
     this.loadCurrentStageBlockout();
     this.updateUI();
     this.syncWaxModeUI();
@@ -1642,97 +1751,39 @@ export class BlockoutStudio {
           this.stageSculptDeltas.get(0),
           { skipMergedGeometry: true, sculptStrokes: this.stageSculptStrokes.get(0) },
         );
-        this.stageResults.set(0, result);
+        this.setStageResultCached(0, result);
       }
     }
     let doneCount = 1;
     onProgress?.(doneCount, totalStages);
 
-    const remainingIndices: number[] = [];
-    for (let i = 1; i < totalStages; i++) {
-      if (!this.stageResults.has(i)) {
-        remainingIndices.push(i);
-      } else {
-        doneCount++;
-      }
-    }
-    onProgress?.(doneCount, totalStages);
+    // Hydrate any already-computed stages from IndexedDB (< 10 ms/stage) WITHOUT blocking
+    // the loading overlay on all 15-23 cold stages. Stage 0 is ready in ~3-6s, and
+    // runBackgroundPrewarm() computes the remaining stages across parallel workers right after!
+    const archIsUpper = this.isUpper;
+    const archSig = this.buildArchProtocolSignature();
+    const canUseWorkerPool = typeof Worker !== "undefined";
 
-    const canUseWorkerPool = typeof Worker !== "undefined" && remainingIndices.length > 0;
     if (canUseWorkerPool) {
-      const hw =
-        typeof navigator !== "undefined" && navigator.hardwareConcurrency
-          ? navigator.hardwareConcurrency
-          : 4;
-      const poolSize = Math.max(1, Math.min(3, remainingIndices.length, hw - 1));
-      const protoSnap = this.cloneProtocolSnapshot();
-      const archIsUpper = this.isUpper;
-      let cursor = 0;
-
-      const workers: Worker[] = [];
-      for (let w = 0; w < poolSize; w++) {
-        try {
-          workers.push(
-            new Worker(new URL("./blockout-worker.ts", import.meta.url), {
-              type: "module",
-            }),
-          );
-        } catch {
-          break;
+      for (let i = 1; i < totalStages; i++) {
+        if (this.stageResults.has(i)) {
+          doneCount++;
+          continue;
+        }
+        const hydrated = await this.tryHydrateStageFromIdb(i, archIsUpper, archSig);
+        if (hydrated && this.isMounted && this.isUpper === archIsUpper) {
+          this.setStageResultCached(i, hydrated);
+          doneCount++;
         }
       }
-
-      if (workers.length > 0) {
-        try {
-          await Promise.all(
-            workers.map(async (worker) => {
-              while (this.isMounted && this.isUpper === archIsUpper) {
-                const slot = cursor++;
-                if (slot >= remainingIndices.length) break;
-                const stageIdx = remainingIndices[slot]!;
-                const stageDef = this.manifest.treatmentStages[stageIdx];
-                if (!stageDef) {
-                  doneCount++;
-                  onProgress?.(doneCount, totalStages);
-                  continue;
-                }
-                try {
-                  const loaded = await loadStageGeometries(stageDef);
-                  if (loaded.ok) {
-                    const archGeom = this.pickArchGeometry(loaded.geometries, archIsUpper);
-                    if (archGeom) {
-                      const res = await this.computeStageOnStandaloneWorker(
-                        worker,
-                        stageIdx,
-                        archGeom,
-                        protoSnap,
-                        this.stageSculptStrokes.get(stageIdx),
-                        true,
-                      );
-                      if (res && this.isMounted && this.isUpper === archIsUpper) {
-                        this.stageResults.set(stageIdx, res);
-                      }
-                    }
-                  }
-                } catch {
-                  // Individual stage failure falls back on demand
-                }
-                doneCount++;
-                onProgress?.(Math.min(doneCount, totalStages), totalStages);
-              }
-            }),
-          );
-        } finally {
-          for (const w of workers) {
-            try {
-              w.terminate();
-            } catch {}
-          }
-        }
-      }
-    } else if (remainingIndices.length > 0) {
+      onProgress?.(totalStages, totalStages);
+    } else {
       // Sequential Node/Vitest fallback
-      for (const i of remainingIndices) {
+      for (let i = 1; i < totalStages; i++) {
+        if (this.stageResults.has(i)) {
+          doneCount++;
+          continue;
+        }
         await navigateToStage(i);
         if (!this.stageResults.has(i)) {
           const baseGeom = this.getBaseGeometry();
@@ -1748,7 +1799,7 @@ export class BlockoutStudio {
               this.stageSculptDeltas.get(i),
               { skipMergedGeometry: true, sculptStrokes: this.stageSculptStrokes.get(i) },
             );
-            this.stageResults.set(i, result);
+            this.setStageResultCached(i, result);
           }
         }
         doneCount++;
@@ -1761,7 +1812,8 @@ export class BlockoutStudio {
 
     this.currentStageIndex = 0;
     this.loadCurrentStageBlockout();
-    this.scheduleBackgroundPrewarm();
+    this.maybeAutoOptimizeInitialAxis();
+    this.scheduleBackgroundPrewarm(30);
     this.updateUI();
     this.syncWaxModeUI();
   }
@@ -1777,6 +1829,9 @@ export class BlockoutStudio {
     if (!result) {
       if (this.blockoutWorker && this.currentStageIndex > 0) {
         this.recomputeCurrentBlockoutAsync();
+        if (this.prewarmWorkers.length === 0 && this.prewarmTimerId === null) {
+          this.scheduleBackgroundPrewarm(80);
+        }
         return;
       }
       const deltas = this.stageSculptDeltas.get(this.currentStageIndex);
@@ -1790,10 +1845,20 @@ export class BlockoutStudio {
         deltas,
         { skipMergedGeometry: true, sculptStrokes: strokes },
       );
-      this.stageResults.set(this.currentStageIndex, result);
+      this.setStageResultCached(this.currentStageIndex, result);
     }
 
     this.applyResultTo3D(result);
+    if (this.prewarmWorkers.length === 0 && this.prewarmTimerId === null) {
+      const totalStages = this.manifest.treatmentStages.length;
+      for (let ahead = 1; ahead <= 4; ahead++) {
+        const checkIdx = this.currentStageIndex + ahead;
+        if (checkIdx < totalStages && !this.stageResults.has(checkIdx)) {
+          this.scheduleBackgroundPrewarm(this.isPlaying ? 40 : 200);
+          break;
+        }
+      }
+    }
     if (this.playWaitingForStageIdx === this.currentStageIndex) {
       this.playWaitingForStageIdx = null;
       this.scheduleNextPlayTick();
@@ -1950,10 +2015,11 @@ export class BlockoutStudio {
     const liveNorm = geom.getAttribute("normal") as BufferAttribute;
     const arr = livePos.array as Float32Array;
     const nArr = liveNorm.array as Float32Array;
-    const deltaMm = Math.max(-0.22, Math.min(0.42, (nextThicknessMm - baseThick) * 0.42));
+    const deltaMm = Math.max(-0.20, Math.min(0.28, (nextThicknessMm - baseThick) * 0.28));
     for (let i = 0; i < arr.length; i += 3) {
       arr[i] = basePos[i]! + nArr[i]! * deltaMm;
-      arr[i + 1] = basePos[i + 1]! + nArr[i + 1]! * deltaMm;
+      // Keep vertical normal growth minimal during live slider preview to match worker SDF bounds
+      arr[i + 1] = basePos[i + 1]! + nArr[i + 1]! * deltaMm * 0.12;
       arr[i + 2] = basePos[i + 2]! + nArr[i + 2]! * deltaMm;
     }
     livePos.needsUpdate = true;
@@ -2206,7 +2272,14 @@ export class BlockoutStudio {
           undercutAreaMm2: resp.survey.undercutAreaMm2,
           undercutIndices: resp.survey.undercutIndices,
         }
-      : existing?.survey;
+      : existing?.survey
+        ? {
+            ...existing.survey,
+            avgDepthMm: resp.surveyAvgDepthMm ?? existing.survey.avgDepthMm,
+            undercutAreaMm2:
+              resp.surveyUndercutAreaMm2 ?? existing.survey.undercutAreaMm2,
+          }
+        : undefined;
 
     return {
       stageId: resp.stageId,
@@ -2223,6 +2296,7 @@ export class BlockoutStudio {
       sculptDeltas: this.stageSculptDeltas.get(stageIndex),
       lastUpdated: Date.now(),
       fittingSummary: resp.fittingSummary,
+      adaptedAxis: resp.adaptedAxis,
     };
   }
 
@@ -2334,7 +2408,7 @@ export class BlockoutStudio {
     if (canUseProtocolCache) {
       const cached = this.protocolResultCache.get(cacheKey);
       if (cached) {
-        this.stageResults.set(this.currentStageIndex, cached);
+        this.setStageResultCached(this.currentStageIndex, cached);
         this.applyResultTo3D(cached);
         if (options?.hideLivePreviewOnFinish && this.liveSculptMesh) {
           this.liveSculptMesh.visible = false;
@@ -2402,7 +2476,7 @@ export class BlockoutStudio {
         if (canUseProtocolCache) {
           this.storeProtocolCache(cacheKey, result);
         }
-        this.stageResults.set(stageAtStart, result);
+        this.setStageResultCached(stageAtStart, result);
 
         if (jobSeq === this.latestInteractiveJobId && stageAtStart === this.currentStageIndex) {
           if (options?.hideLivePreviewOnFinish && this.liveSculptMesh) {
@@ -2450,9 +2524,7 @@ export class BlockoutStudio {
 
   private handleInstantLayerToggle(layer: "interproximal" | "gingival" | "undercut"): void {
     const idx = this.currentStageIndex;
-    for (const k of Array.from(this.stageResults.keys())) {
-      if (k !== idx) this.stageResults.delete(k);
-    }
+    this.clearStageResultsSafely(idx);
     const curCached = this.stageResults.get(idx);
     if (curCached && curCached.mergedGeometry) {
       curCached.mergedGeometry = null;
@@ -2484,7 +2556,105 @@ export class BlockoutStudio {
     this.scheduleBackgroundPrewarm();
   }
 
-  private scheduleBackgroundPrewarm(): void {
+  private serializeLayerForIdb(geom: BufferGeometry | null | undefined): SerializedLayerBuffer | null {
+    if (!geom) return null;
+    const p = geom.getAttribute("position");
+    const n = geom.getAttribute("normal");
+    const c = geom.getAttribute("color");
+    if (!p || !n || !c || p.count === 0) return null;
+    return {
+      positions: new Float32Array(p.array as Float32Array),
+      normals: new Float32Array(n.array as Float32Array),
+      colors: new Float32Array(c.array as Float32Array),
+    };
+  }
+
+  private async tryHydrateStageFromIdb(
+    stageIndex: number,
+    isUpper: boolean,
+    protocolSig: string,
+  ): Promise<StageBlockoutResult | null> {
+    if (!this.manifest.caseId || typeof indexedDB === "undefined") return null;
+    if ((this.stageSculptStrokes.get(stageIndex)?.length ?? 0) > 0) return null;
+    const key = buildIdbStageKey(
+      this.manifest.caseId,
+      isUpper ? "upper" : "lower",
+      protocolSig,
+      stageIndex,
+    );
+    const cached = await getIdbCachedStage(key);
+    if (!cached) return null;
+    const stageDef = this.manifest.treatmentStages[stageIndex];
+    if (!stageDef) return null;
+    const loaded = await loadStageGeometries(stageDef);
+    if (!loaded.ok) return null;
+    const baseGeom = this.pickArchGeometry(loaded.geometries, isUpper);
+    if (!baseGeom) return null;
+    const survey =
+      cached.surveyMaxDepthMm !== undefined &&
+      cached.surveyAvgDepthMm !== undefined &&
+      cached.surveyUndercutAreaMm2 !== undefined
+        ? {
+            depths: new Float32Array(0),
+            heatmapColors: new Float32Array(0),
+            maxDepthMm: cached.surveyMaxDepthMm,
+            avgDepthMm: cached.surveyAvgDepthMm,
+            undercutAreaMm2: cached.surveyUndercutAreaMm2,
+            undercutIndices: new Uint32Array(0),
+          }
+        : undefined;
+    return {
+      stageId: cached.stageId,
+      stageNumber: cached.stageNum,
+      baseGeometry: baseGeom,
+      waxGeometry: this.deserializeLayer(cached.wax),
+      interproximalOverlayGeometry: this.deserializeLayer(cached.interproximal),
+      gingivalGeometry: this.deserializeLayer(cached.gingival),
+      undercutGeometry: this.deserializeLayer(cached.undercut),
+      sculptOverlayGeometry: this.deserializeLayer(cached.sculpt),
+      interproximalGeometry: null,
+      mergedGeometry: null,
+      survey,
+      lastUpdated: cached.savedAt,
+      fittingSummary: cached.fittingSummary,
+      adaptedAxis: cached.adaptedAxis,
+    };
+  }
+
+  private async persistStageToIdb(
+    stageIndex: number,
+    isUpper: boolean,
+    protocolSig: string,
+    res: StageBlockoutResult,
+  ): Promise<void> {
+    if (!this.manifest.caseId || typeof indexedDB === "undefined") return;
+    if ((this.stageSculptStrokes.get(stageIndex)?.length ?? 0) > 0) return;
+    const key = buildIdbStageKey(
+      this.manifest.caseId,
+      isUpper ? "upper" : "lower",
+      protocolSig,
+      stageIndex,
+    );
+    const payload: CachedStagePayload = {
+      key,
+      savedAt: Date.now(),
+      stageId: res.stageId,
+      stageNum: res.stageNumber,
+      wax: this.serializeLayerForIdb(res.waxGeometry),
+      interproximal: this.serializeLayerForIdb(res.interproximalOverlayGeometry),
+      gingival: this.serializeLayerForIdb(res.gingivalGeometry),
+      undercut: this.serializeLayerForIdb(res.undercutGeometry),
+      sculpt: this.serializeLayerForIdb(res.sculptOverlayGeometry),
+      surveyMaxDepthMm: res.survey?.maxDepthMm,
+      surveyAvgDepthMm: res.survey?.avgDepthMm,
+      surveyUndercutAreaMm2: res.survey?.undercutAreaMm2,
+      fittingSummary: res.fittingSummary,
+      adaptedAxis: res.adaptedAxis,
+    };
+    await putIdbCachedStage(payload);
+  }
+
+  private scheduleBackgroundPrewarm(delayMs = 240): void {
     if (typeof Worker === "undefined" || !this.isMounted) return;
     this.cancelBackgroundPrewarm();
     const token = this.prewarmToken;
@@ -2493,7 +2663,7 @@ export class BlockoutStudio {
     this.prewarmTimerId = setTimeout(() => {
       this.prewarmTimerId = null;
       void this.runBackgroundPrewarm(token, archAtStart);
-    }, 240);
+    }, delayMs);
   }
 
   private async runBackgroundPrewarm(
@@ -2504,9 +2674,16 @@ export class BlockoutStudio {
       return;
     }
 
-    // Spawn 2 dedicated background pre-warm workers so background warming NEVER blocks interactive sliders/toggles/sculpting!
+    // Spawn up to 4 background pre-warm workers during playback (2 idle) for smooth multi-stage lookahead
+    const hw =
+      typeof navigator !== "undefined" && navigator.hardwareConcurrency
+        ? navigator.hardwareConcurrency
+        : 4;
+    const maxPrewarm = this.isPlaying ? 4 : 2;
+    const poolSize = Math.min(maxPrewarm, Math.max(1, hw - 1));
+    const archSig = this.buildArchProtocolSignature();
     const pool: Worker[] = [];
-    for (let w = 0; w < 2; w++) {
+    for (let w = 0; w < poolSize; w++) {
       try {
         pool.push(new Worker(new URL("./blockout-worker.ts", import.meta.url), { type: "module" }));
       } catch {
@@ -2586,15 +2763,29 @@ export class BlockoutStudio {
         }
       }
 
-      // Step 2: Parallel 2-worker pre-warm of any uncached stages on the CURRENT arch
+      // Step 2: Pre-warm all remaining forward stages on the CURRENT arch for stall-free playback
       const totalStages = this.manifest.treatmentStages.length;
       const missing: number[] = [];
-      for (let i = 0; i < totalStages; i++) {
-        if (!this.stageResults.has(i)) missing.push(i);
+      for (let dist = 1; dist < totalStages; dist++) {
+        const fwd = curIdx + dist;
+        if (fwd < totalStages && !this.stageResults.has(fwd)) missing.push(fwd);
+      }
+      for (let dist = 1; dist <= 2; dist++) {
+        const bwd = curIdx - dist;
+        if (bwd >= 0 && !this.stageResults.has(bwd)) missing.push(bwd);
       }
 
       const protoSnap = this.cloneProtocolSnapshot();
       if (missing.length > 0) {
+        // Seed fingerprint map from already-computed stages so passive arches (identical meshes)
+        // clone cached blockout in < 1 ms instead of burning full worker SDF compute!
+        const fpToResult = new Map<string, StageBlockoutResult>();
+        this.stageResults.forEach((existingRes) => {
+          if (existingRes.baseGeometry) {
+            fpToResult.set(this.computeArchGeomFingerprint(existingRes.baseGeometry), existingRes);
+          }
+        });
+
         let cursor = 0;
         await Promise.all(
           pool.map(async (worker) => {
@@ -2606,21 +2797,37 @@ export class BlockoutStudio {
               const stageDef = this.manifest.treatmentStages[stageIdx];
               if (!stageDef) continue;
               try {
-                const loaded = await loadStageGeometries(stageDef);
-                if (!this.isMounted || token !== this.prewarmToken || archAtStart !== this.isUpper) return;
-                if (!loaded.ok) continue;
-                const archGeom = this.pickArchGeometry(loaded.geometries, archAtStart);
-                if (!archGeom) continue;
+                const hydrated = await this.tryHydrateStageFromIdb(stageIdx, archAtStart, archSig);
+                let res = hydrated;
+                let fromClone = false;
+                if (!res) {
+                  const loaded = await loadStageGeometries(stageDef);
+                  if (!this.isMounted || token !== this.prewarmToken || archAtStart !== this.isUpper) return;
+                  if (!loaded.ok) continue;
+                  const archGeom = this.pickArchGeometry(loaded.geometries, archAtStart);
+                  if (!archGeom) continue;
 
-                const res = await this.computeStageOnStandaloneWorker(
-                  worker,
-                  stageIdx,
-                  archGeom,
-                  protoSnap,
-                  this.stageSculptStrokes.get(stageIdx),
-                  true,
-                  archAtStart,
-                );
+                  const hasCustomSculpt = (this.stageSculptStrokes.get(stageIdx)?.length ?? 0) > 0;
+                  const fp = this.computeArchGeomFingerprint(archGeom);
+                  const identicalRes = !hasCustomSculpt ? fpToResult.get(fp) : undefined;
+                  if (identicalRes) {
+                    res = this.cloneCachedStageResult(identicalRes, stageIdx, archGeom);
+                    fromClone = true;
+                  } else {
+                    res = await this.computeStageOnStandaloneWorker(
+                      worker,
+                      stageIdx,
+                      archGeom,
+                      protoSnap,
+                      this.stageSculptStrokes.get(stageIdx),
+                      true,
+                      archAtStart,
+                    );
+                    if (res && !hasCustomSculpt) {
+                      fpToResult.set(fp, res);
+                    }
+                  }
+                }
                 if (!this.isMounted || token !== this.prewarmToken || archAtStart !== this.isUpper) {
                   res?.waxGeometry?.dispose();
                   res?.interproximalOverlayGeometry?.dispose();
@@ -2630,13 +2837,16 @@ export class BlockoutStudio {
                   return;
                 }
                 if (res && !this.stageResults.has(stageIdx)) {
-                  this.stageResults.set(stageIdx, res);
-                  if (this.currentStageIndex === stageIdx) {
+                  this.setStageResultCached(stageIdx, res);
+                  if (!hydrated && !fromClone) {
+                    void this.persistStageToIdb(stageIdx, archAtStart, archSig, res);
+                  }
+                  if (this.playWaitingForStageIdx === stageIdx && this.isPlaying) {
+                    this.playWaitingForStageIdx = null;
+                    this.setStageIndex(stageIdx);
+                    this.scheduleNextPlayTick();
+                  } else if (this.currentStageIndex === stageIdx) {
                     this.applyResultTo3D(res);
-                    if (this.playWaitingForStageIdx === stageIdx) {
-                      this.playWaitingForStageIdx = null;
-                      this.scheduleNextPlayTick();
-                    }
                   }
                 }
               } catch {
@@ -2659,8 +2869,14 @@ export class BlockoutStudio {
       }
       const otherIsUpper = !archAtStart;
       const otherArchKey: "upper" | "lower" = otherIsUpper ? "upper" : "lower";
+      const otherArchCode: "U" | "L" = otherIsUpper ? "U" : "L";
+      const savedOtherAxis = this.archAxisByKey.get(otherArchCode);
       const otherProto = this.cloneProtocolSnapshot();
       otherProto.insertionAxis.y = otherIsUpper ? -1 : 1;
+      otherProto.insertionAxis.tiltX = savedOtherAxis?.tiltX ?? 0;
+      otherProto.insertionAxis.tiltY = savedOtherAxis?.tiltY ?? 0;
+      otherProto.insertionAxis.autoOptimize =
+        savedOtherAxis?.autoOptimize ?? true;
       if (otherProto.singleGapFocusKey && otherProto.singleGapFocusKey !== "all") {
         otherProto.singleGapFocusKey = otherIsUpper ? "11-21" : "41-31";
       }
@@ -2677,6 +2893,7 @@ export class BlockoutStudio {
         },
         tx: otherProto.insertionAxis.tiltX,
         ty: otherProto.insertionAxis.tiltY,
+        ao: otherProto.insertionAxis.autoOptimize ?? true,
         co: otherProto.contactOverrides ?? null,
         cc: otherProto.customContacts ?? null,
         dc: otherProto.disabledContacts ?? null,
@@ -2687,8 +2904,16 @@ export class BlockoutStudio {
         otherEntry = { protocolKey: otherSig, results: new Map<number, StageBlockoutResult>() };
         this.archStageCache.set(otherArchKey, otherEntry);
       }
+      const priorityCandidates = Array.from(
+        new Set([
+          0,
+          Math.max(0, totalStages - 1),
+          Math.floor(Math.max(0, totalStages - 1) * 0.5),
+          Math.min(1, Math.max(0, totalStages - 1)),
+        ]),
+      ).slice(0, 4);
       const otherMissing: number[] = [];
-      for (let i = 0; i < totalStages; i++) {
+      for (const i of priorityCandidates) {
         if (!otherEntry.results.has(i)) otherMissing.push(i);
       }
       if (otherMissing.length > 0) {
@@ -2748,13 +2973,84 @@ export class BlockoutStudio {
     }
   }
 
+  private isMeshGeometryInUse(geom: BufferGeometry): boolean {
+    return (
+      this.waxMesh?.geometry === geom ||
+      this.gingivalMesh?.geometry === geom ||
+      this.undercutMesh?.geometry === geom ||
+      this.sculptMesh?.geometry === geom ||
+      this.liveSculptMesh?.geometry === geom
+    );
+  }
+
+  private disposeStageResult(res: StageBlockoutResult | undefined): void {
+    if (!res) return;
+    const geoms = [
+      res.waxGeometry,
+      res.interproximalOverlayGeometry,
+      res.gingivalGeometry,
+      res.undercutGeometry,
+      res.sculptOverlayGeometry,
+      res.interproximalGeometry,
+      res.mergedGeometry,
+    ];
+    for (const g of geoms) {
+      if (g && !this.isMeshGeometryInUse(g) && !this.isWaxGeomCachedElsewhere(g)) {
+        g.dispose();
+      }
+    }
+  }
+
+  private setStageResultCached(stageIndex: number, result: StageBlockoutResult): void {
+    const prev = this.stageResults.get(stageIndex);
+    if (prev && prev !== result) {
+      this.stageResults.delete(stageIndex);
+      this.disposeStageResult(prev);
+    }
+    this.stageResults.delete(stageIndex);
+    this.stageResults.set(stageIndex, result);
+    while (this.stageResults.size > this.maxStageResultsCache) {
+      let evictKey: number | undefined;
+      for (const k of this.stageResults.keys()) {
+        if (k !== 0 && k !== this.currentStageIndex) {
+          evictKey = k;
+          break;
+        }
+      }
+      if (evictKey === undefined) break;
+      const evicted = this.stageResults.get(evictKey);
+      this.stageResults.delete(evictKey);
+      this.disposeStageResult(evicted);
+    }
+  }
+
+  private clearStageResultsSafely(keepStageIdx?: number): void {
+    const preserved =
+      keepStageIdx !== undefined ? this.stageResults.get(keepStageIdx) : undefined;
+    const toDispose: StageBlockoutResult[] = [];
+    for (const [k, res] of this.stageResults.entries()) {
+      if (keepStageIdx === undefined || k !== keepStageIdx) {
+        toDispose.push(res);
+      }
+    }
+    this.stageResults.clear();
+    if (keepStageIdx !== undefined && preserved) {
+      this.stageResults.set(keepStageIdx, preserved);
+    }
+    for (const res of toDispose) {
+      this.disposeStageResult(res);
+    }
+  }
+
   private isWaxGeomCachedElsewhere(geom: BufferGeometry): boolean {
     const matchesResult = (res: StageBlockoutResult) =>
       res.waxGeometry === geom ||
       res.interproximalOverlayGeometry === geom ||
       res.gingivalGeometry === geom ||
       res.undercutGeometry === geom ||
-      res.sculptOverlayGeometry === geom;
+      res.sculptOverlayGeometry === geom ||
+      res.interproximalGeometry === geom ||
+      res.mergedGeometry === geom;
     for (const res of this.stageResults.values()) {
       if (matchesResult(res)) return true;
     }
@@ -2796,7 +3092,7 @@ export class BlockoutStudio {
       }
     }
 
-    this.stageResults.set(this.currentStageIndex, result);
+    this.setStageResultCached(this.currentStageIndex, result);
     this.applyResultTo3D(result);
     if (this.hasMountedHydration) {
       this.schedulePersistProtocol();
@@ -2827,14 +3123,9 @@ export class BlockoutStudio {
       },
       printPrep: { ...this.protocol.printPrep, ...(saved.printPrep || {}) },
     };
-    // Normalize saved Single Gap focus key if it belongs to the opposite arch (e.g. "41-31" saved on Lower, now viewing Upper)
-    if (
-      this.protocol.singleGapFocusKey &&
-      this.protocol.singleGapFocusKey !== "all" &&
-      !this.isContactKeyForArch(this.protocol.singleGapFocusKey, this.isUpper)
-    ) {
-      this.protocol.singleGapFocusKey = "all";
-    }
+    // Safety guard: always open in Full Arch mode so a saved Single Gap inspection
+    // can never silently hide 12/13 contacts when a technician reopens the case for export.
+    this.protocol.singleGapFocusKey = "all";
     if (
       this.protocol.selectedContactKey &&
       !this.isContactKeyForArch(this.protocol.selectedContactKey, this.isUpper)
@@ -2860,6 +3151,7 @@ export class BlockoutStudio {
     });
     return {
       ...this.protocol,
+      singleGapFocusKey: "all",
       sculptStrokesByStage,
     };
   }
@@ -2898,9 +3190,11 @@ export class BlockoutStudio {
     this.cancelBackgroundPrewarm();
     this.stageSculptDeltas.clear();
     this.stageSculptStrokes.clear();
-    this.stageResults.clear();
+    this.clearStageResultsSafely();
     this.archStageCache.clear();
     this.protocolResultCache.clear();
+    this.autoOptimizedArchKeys.clear();
+    this.archAxisByKey.clear();
     this.lastAppliedResultRef = null;
     this.clearBuiltLayerKeys();
     this.lastMarkersKey = "";
@@ -2989,7 +3283,43 @@ export class BlockoutStudio {
     return "local";
   }
 
+  /**
+   * Synchronizes wax overlay vertex colors to match `this.protocol.colorMode`
+   * ("contrast" Cyan vs "clinical" Pink) in < 0.5 ms without recomputing SDFs,
+   * preserving yellow Single-Gap highlight vertices and green Gingival Relief.
+   */
+  private syncWaxLayerColorMode(geom: BufferGeometry | null | undefined): void {
+    if (!geom) return;
+    const mode = this.protocol.colorMode ?? "clinical";
+    if (geom.userData?.__appliedColorMode === mode) return;
+    const colAttr = geom.getAttribute("color");
+    if (!colAttr || colAttr.count === 0) return;
+    const arr = colAttr.array as Float32Array;
+    const itemSize = colAttr.itemSize;
+    // Match exact palette used by blockout-generator (0x22d3ee cyan vs 0xe58189 clinical pink)
+    const targetCol = new Color(mode === "contrast" ? 0x22d3ee : 0xe58189);
+    for (let i = 0; i < colAttr.count; i++) {
+      const off = i * itemSize;
+      const r = arr[off]!;
+      const g = arr[off + 1]!;
+      const b = arr[off + 2]!;
+      // Preserve yellow Single-Gap highlight (r > 0.85, g > 0.70, b < 0.40) and green gingival relief (g > 0.65, r < 0.55, b < 0.65)
+      if ((r > 0.82 && g > 0.68 && b < 0.42) || (g > 0.62 && r < 0.58 && b < 0.62)) {
+        continue;
+      }
+      arr[off] = targetCol.r;
+      arr[off + 1] = targetCol.g;
+      arr[off + 2] = targetCol.b;
+    }
+    colAttr.needsUpdate = true;
+    geom.userData.__appliedColorMode = mode;
+  }
+
   private applyResultTo3D(result: StageBlockoutResult): void {
+    this.syncWaxLayerColorMode(result.interproximalOverlayGeometry);
+    this.syncWaxLayerColorMode(result.undercutGeometry);
+    this.syncWaxLayerColorMode(result.waxGeometry);
+    this.syncWaxLayerColorMode(result.sculptOverlayGeometry);
     const layerMesh = this.viewport.getLayerMesh
       ? this.viewport.getLayerMesh(this.getLayerId())
       : null;
@@ -3034,7 +3364,15 @@ export class BlockoutStudio {
         this.builtProxThicknessMm = this.protocol.interproximal.thicknessMm;
       } else if (this.waxMesh) {
         this.waxMesh.visible = false;
-        if (this.protocol.interproximal.enabled) this.builtInterproxKey = "";
+        if (!this.protocol.interproximal.enabled) {
+          if (!this.isWaxGeomCachedElsewhere(this.waxMesh.geometry)) {
+            this.waxMesh.geometry.dispose();
+          }
+          this.waxMesh.geometry = new BufferGeometry();
+          this.builtInterproxKey = "";
+        } else {
+          this.builtInterproxKey = "";
+        }
       }
 
       if (result.gingivalGeometry) {
@@ -3047,7 +3385,15 @@ export class BlockoutStudio {
         this.builtGingReliefMm = this.protocol.gingival.reliefMm;
       } else if (this.gingivalMesh) {
         this.gingivalMesh.visible = false;
-        if (this.protocol.gingival.enabled) this.builtGingivalKey = "";
+        if (!this.protocol.gingival.enabled) {
+          if (!this.isWaxGeomCachedElsewhere(this.gingivalMesh.geometry)) {
+            this.gingivalMesh.geometry.dispose();
+          }
+          this.gingivalMesh.geometry = new BufferGeometry();
+          this.builtGingivalKey = "";
+        } else {
+          this.builtGingivalKey = "";
+        }
       }
 
       if (result.undercutGeometry) {
@@ -3059,7 +3405,15 @@ export class BlockoutStudio {
         this.builtUndercutKey = this.getUndercutLayerKey(idx);
       } else if (this.undercutMesh) {
         this.undercutMesh.visible = false;
-        if (this.protocol.undercut.enabled) this.builtUndercutKey = "";
+        if (!this.protocol.undercut.enabled) {
+          if (!this.isWaxGeomCachedElsewhere(this.undercutMesh.geometry)) {
+            this.undercutMesh.geometry.dispose();
+          }
+          this.undercutMesh.geometry = new BufferGeometry();
+          this.builtUndercutKey = "";
+        } else {
+          this.builtUndercutKey = "";
+        }
       }
 
       const liveActive = Boolean(this.liveSculptMesh && this.liveSculptMesh.visible);
@@ -3246,10 +3600,27 @@ export class BlockoutStudio {
     // 4. Base Mesh Shading (Heatmap or Anatomical)
     if (baseGeom) {
       if (this.showHeatmap && result.survey) {
-        baseGeom.setAttribute(
-          "color",
-          new BufferAttribute(result.survey.heatmapColors, 3),
-        );
+        let hmColors = result.survey.heatmapColors;
+        const expectedLen = (baseGeom.getAttribute("position")?.count ?? 0) * 3;
+        if (!hmColors || hmColors.length !== expectedLen) {
+          const hmAxis = result.adaptedAxis
+            ? {
+                ...this.protocol.insertionAxis,
+                tiltX: result.adaptedAxis.tiltXDeg,
+                tiltY: result.adaptedAxis.tiltYDeg,
+              }
+            : this.protocol.insertionAxis;
+          const freshSurvey = analyzeUndercuts(
+            baseGeom,
+            this.isUpper,
+            hmAxis,
+            this.protocol.undercut.draftAngleDeg,
+            this.protocol.undercut.maxDepthMm,
+          );
+          hmColors = freshSurvey.heatmapColors;
+          (result.survey as { heatmapColors: Float32Array }).heatmapColors = hmColors;
+        }
+        baseGeom.setAttribute("color", new BufferAttribute(hmColors, 3));
         if (baseGeom.attributes["color"]) {
           baseGeom.attributes["color"].needsUpdate = true;
         }
@@ -3625,7 +3996,7 @@ export class BlockoutStudio {
             this.protocol.singleGapFocusKey = key;
             this.syncWaxModeUI();
           }
-          this.stageResults.clear();
+          this.clearStageResultsSafely();
           this.recomputeCurrentBlockout();
           return;
         }
@@ -3762,7 +4133,7 @@ export class BlockoutStudio {
       );
 
       // Invalidate cached results and compute off-main-thread (or yield 1 frame fallback) so pointerup never freezes
-      this.stageResults.clear();
+      this.clearStageResultsSafely();
       this.clearBuiltLayerKeys();
       if (this.blockoutWorker) {
         this.recomputeCurrentBlockoutAsync();
@@ -3837,7 +4208,7 @@ export class BlockoutStudio {
         if (this.protocol.contactOverrides?.[key]) {
           delete this.protocol.contactOverrides[key];
         }
-        this.stageResults.clear();
+        this.clearStageResultsSafely();
         this.recomputeCurrentBlockout();
       } else if (
         this.protocol.contactOverrides &&
@@ -3848,7 +4219,7 @@ export class BlockoutStudio {
         console.log(
           `[Clinical Blockout] Reset contact override for ${key} to auto-detected position`,
         );
-        this.stageResults.clear();
+        this.clearStageResultsSafely();
         this.recomputeCurrentBlockout();
       }
     }
@@ -3914,32 +4285,177 @@ export class BlockoutStudio {
 
     try {
       const srcIdx = this.currentStageIndex;
+      const archIsUpper = this.isUpper;
       const refStrokes = this.stageSculptStrokes.get(srcIdx);
-      // Clear downstream stage caches so they regenerate with approved protocol (+ current stage's spatial sculpt edits)
+
+      // Copy current stage's spatial sculpt edits and clear downstream cached results before batch computation
       for (let i = 0; i < totalStages; i++) {
         if (i === srcIdx) continue;
-        const pct = `${((i + 1) / totalStages) * 100}%`;
-        const text = `Processing Stage ${i + 1} of ${totalStages}...`;
-        progressBars?.forEach((b) => (b.style.width = pct));
-        progressLabels?.forEach((l) => (l.textContent = text));
-
-        // Small yield so browser UI stays responsive
-        await new Promise((r) => setTimeout(r, 40));
-
         if (refStrokes && refStrokes.length > 0) {
           this.stageSculptStrokes.set(i, refStrokes.map((s) => ({ ...s })));
         } else {
           this.stageSculptStrokes.delete(i);
         }
         this.stageSculptDeltas.delete(i);
-        // Note: For full batch slicing, stage geometries are processed using the approved protocol
-        this.stageResults.delete(i);
+      }
+      this.clearStageResultsSafely(srcIdx);
+
+      const priority = [
+        0,
+        Math.max(0, totalStages - 1),
+        Math.floor(Math.max(0, totalStages - 1) * 0.5),
+      ];
+      const stageOrder: number[] = [];
+      const seen = new Set<number>();
+      for (const idx of priority) {
+        if (idx >= 0 && idx < totalStages && !seen.has(idx)) {
+          seen.add(idx);
+          stageOrder.push(idx);
+        }
+      }
+      for (let i = 0; i < totalStages; i++) {
+        if (!seen.has(i)) {
+          seen.add(i);
+          stageOrder.push(i);
+        }
+      }
+
+      let completed = 0;
+      const updateProgress = (stageIndex: number) => {
+        completed++;
+        const pct = `${(completed / Math.max(1, totalStages)) * 100}%`;
+        const text = `Processing Stage ${stageIndex + 1} of ${totalStages} (${completed}/${totalStages})...`;
+        progressBars?.forEach((b) => (b.style.width = pct));
+        progressLabels?.forEach((l) => (l.textContent = text));
+      };
+
+      const protoSnap = this.cloneProtocolSnapshot();
+      const canUseWorkerPool =
+        typeof Worker !== "undefined" && stageOrder.length > 0;
+      let cursor = 0;
+
+      if (canUseWorkerPool) {
+        const poolSize = Math.min(2, stageOrder.length);
+        const workers: Worker[] = [];
+        for (let w = 0; w < poolSize; w++) {
+          try {
+            workers.push(
+              new Worker(new URL("./blockout-worker.ts", import.meta.url), {
+                type: "module",
+              }),
+            );
+          } catch {
+            break;
+          }
+        }
+
+        if (workers.length > 0) {
+          try {
+            await Promise.all(
+              workers.map(async (worker) => {
+                while (this.isMounted && this.isUpper === archIsUpper) {
+                  const slot = cursor++;
+                  if (slot >= stageOrder.length) break;
+                  const stageIdx = stageOrder[slot]!;
+                  const stageDef = this.manifest.treatmentStages[stageIdx];
+                  if (!stageDef) {
+                    updateProgress(stageIdx);
+                    continue;
+                  }
+                  try {
+                    const loaded = await loadStageGeometries(stageDef);
+                    if (
+                      loaded.ok &&
+                      this.isMounted &&
+                      this.isUpper === archIsUpper
+                    ) {
+                      const archGeom = this.pickArchGeometry(
+                        loaded.geometries,
+                        archIsUpper,
+                      );
+                      if (archGeom) {
+                        const res = await this.computeStageOnStandaloneWorker(
+                          worker,
+                          stageIdx,
+                          archGeom,
+                          protoSnap,
+                          this.stageSculptStrokes.get(stageIdx),
+                          true,
+                          archIsUpper,
+                        );
+                        if (
+                          res &&
+                          this.isMounted &&
+                          this.isUpper === archIsUpper
+                        ) {
+                          this.storeProtocolCache(
+                            this.buildProtocolCacheKey(stageIdx),
+                            res,
+                          );
+                          this.setStageResultCached(stageIdx, res);
+                        }
+                      }
+                    }
+                  } catch {
+                    // Individual stage fallback computes on demand
+                  }
+                  updateProgress(stageIdx);
+                }
+              }),
+            );
+          } finally {
+            for (const w of workers) {
+              try {
+                w.terminate();
+              } catch {}
+            }
+          }
+        }
+      }
+
+      if (completed === 0) {
+        const fallbackGeom = this.getBaseGeometry();
+        for (const stageIdx of stageOrder) {
+          if (!this.isMounted || this.isUpper !== archIsUpper) break;
+          const stageDef = this.manifest.treatmentStages[stageIdx];
+          let stageGeom = stageIdx === this.currentStageIndex ? fallbackGeom : null;
+          if (!stageGeom && stageDef) {
+            const loaded = await loadStageGeometries(stageDef);
+            if (loaded.ok) {
+              stageGeom = this.pickArchGeometry(loaded.geometries, archIsUpper) ?? fallbackGeom;
+            }
+          }
+          if (stageGeom) {
+            const stageNum = stageIdx + 1;
+            const res = generateBlockout(
+              stageGeom,
+              archIsUpper,
+              this.protocol,
+              stageNum,
+              `stage-${String(stageNum).padStart(2, "0")}`,
+              this.stageSculptDeltas.get(stageIdx),
+              {
+                skipMergedGeometry: true,
+                sculptStrokes: this.stageSculptStrokes.get(stageIdx),
+              },
+            );
+            this.setStageResultCached(stageIdx, res);
+          }
+          updateProgress(stageIdx);
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
 
       await this.persistProtocolNow();
 
+      const curRes = this.stageResults.get(this.currentStageIndex);
+      if (curRes && this.isMounted && this.isUpper === archIsUpper) {
+        this.applyResultTo3D(curRes);
+        this.updateMetricsDisplay(curRes);
+      }
+
       progressLabels?.forEach((l) => {
-        l.textContent = `✓ Protocol applied to all ${totalStages} transitional stages!`;
+        l.textContent = `✓ Protocol adapted & applied across all ${totalStages} stages!`;
       });
       setTimeout(() => {
         progressEls?.forEach((el) => {
@@ -3969,7 +4485,7 @@ export class BlockoutStudio {
       this.stageSculptDeltas.get(stageIdx),
       { skipMergedGeometry: false, sculptStrokes: this.stageSculptStrokes.get(stageIdx) },
     );
-    this.stageResults.set(stageIdx, full);
+    this.setStageResultCached(stageIdx, full);
     return full;
   }
 
@@ -4040,7 +4556,7 @@ export class BlockoutStudio {
           { skipMergedGeometry: false, sculptStrokes: strokes },
         );
         if (i === this.currentStageIndex) {
-          this.stageResults.set(i, res);
+          this.setStageResultCached(i, res);
         }
         list.push(res);
       }
@@ -4059,6 +4575,19 @@ export class BlockoutStudio {
     return list;
   }
 
+  private refreshPreExportStatus(): void {
+    const verifyEl = this.panelEl?.querySelector<HTMLElement>(".bo-verify-export-status");
+    if (!verifyEl) return;
+    const baseGeom = this.getBaseGeometry();
+    const result = this.stageResults.get(this.currentStageIndex);
+    const targetGeom = result?.mergedGeometry ?? baseGeom;
+    if (!targetGeom) return;
+    const pullDir = getInsertionVector(this.protocol.insertionAxis, this.isUpper);
+    const check = verifyPrintableStlMesh(targetGeom, pullDir);
+    verifyEl.textContent = check.summary;
+    verifyEl.style.color = check.passed ? "#4ade80" : "#fbbf24";
+  }
+
   private async exportCurrentStageStl(): Promise<void> {
     const result = this.ensureMergedGeometry(
       this.currentStageIndex,
@@ -4068,12 +4597,98 @@ export class BlockoutStudio {
 
     const raw = buildCombinedPrintableGeometry(result);
     const prep = prepareGeometryForPrint(raw, this.protocol.printPrep);
+    const pullDir = getInsertionVector(this.protocol.insertionAxis, this.isUpper);
+    const check = verifyPrintableStlMesh(prep, pullDir);
+    const verifyEl = this.panelEl?.querySelector<HTMLElement>(".bo-verify-export-status");
+    if (verifyEl) {
+      verifyEl.textContent = check.summary;
+      verifyEl.style.color = check.passed ? "#4ade80" : "#fbbf24";
+    }
     const pad = String(this.currentStageIndex + 1).padStart(2, "0");
     const patientName = this.manifest.patientName ?? this.manifest.caseId;
     const filename = `${patientName}_${this.isUpper ? "Upper" : "Lower"}_Stage_${pad}_Blocked.stl`;
 
     const bytes = exportBinaryStl(prep, filename);
     downloadFile(bytes, filename);
+  }
+
+  private maybeAutoOptimizeInitialAxis(): void {
+    const archKey = `${this.isUpper ? "U" : "L"}`;
+    if (this.autoOptimizedArchKeys.has(archKey)) return;
+    if (
+      Math.abs(this.protocol.insertionAxis.tiltX) > 0.01 ||
+      Math.abs(this.protocol.insertionAxis.tiltY) > 0.01
+    ) {
+      this.autoOptimizedArchKeys.add(archKey);
+      return;
+    }
+    const baseGeom = this.getBaseGeometry();
+    const pos = baseGeom?.getAttribute("position");
+    if (!baseGeom || !pos || pos.count < 200) return;
+    this.autoOptimizedArchKeys.add(archKey);
+    void this.runAutoOptimizeAxis({ skipUndo: true });
+  }
+
+  private async runAutoOptimizeAxis(opts?: { skipUndo?: boolean }): Promise<void> {
+    const baseGeom = this.getBaseGeometry();
+    if (!baseGeom) return;
+    const archAtStart = this.isUpper;
+    if (!opts?.skipUndo) {
+      this.pushProtocolUndoSnapshot();
+    }
+    const statusEl = this.panelEl?.querySelector<HTMLElement>(".bo-axis-status");
+    if (statusEl) statusEl.textContent = "Optimizing pull-off angle...";
+
+    let tiltXDeg = 0;
+    let tiltYDeg = 0;
+    let reductionPercent = 0;
+
+    if (this.blockoutWorker && this.ensureMeshRegisteredInWorker(this.currentStageIndex, baseGeom)) {
+      const jobId = ++this.workerJobSeq;
+      const meshKey = this.getStageMeshKey(this.currentStageIndex);
+      const resp = await new Promise<BlockoutWorkerResponse>((resolve, reject) => {
+        this.workerPendingJobs.set(jobId, { resolve, reject });
+        this.blockoutWorker!.postMessage({
+          type: "optimize-axis",
+          jobId,
+          meshKey,
+          isUpper: archAtStart,
+        } satisfies BlockoutWorkerRequest);
+      });
+      if (resp.axisOptimization) {
+        tiltXDeg = resp.axisOptimization.tiltXDeg;
+        tiltYDeg = resp.axisOptimization.tiltYDeg;
+        reductionPercent = resp.axisOptimization.reductionPercent;
+      }
+    } else {
+      const seg = segmentDentalArch(baseGeom);
+      const opt = optimizePullOffAxis(baseGeom, seg, archAtStart);
+      tiltXDeg = opt.tiltXDeg;
+      tiltYDeg = opt.tiltYDeg;
+      reductionPercent = opt.reductionPercent;
+    }
+
+    if (!this.isMounted || this.isUpper !== archAtStart) return;
+    this.protocol.insertionAxis.tiltX = tiltXDeg;
+    this.protocol.insertionAxis.tiltY = tiltYDeg;
+    this.protocol.insertionAxis.autoOptimize = true;
+    this.archAxisByKey.set(archAtStart ? "U" : "L", {
+      tiltX: tiltXDeg,
+      tiltY: tiltYDeg,
+      reductionPercent,
+      autoOptimize: true,
+    });
+    if (statusEl) {
+      statusEl.textContent = `Tilt (${tiltXDeg.toFixed(1)}°, ${tiltYDeg.toFixed(1)}°) • -${reductionPercent.toFixed(1)}% undercut`;
+    }
+    this.clearStageResultsSafely();
+    this.archStageCache.clear();
+    this.clearBuiltLayerKeys();
+    this.recomputeCurrentBlockoutAsync();
+    this.scheduleBackgroundPrewarm();
+    if (!opts?.skipUndo) {
+      this.schedulePersistProtocol();
+    }
   }
 
   private async exportAllStagesZip(): Promise<void> {
@@ -4171,7 +4786,7 @@ export class BlockoutStudio {
           <span class="bo-metric-val bo-metric-max">-</span>
         </div>
         <div class="bo-metric" title="Average retention depth across blocked areas">
-          <span class="bo-metric-label">Avg Retention</span>
+          <span class="bo-metric-label">Avg Undercut</span>
           <span class="bo-metric-val bo-metric-avg">-</span>
         </div>
         <div class="bo-metric" title="Total digital wax blockout area">
@@ -4346,6 +4961,11 @@ export class BlockoutStudio {
               <input type="range" class="bo-range-input bo-range-uc" min="0.00" max="1.00" step="0.05" value="${this.protocol.undercut.maxDepthMm}">
             </div>
 
+            <div style="margin: 8px 0 10px 0;">
+              <button type="button" class="bo-btn-action bo-btn-auto-axis" style="width:100%; font-size:11px; padding:6px 8px;">⚡ Auto-Optimize Pull-Off Axis</button>
+              <div class="bo-axis-status" style="font-size:10px; color:#94a3b8; margin-top:4px;">Tilt (${this.protocol.insertionAxis.tiltX.toFixed(1)}°, ${this.protocol.insertionAxis.tiltY.toFixed(1)}°)</div>
+            </div>
+
             <!-- Interactive FDI Tooth Chart -->
             <div class="bo-tooth-chart">
               <div class="bo-chart-title">Tooth-by-Tooth Exclusions (FDI)</div>
@@ -4434,6 +5054,7 @@ export class BlockoutStudio {
 
           <div class="bo-section">
             <h4 class="bo-section-title">Export Slicing Files</h4>
+            <div class="bo-verify-export-status" style="font-size:10px; color:#94a3b8; margin-bottom:6px;">Verify-Before-Export ready</div>
             <div class="bo-export-btns">
               <button type="button" class="bo-btn-export bo-btn-export-stage">Download Current Stage STL</button>
               <button type="button" class="bo-btn-export bo-btn-export-all">Export All Stages (.ZIP STLs)</button>
@@ -4643,10 +5264,14 @@ export class BlockoutStudio {
     );
     chkContrastWax?.addEventListener("change", () => {
       this.protocol.colorMode = chkContrastWax.checked ? "contrast" : "clinical";
-      this.stageResults.clear();
-      this.clearBuiltLayerKeys();
-      this.recomputeCurrentBlockoutAsync();
-      this.scheduleBackgroundPrewarm();
+      this.lastAppliedResultRef = null;
+      const curRes = this.stageResults.get(this.currentStageIndex);
+      if (curRes) {
+        this.applyResultTo3D(curRes);
+        this.viewport.requestRender?.();
+      } else {
+        this.recomputeCurrentBlockoutAsync();
+      }
     });
 
     const chkMarkers =
@@ -4756,9 +5381,7 @@ export class BlockoutStudio {
         clearTimeout(this.sliderDebounceId);
         this.sliderDebounceId = null;
       }
-      for (const k of Array.from(this.stageResults.keys())) {
-        if (k !== this.currentStageIndex) this.stageResults.delete(k);
-      }
+      this.clearStageResultsSafely(this.currentStageIndex);
       this.recomputeCurrentBlockoutAsync();
       this.scheduleBackgroundPrewarm();
     });
@@ -4769,7 +5392,7 @@ export class BlockoutStudio {
     chkBridgeSpaces?.addEventListener("change", () => {
       this.pushProtocolUndoSnapshot();
       this.protocol.interproximal.bridgeSpaces = chkBridgeSpaces.checked;
-      this.stageResults.clear();
+      this.clearStageResultsSafely();
       this.builtInterproxKey = "";
       this.recomputeCurrentBlockoutAsync();
       this.scheduleBackgroundPrewarm();
@@ -4800,9 +5423,7 @@ export class BlockoutStudio {
         clearTimeout(this.sliderDebounceId);
         this.sliderDebounceId = null;
       }
-      for (const k of Array.from(this.stageResults.keys())) {
-        if (k !== this.currentStageIndex) this.stageResults.delete(k);
-      }
+      this.clearStageResultsSafely(this.currentStageIndex);
       this.recomputeCurrentBlockoutAsync();
       this.scheduleBackgroundPrewarm();
     });
@@ -4829,14 +5450,15 @@ export class BlockoutStudio {
         clearTimeout(this.sliderDebounceId);
         this.sliderDebounceId = null;
       }
-      for (const k of Array.from(this.stageResults.keys())) {
-        if (k !== this.currentStageIndex) this.stageResults.delete(k);
-      }
+      this.clearStageResultsSafely(this.currentStageIndex);
       this.recomputeCurrentBlockoutAsync();
       this.scheduleBackgroundPrewarm();
     });
 
     // Component 4: Sculpt Tools
+    this.panelEl
+      .querySelector(".bo-btn-auto-axis")
+      ?.addEventListener("click", () => void this.runAutoOptimizeAxis());
     this.panelEl
       .querySelectorAll<HTMLButtonElement>(".bo-mode-btn")
       .forEach((btn) => {
@@ -5011,15 +5633,20 @@ export class BlockoutStudio {
       const total = this.manifest.treatmentStages.length || 1;
       if (this.currentStageIndex < total - 1) {
         const nextIdx = this.currentStageIndex + 1;
-        // If next stage's wax isn't cached yet (e.g. immediately after switching arches),
-        // wait for that stage's wax to arrive before stepping onward so wax NEVER freezes on Stage 1!
         const hasWaxReady = this.stageResults.has(nextIdx);
-        if (!hasWaxReady) {
-          this.playWaitingForStageIdx = nextIdx;
-        }
-        this.setStageIndex(nextIdx);
         if (hasWaxReady) {
+          // Atomic frame swap: wax is already cached so teeth + wax swap in the exact same frame
+          this.setStageIndex(nextIdx);
           this.scheduleNextPlayTick();
+        } else if (typeof Worker === "undefined") {
+          this.setStageIndex(nextIdx);
+          this.scheduleNextPlayTick();
+        } else {
+          // Hold current stage (teeth + wax stay locked in sync) until nextIdx wax lands, then swap atomically
+          this.playWaitingForStageIdx = nextIdx;
+          if (this.prewarmWorkers.length === 0 && this.prewarmTimerId === null) {
+            this.scheduleBackgroundPrewarm(0);
+          }
         }
       } else {
         this.stopPlayback();
@@ -5039,6 +5666,9 @@ export class BlockoutStudio {
       if (this.playIntervalId !== null) {
         clearInterval(this.playIntervalId);
         this.playIntervalId = null;
+      }
+      if (this.prewarmWorkers.length === 0) {
+        this.scheduleBackgroundPrewarm(0);
       }
       this.scheduleNextPlayTick();
     } else {
@@ -5225,6 +5855,20 @@ export class BlockoutStudio {
       areaEls?.forEach((el) => {
         el.textContent = `${result.survey!.undercutAreaMm2.toFixed(1)} mm²`;
       });
+    }
+
+    const statusEl = this.panelEl?.querySelector<HTMLElement>(".bo-axis-status");
+    if (statusEl) {
+      if (result.adaptedAxis && result.stageNumber > 1) {
+        const { tiltXDeg, tiltYDeg, reductionPercent } = result.adaptedAxis;
+        statusEl.textContent = `Stage ${result.stageNumber} Tilt (${tiltXDeg.toFixed(1)}°, ${tiltYDeg.toFixed(1)}°) • -${reductionPercent.toFixed(1)}% undercut`;
+      } else {
+        const saved = this.archAxisByKey.get(this.isUpper ? "U" : "L");
+        const tx = saved?.tiltX ?? this.protocol.insertionAxis.tiltX;
+        const ty = saved?.tiltY ?? this.protocol.insertionAxis.tiltY;
+        const pct = saved && saved.reductionPercent > 0 ? ` • -${saved.reductionPercent.toFixed(1)}% undercut` : "";
+        statusEl.textContent = `Tilt (${tx.toFixed(1)}°, ${ty.toFixed(1)}°)${pct}`;
+      }
     }
 
     // Populate 3D Model & Wax Fitting Inspector
