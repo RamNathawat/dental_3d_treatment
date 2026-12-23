@@ -885,6 +885,8 @@ export async function processDentalZipInBrowser(
   const supabase = createClient();
   const gltfExporter = new GLTFExporter();
   const isEdit = Boolean(existingCaseId);
+  let createdNewCaseId = "";
+  const uploadedStoragePaths: string[] = [];
 
   try {
     if (signal?.aborted) {
@@ -1138,7 +1140,7 @@ export async function processDentalZipInBrowser(
       // 1. Fetch previous manifest (skipping any arch marked for removal)
       try {
         const manifestRes = await fetch(
-          `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${existingCaseId}/manifest.json?t=${Date.now()}`,
+          `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${existingCaseId}/manifest.json?t=${Date.now()}`,
           { cache: "no-store" }
         );
         if (manifestRes.ok) {
@@ -1182,7 +1184,7 @@ export async function processDentalZipInBrowser(
                 name.match(/0*([1-9]\d*)[\s_.-]*(?:model|glb|stl)/i);
               if (numMatch && numMatch[1]) {
                 const n = parseInt(numMatch[1], 10);
-                const fileUrl = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${existingCaseId}/${encodeURIComponent(name)}`;
+                const fileUrl = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${existingCaseId}/${encodeURIComponent(name)}`;
                 if (needUpper && isUpper && !existingUpperAssets.has(n)) {
                   existingUpperAssets.set(n, { filename: name, url: fileUrl });
                 }
@@ -1488,6 +1490,7 @@ export async function processDentalZipInBrowser(
       }
 
       caseId = caseRow.id;
+      createdNewCaseId = caseRow.id;
     }
     let completedSteps = 0;
     const archesToProcess: ("Upper" | "Lower")[] = [];
@@ -1618,6 +1621,7 @@ export async function processDentalZipInBrowser(
               );
               if (!uploadErr) {
                 uploadSucceeded = true;
+                uploadedStoragePaths.push(task.storagePath);
                 break;
               }
               lastUploadError = uploadErr;
@@ -1955,7 +1959,7 @@ export async function processDentalZipInBrowser(
     // ── 4. Generate & Upload case manifest.json ────────────────────────────────
     onProgress("Writing case configuration and cloud manifest...", 95);
 
-    const baseStorage = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${caseId}`;
+    const baseStorage = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${caseId}`;
     const modelVersion = Date.now();
 
     const manifestData = {
@@ -2107,6 +2111,23 @@ export async function processDentalZipInBrowser(
       clinicEmail: effectiveClinicEmail,
     };
   } catch (err: any) {
+    // Roll back partially uploaded GLBs and unfinished DB row on failed/cancelled new uploads
+    if (!isEdit && createdNewCaseId) {
+      try {
+        if (uploadedStoragePaths.length > 0) {
+          for (let i = 0; i < uploadedStoragePaths.length; i += 50) {
+            await supabase.storage
+              .from("treatment-models")
+              .remove(uploadedStoragePaths.slice(i, i + 50));
+          }
+        }
+        await fetch(`/api/cases/${encodeURIComponent(createdNewCaseId)}`, {
+          method: "DELETE",
+        }).catch(() => {});
+      } catch (cleanupErr) {
+        console.warn("Failed to clean up aborted upload artifacts:", cleanupErr);
+      }
+    }
     if (signal?.aborted || err?.name === "AbortError" || String(err?.message || "").includes("cancelled")) {
       return { ok: false, error: "Upload cancelled by user." };
     }

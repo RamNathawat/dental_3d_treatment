@@ -40,10 +40,10 @@ export default function TreatmentViewerClient() {
       try {
         const supabaseUrl =
           process.env.NEXT_PUBLIC_SUPABASE_URL ||
-          "https://yrjulcwnabnhgtqebrtn.supabase.co";
+          "https://sclvmvpjklxdzvfgxbca.supabase.co";
         const supabaseKey =
           process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-          "sb_publishable_REBvv8NOv8KPkDHw3mVnnQ_rzM2165H";
+          "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InNjbHZtdnBqa2x4ZHp2Zmd4YmNhIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTgwNDM0NDIsImV4cCI6MjExMzYxOTQ0Mn0.XT6GjBWTaklB4TYv3UKEl_OQoOy6KJxo55O4ffTpcyI";
 
         // Query case metadata with no-cache headers
         const res = await fetch(

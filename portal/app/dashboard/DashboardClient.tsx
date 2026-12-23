@@ -153,7 +153,7 @@ export default function DashboardClient({
       for (const c of casesNeedingCheck) {
         try {
           const res = await fetch(
-            `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${c.id}/manifest.json?t=${Date.now()}`
+            `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${c.id}/manifest.json?t=${Date.now()}`
           );
           if (!res.ok) continue;
           const m = await res.json();
@@ -220,7 +220,7 @@ export default function DashboardClient({
       for (const c of casesNeedingCounts) {
         try {
           const res = await fetch(
-            `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${c.id}/manifest.json?t=${Date.now()}`
+            `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${c.id}/manifest.json?t=${Date.now()}`
           );
           if (!res.ok) continue;
           const manifest = await res.json();

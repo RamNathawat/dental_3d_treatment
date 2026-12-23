@@ -237,7 +237,7 @@ export default function ShareModal({
     (async () => {
       try {
         const res = await fetch(
-          `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${currentCase.id}/manifest.json?t=${Date.now()}`
+          `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${currentCase.id}/manifest.json?t=${Date.now()}`
         );
         if (!res.ok || !active) return;
         const manifest = await res.json();

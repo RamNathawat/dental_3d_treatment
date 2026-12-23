@@ -13,7 +13,7 @@ export function hasValidServiceRoleJwt(): boolean {
 export function createAdminClient(): SupabaseClient | null {
   const supabaseUrl =
     process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    "https://yrjulcwnabnhgtqebrtn.supabase.co";
+    "https://sclvmvpjklxdzvfgxbca.supabase.co";
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
   if (!serviceRoleKey || !hasValidServiceRoleJwt()) {

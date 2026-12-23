@@ -728,7 +728,7 @@ export function normalizeManifestStages(
 
     // Self-healing: if an arch is missing in the manifest stage but present in storage files, restore it
     // Guard: Do NOT restore an arch if the case was explicitly named/configured as single-arch (e.g. "[Upper]" or "[Lower]")
-    const baseStorageUrl = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${manifest.caseId}`;
+    const baseStorageUrl = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${manifest.caseId}`;
     if (!updatedUpper && allowUpperRestore && discoveredUpperByStage.size > 0) {
       const eff = Math.min(nominalStage, maxExistingUpper);
       const filename = discoveredUpperByStage.get(eff) || discoveredUpperByStage.get(maxExistingUpper);

@@ -11,7 +11,7 @@ export async function GET(
     const { caseId } = params;
 
     // 1. Try public storage URL first (fastest and requires zero auth tokens)
-    const publicUrl = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${caseId}/manifest.json?t=${Date.now()}`;
+    const publicUrl = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${caseId}/manifest.json?t=${Date.now()}`;
     const pubRes = await fetch(publicUrl, { cache: "no-store" });
     if (pubRes.ok) {
       const manifest = await pubRes.json();
@@ -95,7 +95,7 @@ export async function POST(
     // 2. Fetch existing manifest from public storage or storage client
     let existingManifest: any = {};
     try {
-      const publicUrl = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${caseId}/manifest.json?t=${Date.now()}`;
+      const publicUrl = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${caseId}/manifest.json?t=${Date.now()}`;
       const pubRes = await fetch(publicUrl);
       if (pubRes.ok) {
         existingManifest = await pubRes.json();

@@ -85,7 +85,7 @@ export default function EditNotesModal({
 
         if (!loadedNotes) {
           // Fallback to public storage manifest
-          const url = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${caseItem.id}/manifest.json?t=${Date.now()}`;
+          const url = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${caseItem.id}/manifest.json?t=${Date.now()}`;
           const sRes = await fetch(url);
           if (sRes.ok) {
             const manifest = await sRes.json();

@@ -3104,7 +3104,7 @@ export function createTreatmentApp(
 
     try {
       // 1. Try public storage manifest with cache buster
-      const storageUrl = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${caseId}/manifest.json?t=${Date.now()}`;
+      const storageUrl = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${caseId}/manifest.json?t=${Date.now()}`;
       const pubRes = await fetch(storageUrl, { cache: "no-store" });
       if (pubRes.ok) {
         const pubManifest = await pubRes.json();
@@ -3137,7 +3137,7 @@ export function createTreatmentApp(
 
     try {
       // 1. Try public storage manifest with cache buster
-      const storageUrl = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${caseId}/manifest.json?t=${Date.now()}`;
+      const storageUrl = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${caseId}/manifest.json?t=${Date.now()}`;
       const pubRes = await fetch(storageUrl, { cache: "no-store" });
       if (pubRes.ok) {
         const pubManifest = await pubRes.json();

@@ -673,7 +673,7 @@ export default function EditCaseModal({
 
       // Also update manifest.json in storage
       try {
-        const manifestUrl = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${caseItem.id}/manifest.json?t=${Date.now()}`;
+        const manifestUrl = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${caseItem.id}/manifest.json?t=${Date.now()}`;
         const mRes = await fetch(manifestUrl);
         if (mRes.ok) {
           const currentManifest = await mRes.json();

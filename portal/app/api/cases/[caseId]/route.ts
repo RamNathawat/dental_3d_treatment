@@ -117,7 +117,7 @@ export async function PATCH(
 
     // 3. Update manifest.json in Supabase Storage
     try {
-      const publicUrl = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${caseId}/manifest.json?t=${Date.now()}`;
+      const publicUrl = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${caseId}/manifest.json?t=${Date.now()}`;
       const pubRes = await fetch(publicUrl, { cache: "no-store" });
       let manifest: any = {};
       if (pubRes.ok) {

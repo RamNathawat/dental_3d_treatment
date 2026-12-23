@@ -68,7 +68,7 @@ export default function EditIprModal({
         }
 
         // Fallback to public storage URL
-        const url = `https://yrjulcwnabnhgtqebrtn.supabase.co/storage/v1/object/public/treatment-models/${caseItem.id}/manifest.json?t=${Date.now()}`;
+        const url = `https://sclvmvpjklxdzvfgxbca.supabase.co/storage/v1/object/public/treatment-models/${caseItem.id}/manifest.json?t=${Date.now()}`;
         const res = await fetch(url);
         if (res.ok) {
           const data = await res.json();
