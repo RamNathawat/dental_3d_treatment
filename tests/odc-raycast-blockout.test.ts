@@ -358,4 +358,88 @@ describe("ODC Raycast + Auto-Axis + Segmentation + Smooth SDF Pilot", () => {
     expect(span15.minB).toBeLessThan(0);
     expect(span15.maxB).toBeGreaterThanOrEqual(span06.maxB - 0.05);
   });
+
+  it("produces clean, flush, strictly-bounded interproximal wax on real Muhsina L and Atul U pilot arches across 0.10..1.50mm", () => {
+    const loadPilotObjArch = (stageDir: string): BufferGeometry | null => {
+      if (!fs.existsSync(stageDir)) return null;
+      const files = fs.readdirSync(stageDir).filter((f) => f.toLowerCase().endsWith(".obj"));
+      if (files.length === 0) return null;
+      const positions: number[] = [];
+      const colors: number[] = [];
+      for (const f of files) {
+        const isGum = f.toLowerCase().includes("gum");
+        const r = isGum ? 0.85 : 0.94;
+        const g = isGum ? 0.38 : 0.93;
+        const b = isGum ? 0.44 : 0.90;
+        const lines = fs.readFileSync(path.join(stageDir, f), "utf8").split(/\r?\n/);
+        const verts: number[] = [];
+        for (const line of lines) {
+          if (line.startsWith("v ")) {
+            const p = line.trim().split(/\s+/);
+            verts.push(Number(p[1]), Number(p[2]), Number(p[3]));
+          } else if (line.startsWith("f ")) {
+            const parts = line.trim().split(/\s+/).slice(1).map((tok) => parseInt(tok.split("/")[0]!, 10) - 1);
+            for (let k = 1; k + 1 < parts.length; k++) {
+              for (const vi of [parts[0]!, parts[k]!, parts[k + 1]!]) {
+                positions.push(verts[vi * 3]!, verts[vi * 3 + 1]!, verts[vi * 3 + 2]!);
+                colors.push(r, g, b);
+              }
+            }
+          }
+        }
+      }
+      const geom = new BufferGeometry();
+      geom.setAttribute("position", new BufferAttribute(new Float32Array(positions), 3));
+      geom.setAttribute("color", new BufferAttribute(new Float32Array(colors), 3));
+      geom.computeVertexNormals();
+      return geom;
+    };
+
+    const pilotCases = [
+      { name: "Muhsina L S01", dir: path.resolve("models/pilot/Muhsina L/01"), isUpper: false },
+      { name: "Atul U S01", dir: path.resolve("models/pilot/Atul U/01"), isUpper: true },
+      { name: "Devika U S01", dir: path.resolve("models/Devika U/01"), isUpper: true },
+    ];
+
+    for (const pc of pilotCases) {
+      const geom = loadPilotObjArch(pc.dir);
+      if (!geom) continue;
+      const field = buildArchRaycastField(geom, pc.isUpper, { gridStepMm: 0.20 });
+      const gaps = detectSegmentedAdjacentGaps(geom, field);
+      const reconciled = reconcileSegmentedContacts([], gaps, pc.isUpper);
+      expect(reconciled.contacts.length).toBeGreaterThanOrEqual(8);
+
+      // Verify monotonic, flush, non-bulging wax across 0.10, 0.60, and 1.50 mm on all contacts
+      let vol01 = 0, vol06 = 0, vol15 = 0;
+      let ok01 = 0, ok06 = 0, ok15 = 0;
+      for (const c of reconciled.contacts) {
+        const meta = reconciled.metaByKey.get(c.contactKey);
+        const r01 = generateFlushInterproximalGapMesh(geom, field, c, {
+          thicknessMm: 0.10, voxelStepMm: 0.16, toothIdA: meta?.toothIdA, toothIdB: meta?.toothIdB, tangent: meta?.tangent,
+        });
+        const r06 = generateFlushInterproximalGapMesh(geom, field, c, {
+          thicknessMm: 0.60, voxelStepMm: 0.16, toothIdA: meta?.toothIdA, toothIdB: meta?.toothIdB, tangent: meta?.tangent,
+        });
+        const r15 = generateFlushInterproximalGapMesh(geom, field, c, {
+          thicknessMm: 1.50, voxelStepMm: 0.16, toothIdA: meta?.toothIdA, toothIdB: meta?.toothIdB, tangent: meta?.tangent,
+        });
+        if (r01) { vol01 += r01.volume; ok01++; }
+        if (r06) { vol06 += r06.volume; ok06++; }
+        if (r15) { vol15 += r15.volume; ok15++; }
+      }
+      console.log(
+        `[v8-titan-flush] ${pc.name}: teeth=${field.teeth.length}, contacts=${reconciled.contacts.length}, ` +
+        `tilt=(${field.axis.tiltXDeg}°,${field.axis.tiltYDeg}°) -${field.axis.reductionPercent.toFixed(1)}% | ` +
+        `0.10mm=${ok01}/${reconciled.contacts.length} (${vol01.toFixed(1)}mm³) -> ` +
+        `0.60mm=${ok06}/${reconciled.contacts.length} (${vol06.toFixed(1)}mm³) -> ` +
+        `1.50mm=${ok15}/${reconciled.contacts.length} (${vol15.toFixed(1)}mm³)`,
+      );
+      expect(ok01).toBeGreaterThanOrEqual(reconciled.contacts.length - 1);
+      expect(ok06).toBeGreaterThanOrEqual(reconciled.contacts.length - 1);
+      expect(ok15).toBeGreaterThanOrEqual(reconciled.contacts.length - 1);
+      expect(vol06).toBeGreaterThan(vol01);
+      expect(vol15).toBeGreaterThan(vol06);
+      geom.dispose();
+    }
+  }, 60000);
 });

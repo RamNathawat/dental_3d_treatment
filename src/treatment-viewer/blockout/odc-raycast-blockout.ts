@@ -248,7 +248,7 @@ export function segmentDentalArch(
         }
       }
     }
-    if (qTail >= 25) {
+    if (qTail >= 80) {
       const list: number[] = new Array(qTail);
       for (let qi = 0; qi < qTail; qi++) list[qi] = queue[qi]!;
       compSizes.push(qTail);
@@ -357,7 +357,7 @@ export function segmentDentalArch(
             if (sig[k]! > rightPeak) rightPeak = sig[k]!;
           }
           const prominence = Math.min(leftPeak, rightPeak) - v;
-          if (prominence > 0.48) {
+          if (prominence > 0.40) {
             const thValley = minTh + b * binStep;
             if (valleys.length === 0 || thValley - valleys[valleys.length - 1]! >= 0.12) {
               valleys.push(thValley);
@@ -849,9 +849,9 @@ function extractWatertightSurfaceNets(
       posArr[v * 3 + 2] = vz + factor * (sumZ[v]! * inv - vz);
     }
   };
-  for (let pass = 0; pass < 10; pass++) {
-    taubinPass(0.50);
-    taubinPass(-0.51);
+  for (let pass = 0; pass < 8; pass++) {
+    taubinPass(0.48);
+    taubinPass(-0.49);
   }
 
   const geom = new BufferGeometry();
@@ -2091,10 +2091,11 @@ export function detectSegmentedAdjacentGaps(
  * Merges segmented-arch adjacent gaps into detectMeshContacts() output so 0 real
  * embrasures are ever missed while preserving existing FDI keys & Contact Markers.
  */
-function hasEnamelOnBothSides(
+export function hasEnamelOnBothSides(
   geometry: BufferGeometry,
   rayField: ArchRaycastField,
   c: DetectedContact,
+  allowFusedTeeth = false,
 ): boolean {
   const pos = geometry.getAttribute("position") as BufferAttribute | undefined;
   if (!pos || rayField.segmentation.enamelTriCount === 0) return true;
@@ -2115,7 +2116,7 @@ function hasEnamelOnBothSides(
   const cjMin = Math.max(0, Math.floor((v - R - v0) / enamelCellSize));
   const cjMax = Math.min(enamelCellNv - 1, Math.floor((v + R - v0) / enamelCellSize));
   let left = 0, right = 0;
-  const checkDistinctTeeth = rayField.teeth.length >= 6;
+  const checkDistinctTeeth = !allowFusedTeeth && rayField.teeth.length >= 6;
   const leftToothCounts = checkDistinctTeeth ? new Map<number, number>() : null;
   const rightToothCounts = checkDistinctTeeth ? new Map<number, number>() : null;
   const triToothId = rayField.segmentation.triToothId;
@@ -2338,7 +2339,46 @@ export function reconcileSegmentedContacts(
     }
   }
 
-  return { contacts: merged, metaByKey };
+  // Prioritize segmented tooth-pair contacts ahead of unmatched legacy contacts so deduplication
+  // always keeps the exact segmented gap (with toothIdA/toothIdB & tangent) and drops stacked
+  // legacy duplicates on crowded lower incisors.
+  const ordered: DetectedContact[] = [];
+  for (let i = 0; i < merged.length; i++) {
+    if (i >= origExistingCount || matchedExisting.has(i)) {
+      ordered.push(merged[i]!);
+    }
+  }
+  const segCount = ordered.length;
+  for (let i = 0; i < origExistingCount; i++) {
+    if (!matchedExisting.has(i)) {
+      ordered.push(merged[i]!);
+    }
+  }
+
+  // Deduplicate spatially overlapping contacts (< 3.4 mm for unmatched legacy vs segmented,
+  // < 2.8 mm otherwise) so crowded lower incisors never stack duplicate wedges on one embrasure.
+  const deduped: DetectedContact[] = [];
+  for (let i = 0; i < ordered.length; i++) {
+    const c = ordered[i]!;
+    const isUnmatchedLegacy = i >= segCount;
+    const minDist = isUnmatchedLegacy && segCount >= 8 ? 3.8 : 2.8;
+    const minDistSq = minDist * minDist;
+    let dup = false;
+    for (let j = 0; j < deduped.length; j++) {
+      const prev = deduped[j]!;
+      const dx = prev.position[0] - c.position[0];
+      const dz = prev.position[2] - c.position[2];
+      if (dx * dx + dz * dz < minDistSq) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      deduped.push({ ...c, index: deduped.length });
+    }
+  }
+
+  return { contacts: deduped, metaByKey };
 }
 
 /** Diagnostic: reason the last generateFlushInterproximalGapMesh() call returned null. */
@@ -2393,7 +2433,7 @@ export function generateFlushInterproximalGapMesh(
   options: FlushInterproximalMeshOptions = {},
 ): FlushInterproximalMeshResult | null {
   const thicknessMm = Math.max(0.10, Math.min(1.50, options.thicknessMm ?? 0.60));
-  const voxelStep = Math.max(0.11, Math.min(0.24, options.voxelStepMm ?? 0.20));
+  const voxelStep = Math.max(0.11, Math.min(0.24, options.voxelStepMm ?? 0.16));
   const { pullDir, teeth, toothMap, toothTriOffsets, toothTriIds, attachmentTris } = rayField;
 
   let px = contact.position[0];
@@ -2442,7 +2482,7 @@ export function generateFlushInterproximalGapMesh(
   const ds = 0.14;
   const nS = Math.round((2 * sHalfSpan) / ds) + 1;
   const sProfMin = -sHalfSpan;
-  const bWindow = isAnt ? 5.8 : 6.8;
+  const bWindow = isAnt ? 5.8 : 9.5;
 
   let midU = px * rayField.uAxis.x + py * rayField.uAxis.y + pz * rayField.uAxis.z;
   let midV = px * rayField.vAxis.x + py * rayField.vAxis.y + pz * rayField.vAxis.z;
@@ -2516,10 +2556,16 @@ export function generateFlushInterproximalGapMesh(
   if (smpS.length < 40) { flushGapFailReason = "few-samples"; return null; }
 
   let locMinH = Infinity, locMaxH = -Infinity;
+  let proxMinH = Infinity;
   for (let i = 0; i < smpH.length; i++) {
-    if (smpH[i]! < locMinH) locMinH = smpH[i]!;
-    if (smpH[i]! > locMaxH) locMaxH = smpH[i]!;
+    const hv = smpH[i]!;
+    if (hv < locMinH) locMinH = hv;
+    if (hv > locMaxH) locMaxH = hv;
+    if (Math.abs(smpS[i]!) <= 1.25 && hv < proxMinH) {
+      proxMinH = hv;
+    }
   }
+  if (!Number.isFinite(proxMinH)) proxMinH = locMinH;
 
   // Determine if distinct per-tooth IDs cleanly separate overlapping crowns (e.g. Muhsina U 12-11)
   let useExplicitIds = false;
@@ -2549,6 +2595,30 @@ export function generateFlushInterproximalGapMesh(
       } else {
         expIdA = options.toothIdB;
         expIdB = options.toothIdA;
+      }
+      // Re-center mesiodistal origin (s = 0) onto the true seam between Tooth A & Tooth B
+      // while preserving the user's buccal-lingual (b) placement so dragging a marker slightly
+      // onto one crown never kills the wax by drifting off-seam.
+      let maxSA = -Infinity;
+      let minSB = Infinity;
+      for (let i = 0; i < smpS.length; i++) {
+        const sv = smpS[i]!;
+        if (Math.abs(sv) > 2.6) continue;
+        if (smpOwner[i] === expIdA && sv > maxSA) maxSA = sv;
+        else if (smpOwner[i] === expIdB && sv < minSB) minSB = sv;
+      }
+      if (Number.isFinite(maxSA) && Number.isFinite(minSB)) {
+        const seamShift = (maxSA + minSB) * 0.5;
+        if (Math.abs(seamShift) > 0.25 && Math.abs(seamShift) <= 2.2) {
+          px += seamShift * eS.x;
+          py += seamShift * eS.y;
+          pz += seamShift * eS.z;
+          cS += seamShift;
+          for (let i = 0; i < smpS.length; i++) smpS[i] = smpS[i]! - seamShift;
+          for (let i = 0; i < triVerts.length; i += 3) triVerts[i] = triVerts[i]! - seamShift;
+          midU = px * rayField.uAxis.x + py * rayField.uAxis.y + pz * rayField.uAxis.z;
+          midV = px * rayField.vAxis.x + py * rayField.vAxis.y + pz * rayField.vAxis.z;
+        }
       }
     }
   }
@@ -2724,9 +2794,13 @@ export function generateFlushInterproximalGapMesh(
     globalCeilMax = Math.max(globalCeilMax, aClamp, bClamp);
   }
 
-  // Anchor bottom floor cleanly into the gingival papilla (prevents floating teardrops / papilla air gaps)
-  // while capping vertical overshoot so anterior midline wax never climbs high onto labial gingiva.
-  const hFloorBase = Math.max(gumAtCenter - 0.72, Math.min(gumAtCenter, locMinH) - 0.65);
+  // Anchor bottom of voxel grid deep enough to reach the curved buccal/palatal gingival scallop
+  // (Math.min ensures we always reach at least 2.2-2.4 mm below gumAtCenter instead of getting
+  // clamped at gumAtCenter - 0.85 into a flat horizontal shelf floating short of high gums!).
+  const hFloorBase = Math.min(
+    gumAtCenter - (isAnt ? 2.20 : 2.40),
+    locMinH - 0.85,
+  );
   if (globalCeilMax <= hFloorBase + 0.40 || globalMaxB <= globalMinB + 0.4) {
     flushGapFailReason = "ceil-or-width";
     return null;
@@ -3061,10 +3135,10 @@ export function generateFlushInterproximalGapMesh(
       let own = columnGumTopH(rayField, wu, wv);
       const botE = colEnamelBotH[cIdx]!;
       if (!Number.isFinite(own)) {
-        // Check 1-cell neighborhood first; allow 2-cell (0.48mm) fallback strictly when local enamel
-        // already exists above this column so proclined/crowded incisors never lose cervical support
-        // while pure empty air in front of incisal edges stays unsupported.
-        const maxGumSearchRad = Number.isFinite(botE) ? 2 : 1;
+        // Search up to 6 ray-grid cells (~1.4mm) when local enamel exists above this column so
+        // proclined/stepped incisors follow the ACTUAL curved pink labial gingiva instead of
+        // getting chopped by a flat horizontal fallback plane floating short of the gum!
+        const maxGumSearchRad = Number.isFinite(botE) ? 6 : 2;
         let bestD2 = Infinity;
         for (let du = -maxGumSearchRad; du <= maxGumSearchRad; du++) {
           const ui = uiC + du;
@@ -3089,17 +3163,24 @@ export function generateFlushInterproximalGapMesh(
       if (isAnt && !Number.isFinite(own) && (!Number.isFinite(botE) || botE > gumAtCenter + 0.55)) {
         colHasArchSupport[cIdx] = 0;
       }
-      // Seat anterior & posterior wax cleanly all the way down to the actual gingival papilla/sulcus
-      const floorBandMin = gumAtCenter - (isAnt ? 2.95 : 3.25);
+      // Seat anterior & posterior wax solidly INTO the actual curved gingival margin (-0.28 mm):
+      // Anchor floorBandMin to `proxMinH - 0.25` (enamel strictly within |s| <= 1.25 mm of the
+      // interproximal gap, NOT the mid-facial gingival zenith at |s| = 3 mm) so labial wax reaches
+      // the full interdental papilla on proclined arches (Devika U) without climbing up onto the
+      // pink gingiva above the papilla (Muhsina U Stage 33).
+      const floorBandMin = Math.min(
+        gumAtCenter - (isAnt ? 2.15 : 2.35),
+        proxMinH - 0.25,
+      );
       let floorRef = Number.isFinite(own)
-        ? Math.max(own - 0.12, floorBandMin)
+        ? Math.max(own - 0.28, floorBandMin)
         : Number.isFinite(botE)
-          ? Math.max(botE - 0.20, floorBandMin)
+          ? Math.max(botE - 0.35, floorBandMin)
           : floorBandMin;
-      if (colIsPureGum[cIdx] === 1 && Math.abs(s) > (isAnt ? 1.05 : 1.25)) {
-        floorRef = Math.max(floorRef, Number.isFinite(own) ? own : gumAtCenter - 0.65);
+      if (colIsPureGum[cIdx] === 1 && Math.abs(s) > (isAnt ? 0.95 : 1.20)) {
+        floorRef = Math.max(floorRef, Number.isFinite(own) ? own - 0.05 : gumAtCenter - 0.50);
       }
-      colFloor[cIdx] = floorRef + 0.02;
+      colFloor[cIdx] = floorRef;
     }
   }
 
@@ -3128,13 +3209,9 @@ export function generateFlushInterproximalGapMesh(
         }
       }
     }
-    // When Wax Thickness > 0.60mm pushes slightly forward/back in the center embrasure corridor,
-    // allow up to 2 voxel columns of smooth b-support continuation from bridged neighbors so the
-    // slider grows smoothly instead of hitting a sharp vertical support cliff.
-    const plumpSteps =
-      rayField.segmentation.gumTriCount > 0 && thicknessMm > 0.60
-        ? Math.min(2, Math.ceil(((thicknessMm - 0.60) / 0.90) * 0.42 / voxelStep))
-        : 0;
+    // Keep support strictly inside the real interproximal arch envelope — never expand
+    // outward into free air past the convex-hull tangent line at high thickness values.
+    const plumpSteps = 0;
     for (let step = 0; step < plumpSteps; step++) {
       const prevSup = new Uint8Array(colHasArchSupport);
       for (let isV = 1; isV < nVs - 1; isV++) {
@@ -3180,11 +3257,15 @@ export function generateFlushInterproximalGapMesh(
     colFloor.set(smFloor);
   }
 
-  const dipMm = thicknessMm < 0.60 ? (1 - Math.max(0.15, thicknessMm / 0.60)) * 0.42 : 0.0;
+  // Titan-standard thickness mapping (0.10 mm -> 1.50 mm):
+  //   - At 1.50 mm: 100% flush right up to the 2D convex-hull tangent line (ZERO outward bulge).
+  //   - At 0.60 mm (default): smooth, slight concave meniscus inside the embrasure valley.
+  //   - At 0.10 mm: conservative recessed fill strictly in the open center, still seated flush
+  //     against both adjacent tooth walls with ZERO air gap.
+  const fillFrac = Math.max(0, Math.min(1, (thicknessMm - 0.10) / 1.40));
+  const dipMm = (1 - fillFrac) * 0.34;
   const flushInsetMm = 0.0;
-  // Make Wax Thickness slider give smooth, predictable embrasure fullness from 0.60mm up to 1.50mm
-  // calibrated to match the live GPU preview without snapping back.
-  const centerPlumpMm = thicknessMm > 0.60 ? ((thicknessMm - 0.60) / 0.90) * 0.44 : 0.0;
+  const centerPlumpMm = 0.0;
   const hullBaseS = sProfMin + sBinLo * ds;
 
   const evalHullAt = (s: number, ih0: number, ih1: number, fH: number) => {
@@ -3242,13 +3323,14 @@ export function generateFlushInterproximalGapMesh(
 
       const eTop = colEnamelTopH[cIdx]!;
       if (Number.isFinite(eTop)) {
-        // Guard crown cusps, occlusal tables, and deep posterior triangular fossae strictly below eTop,
-        // while keeping low cervical proximal shoulders seated tightly (-0.03mm) for zero dark seam.
-        const nearOcclusalRidge =
-          eTop >= localCeil - 0.12 || (!isAnt && eTop >= gumAtCenter + 1.8);
-        colRoofGuard[cIdx] = nearOcclusalRidge
-          ? eTop - (isAnt ? 0.16 : 0.22)
-          : eTop - 0.03;
+        // Always guard every posterior enamel column strictly below eTop (-0.22 mm) so auto and
+        // dragged molar markers can NEVER bleed onto occlusal cusps or triangular fossae.
+        // On anterior teeth, guard upper incisal/marginal ridges (eTop >= localCeil - 0.12) while
+        // letting colLocalCeil smoothly cap sloped crowded incisor walls without organ-pipe steps.
+        const nearOcclusalRidge = !isAnt || eTop >= localCeil - 0.12;
+        if (nearOcclusalRidge) {
+          colRoofGuard[cIdx] = eTop - (isAnt ? 0.16 : 0.22);
+        }
       }
     }
   }
@@ -3308,37 +3390,43 @@ export function generateFlushInterproximalGapMesh(
         const gapBuc = Number.isFinite(exBuc) ? Math.max(0, uVal - exBuc) : 1.0;
         const gapLing = Number.isFinite(exLing) ? Math.max(0, exLing - lVal) : 1.0;
 
-        // Keep outer labial/buccal enamel strictly bleed-free while preserving inner palatal/lingual
-        // posterior pockets (which sit lower/tighter on the palatal gumline).
-        const openFracB = Math.max(0, Math.min(1, (gapBuc - 0.06) / 0.14));
-        const openFracL = Math.max(0, Math.min(1, (gapLing - 0.03) / 0.11));
+        // Keep outer labial/buccal enamel strictly bleed-free while keeping the wax embedded
+        // flush against both tooth walls with ZERO air gap even at 0.10 mm thickness.
+        const openFracB = Math.max(0, Math.min(1, (gapBuc - 0.05) / 0.14));
+        const openFracL = Math.max(0, Math.min(1, (gapLing - 0.025) / 0.11));
 
         const absS = Math.abs(s);
-        const trimScale = Math.max(0.32, 1 - thickExtra * 0.72);
-        const sFade = Math.min(1, Math.max(0, absS - 0.30) / 0.45);
-        const sideTrimB = (1 - openFracB) * (0.13 + sFade * 0.12 * trimScale);
-        const sideTrimL = (1 - openFracL) * (0.08 + sFade * 0.09 * trimScale);
+        // Never seed stray wax blobs on smooth convex tooth flanks far outside the embrasure valley
+        if (openFracB < 0.06 && openFracL < 0.06 && absS > 0.72) continue;
+
+        const sFade = Math.min(1, Math.max(0, absS - 0.45) / 0.45);
+        // Zero inset inside the central contact crease (|s| <= 0.45 mm) so wax hugs the tooth
+        // contact seamlessly with zero pink V-slit; gentle inset only on outer convex crown flanks.
+        const sideTrimB = (1 - openFracB) * sFade * 0.08;
+        const sideTrimL = (1 - openFracL) * sFade * 0.05;
 
         const spanTot = Math.max(0.4, sMaxH - sMinH);
         const tS = Math.max(0, Math.min(1, (s - sMinH) / spanTot));
         const archSin = Math.sin(Math.PI * tS);
-        // Organic molten-wax meniscus: feathered upper taper below the contact + gentle cervical widening
-        // (eliminates boxy flat-top bricks while keeping strictly >= 0 deg pull-off draft).
+        // Organic molten-wax meniscus: feathered upper taper below the contact while staying
+        // strictly <= the 2D convex-hull tangent line at every thickness (0.10 - 1.50 mm).
         const colSpanH = Math.max(0.6, colTopBound - gFloor);
         const hFrac = Math.max(0, Math.min(1, (h - gFloor) / colSpanH));
         const topTaper =
-          hFrac > 0.56
-            ? Math.pow((hFrac - 0.56) / 0.44, 1.55) * (isAnt ? 0.24 : 0.20) * (1 - Math.min(0.55, thickExtra * 0.55))
+          hFrac > 0.58
+            ? Math.pow((hFrac - 0.58) / 0.42, 1.55) * (isAnt ? 0.22 : 0.18) * (1 - fillFrac * 0.65)
             : 0;
-        const meniscusRecess = thicknessMm <= 0.65 ? 0.09 * hFrac * archSin : 0;
+        const meniscusRecess = (1 - fillFrac) * 0.07 * hFrac * archSin;
         const meniscusB = openFracB * (topTaper + meniscusRecess);
         const meniscusL = openFracL * (topTaper + meniscusRecess);
 
-        // Smooth plump envelope avoids vertical openFrac dips down the middle of convex anterior crowns
-        const plumpEnvB = centerPlumpMm > 0 ? Math.max(openFracB, 0.35 * archSin) : openFracB;
-        const plumpEnvL = centerPlumpMm > 0 ? Math.max(openFracL, 0.35 * archSin) : openFracL;
-        const effU = uVal + plumpEnvB * (centerPlumpMm - dipMm) * archSin - sideTrimB - meniscusB - flushInsetMm;
-        const effL = lVal - plumpEnvL * (centerPlumpMm - dipMm) * archSin + sideTrimL + meniscusL + flushInsetMm;
+        // Apply dipMm ONLY in the open center of the embrasure (quadratic openFrac falloff and
+        // capped to <= 42% of the local pocket depth) so wax NEVER detaches from tooth walls at 0.10 mm.
+        const dipB = Math.min(dipMm * openFracB * openFracB * archSin, gapBuc * 0.42);
+        const dipL = Math.min(dipMm * openFracL * openFracL * archSin, gapLing * 0.42);
+        void centerPlumpMm;
+        const effU = uVal - dipB - sideTrimB - meniscusB - flushInsetMm;
+        const effL = lVal + dipL + sideTrimL + meniscusL + flushInsetMm;
 
         const dBuccal = effU - b;
         const dLing = b - effL;
@@ -3401,7 +3489,19 @@ export function generateFlushInterproximalGapMesh(
         }
         const aboveVal = phi[baseOff + ihV + 1]!;
         if (aboveVal > 0.01) {
-          const extruded = Math.min(aboveVal, h - gFloor);
+          // Keep vertical pull-axis extrusion strictly inside the local height-slice convex hull
+          // (lVal <= b <= uVal) so proclined/tilted incisors NEVER extrude a protruding cyan ledge
+          // out in front of the labial tooth surface or pink gingival margin.
+          const b = b0 + ibV * voxelStep;
+          const hf = (h - hBandMin) / dh;
+          const ih0 = Math.max(0, Math.min(nH - 2, Math.floor(hf)));
+          const ih1 = ih0 + 1;
+          const fH = Math.max(0, Math.min(1, hf - ih0));
+          const { uVal, lVal } = evalHullAt(s, ih0, ih1, fH);
+          if (!Number.isFinite(uVal) || !Number.isFinite(lVal)) continue;
+          const dHull = Math.min(uVal - b, b - lVal);
+          if (dHull <= 0) continue;
+          const extruded = Math.min(aboveVal, h - gFloor, dHull);
           if (extruded > phi[baseOff + ihV]!) {
             phi[baseOff + ihV] = extruded;
           }
@@ -3473,9 +3573,10 @@ export function generateFlushInterproximalGapMesh(
         const bOff = sOff + ibV * strideB;
         const eTop = colEnamelTopH[cIdx]!;
         const localCeil = colLocalCeil[cIdx]!;
-        const hardEnamelRoof = Number.isFinite(eTop)
-          ? (eTop >= localCeil - 0.12 ? eTop - 0.12 : eTop - 0.03)
-          : Infinity;
+        const hardEnamelRoof =
+          Number.isFinite(eTop) && (!isAnt || eTop >= localCeil - 0.12)
+            ? eTop - (isAnt ? 0.14 : 0.18)
+            : Infinity;
         for (let ihV = 1; ihV < nVh - 1; ihV++) {
           const idx = bOff + ihV;
           const vC = tmp[idx]!;
@@ -3534,11 +3635,12 @@ export function generateFlushInterproximalGapMesh(
         }
       }
     }
-    // Preserve genuine palatal/lingual cervical embrasure triangles inside the interdental corridor
-    // independently of how large the labial wedge is, while still pruning tiny noise crumbs.
+    // Preserve genuine palatal/lingual cervical embrasure triangles inside the interdental col
+    // (|s| <= 0.85 mm) even on tight intermediate stages, while aggressively pruning detached stray blobs
+    // sitting on smooth tooth flanks (|s| > 0.85 mm).
     const voxelVol = voxelStep * voxelStep * voxelStep;
-    const minCorridorVoxels = Math.max(14, Math.round(0.12 / voxelVol));
-    const minExteriorVoxels = Math.max(24, Math.floor(maxComp * 0.10));
+    const minCorridorVoxels = Math.max(12, Math.round(0.10 / voxelVol));
+    const minExteriorVoxels = Math.max(48, Math.floor(maxComp * 0.35));
     for (let ci = 0; ci < comps.length; ci++) {
       const comp = comps[ci]!;
       let sumS = 0;
@@ -3547,7 +3649,7 @@ export function generateFlushInterproximalGapMesh(
         sumS += s0 + isV * voxelStep;
       }
       const meanAbsS = Math.abs(sumS / Math.max(1, comp.length));
-      const threshold = meanAbsS <= 1.25 ? minCorridorVoxels : minExteriorVoxels;
+      const threshold = meanAbsS <= 0.85 ? minCorridorVoxels : minExteriorVoxels;
       if (comp.length >= threshold) continue;
       for (let k = 0; k < comp.length; k++) {
         phi[comp[k]!] = -voxelStep;
@@ -3596,7 +3698,7 @@ export function generateFlushInterproximalGapMesh(
   }
 
   const finalVol = Math.abs(vol6) / 6;
-  if (outPos.length < 36 || finalVol < 1.2) {
+  if (outPos.length < 36 || finalVol < 0.35) {
     flushGapFailReason = "tiny-volume";
     return null;
   }

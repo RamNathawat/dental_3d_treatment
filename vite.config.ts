@@ -49,6 +49,7 @@ export default defineConfig({
   build: {
     target: "es2022",
     sourcemap: true,
+    copyPublicDir: false,
     // Multi-page: the original jaw-scan viewer and the new treatment viewer.
     rollupOptions: {
       input: {

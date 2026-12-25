@@ -202,6 +202,7 @@ export class BlockoutStudio {
 
   // Draggable Contact Markers Interaction
   private isAddingContactMode = false;
+  private isRemovingContactMode = false;
   private activeDraggedMarker: Mesh | null = null;
   private dragStartPos = new Vector3();
   private hoveredMarker: Mesh | null = null;
@@ -3457,8 +3458,8 @@ export class BlockoutStudio {
     // Dispose old markers only when marker configuration actually changed
     const activeFocus =
       this.selectedContactKey || (this.isUpper ? "11-21" : "41-31");
-    const contactsList = result.fittingSummary?.contacts;
-    const nextMarkersKey = this.showContactMarkers && contactsList && contactsList.length > 0
+    const contactsList = this.filterActiveContacts(result.fittingSummary?.contacts);
+    const nextMarkersKey = this.showContactMarkers && contactsList.length > 0
       ? `${this.currentStageIndex}|${activeFocus}|${contactsList.map((c) => `${c.contactKey}:${c.contactPoint[0]},${c.contactPoint[1]},${c.contactPoint[2]}:${Boolean(this.protocol.contactOverrides?.[c.contactKey])}`).join(";")}`
       : "hidden";
 
@@ -3665,7 +3666,7 @@ export class BlockoutStudio {
           (result.interproximalOverlayGeometry || result.interproximalGeometry)
         ) {
           const focusKey = this.protocol.singleGapFocusKey;
-          for (const c of result.fittingSummary?.contacts ?? []) {
+          for (const c of contactsList) {
             if (!focusKey || focusKey === "all" || focusKey === c.contactKey) {
               wedgeKeys.add(c.contactKey);
             }
@@ -3675,7 +3676,7 @@ export class BlockoutStudio {
           undercutDepths: result.survey.depths,
           isGumVertex: pre?.isGumVertex,
           isUpper: this.isUpper,
-          contacts: result.fittingSummary?.contacts ?? [],
+          contacts: contactsList,
           hasInterproximalWedgeKeys: wedgeKeys,
           archFrame: pre
             ? {
@@ -4015,6 +4016,49 @@ export class BlockoutStudio {
 
     let hitMarker: Mesh | null = hits.length > 0 && hits[0] ? (hits[0].object as Mesh) : null;
 
+    if (hitMarker && this.isRemovingContactMode) {
+      const key = hitMarker.userData?.contactKey as string | undefined;
+      if (key) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        this.pushProtocolUndoSnapshot();
+        const isCustom = Boolean(
+          this.protocol.customContacts?.some((c) => c.key === key),
+        );
+        if (isCustom) {
+          this.protocol.customContacts = (
+            this.protocol.customContacts ?? []
+          ).filter((c) => c.key !== key);
+        } else {
+          if (!this.protocol.disabledContacts) {
+            this.protocol.disabledContacts = {};
+          }
+          this.protocol.disabledContacts[key] = true;
+        }
+        if (this.protocol.contactOverrides?.[key]) {
+          delete this.protocol.contactOverrides[key];
+        }
+        if (this.selectedContactKey === key) {
+          this.selectedContactKey = null;
+        }
+        if (this.protocol.singleGapFocusKey === key) {
+          this.protocol.singleGapFocusKey = "all";
+          this.syncWaxModeUI();
+        }
+        // Immediately hide & remove the clicked marker sphere on the click frame so
+        // deletion feels instant and never flickers before the async worker finishes.
+        if (this.contactMarkersGroup && hitMarker.parent === this.contactMarkersGroup) {
+          this.contactMarkersGroup.remove(hitMarker);
+        }
+        this.lastMarkersKey = "";
+        this.setRemovingContactMode(false);
+        this.clearStageResultsSafely();
+        this.recomputeCurrentBlockout();
+        return;
+      }
+    }
+
     // On touchscreens/iPads, forgive slightly offset fingertip taps within 28px of a marker sphere
     if (!hitMarker && e.pointerType === "touch") {
       const rect = domEl.getBoundingClientRect();
@@ -4226,6 +4270,9 @@ export class BlockoutStudio {
   }
 
   private setAddingContactMode(enabled: boolean): void {
+    if (enabled && this.isRemovingContactMode) {
+      this.setRemovingContactMode(false);
+    }
     this.isAddingContactMode = enabled;
     if (enabled && !this.showContactMarkers) {
       this.toggleContactMarkers(true);
@@ -4245,6 +4292,34 @@ export class BlockoutStudio {
     const domEl = this.markerBoundTarget ?? this.getCanvasDomElement();
     if (domEl) {
       domEl.style.cursor = enabled ? "crosshair" : "default";
+    }
+  }
+
+  private setRemovingContactMode(enabled: boolean): void {
+    if (enabled && this.isAddingContactMode) {
+      this.setAddingContactMode(false);
+    }
+    this.isRemovingContactMode = enabled;
+    if (enabled && !this.showContactMarkers) {
+      this.toggleContactMarkers(true);
+    }
+    this.container
+      ?.querySelectorAll<HTMLButtonElement>(".bo-btn-remove-contact")
+      .forEach((btn) => {
+        btn.textContent = enabled
+          ? "Click Marker to Remove (Cancel)"
+          : "- Remove Marker";
+        btn.style.background = enabled
+          ? "rgba(239,68,68,0.28)"
+          : "rgba(239,68,68,0.14)";
+        btn.style.borderColor = enabled
+          ? "rgba(248,113,113,0.75)"
+          : "rgba(248,113,113,0.4)";
+        btn.style.color = enabled ? "#fecaca" : "#f87171";
+      });
+    const domEl = this.markerBoundTarget ?? this.getCanvasDomElement();
+    if (domEl) {
+      domEl.style.cursor = enabled ? "pointer" : "default";
     }
   }
 
@@ -4838,6 +4913,7 @@ export class BlockoutStudio {
                 <span>💡 Drag markers in 3D • Dbl-click to reset/remove</span>
                 <div style="display: flex; gap: 4px; flex-shrink: 0;">
                   <button type="button" class="bo-btn-add-contact" style="background: rgba(14,165,233,0.18); border: 1px solid rgba(56,189,248,0.45); color: #38bdf8; border-radius: 3px; font-size: 10px; font-weight: 600; padding: 2px 7px; cursor: pointer;">+ Add Marker</button>
+                  <button type="button" class="bo-btn-remove-contact" style="background: rgba(239,68,68,0.14); border: 1px solid rgba(248,113,113,0.4); color: #f87171; border-radius: 3px; font-size: 10px; font-weight: 600; padding: 2px 7px; cursor: pointer;">- Remove Marker</button>
                   <button type="button" class="bo-btn-copy-coords" style="display: none; background: rgba(250,204,21,0.15); border: 1px solid rgba(250,204,21,0.3); color: #fde047; border-radius: 3px; font-size: 9px; padding: 2px 6px; cursor: pointer;">📋 Copy Coords</button>
                 </div>
               </div>
@@ -5577,6 +5653,15 @@ export class BlockoutStudio {
         });
       });
 
+    // Remove Contact Marker (custom or auto-detected)
+    this.panelEl
+      .querySelectorAll<HTMLButtonElement>(".bo-btn-remove-contact")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          this.setRemovingContactMode(!this.isRemovingContactMode);
+        });
+      });
+
     // Copy Tuned Contact Coordinates
     this.panelEl
       .querySelectorAll<HTMLButtonElement>(".bo-btn-copy-coords")
@@ -5913,13 +5998,14 @@ export class BlockoutStudio {
         el.textContent = `${summary.sealedContacts} / ${summary.totalContacts} (${isAllSealed ? "100%" : Math.round((summary.sealedContacts / Math.max(1, summary.totalContacts)) * 100) + "%"})`;
       });
 
+      const activeSummaryContacts = this.filterActiveContacts(summary.contacts);
       badgeEls?.forEach((el) => {
         (el as HTMLElement).style.background = "#0284c7";
-        el.textContent = `✓ ${summary.contacts.length} Contacts Found`;
+        el.textContent = `✓ ${activeSummaryContacts.length} Contacts Found`;
       });
 
-      if (!this.isPlaying && tableBodyEls && summary.contacts.length > 0) {
-        const rowsHtml = summary.contacts
+      if (!this.isPlaying && tableBodyEls && activeSummaryContacts.length > 0) {
+        const rowsHtml = activeSummaryContacts
           .map((c) => {
             const isTuned = Boolean(
               this.protocol.contactOverrides?.[c.contactKey],
@@ -6041,5 +6127,26 @@ export class BlockoutStudio {
       this.lastToothChartKey = chartKey;
       this.renderToothChart();
     }
+  }
+
+  /**
+   * Filter out disabled auto contacts and deleted custom contacts so stale in-flight
+   * worker results can never flash a deleted marker back into the 3D scene or contact table.
+   */
+  private filterActiveContacts<T extends { readonly contactKey: string }>(
+    contacts: ReadonlyArray<T> | undefined,
+  ): T[] {
+    if (!contacts || contacts.length === 0) return [];
+    const disabled = this.protocol.disabledContacts;
+    const customKeys = new Set(
+      (this.protocol.customContacts ?? []).map((cc) => cc.key),
+    );
+    return contacts.filter((c) => {
+      if (disabled?.[c.contactKey]) return false;
+      if (c.contactKey.startsWith("custom-") && !customKeys.has(c.contactKey)) {
+        return false;
+      }
+      return true;
+    });
   }
 }

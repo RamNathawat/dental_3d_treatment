@@ -38,6 +38,7 @@ import {
   flushGapFailReason,
   generateEdentulousAndTerminalBlockoutMesh,
   generateFlushInterproximalGapMesh,
+  hasEnamelOnBothSides,
   optimizePullOffAxis,
   reconcileSegmentedContacts,
   runOdcRaycastBlockoutPilot,
@@ -69,6 +70,12 @@ export interface GenerateBlockoutOptions {
   readonly skipMergedGeometry?: boolean;
   /** Spatial Wax Carver strokes applied across interproximal wedges and tooth surfaces. */
   readonly sculptStrokes?: ReadonlyArray<SculptBrushStroke>;
+  /**
+   * Reference contacts from Stage 1 (or the anchor stage) for the same arch.
+   * Prevents valid interproximal joints from randomly vanishing on intermediate stages
+   * when minor tooth rotations temporarily merge connected components or dip below thresholds.
+   */
+  readonly referenceContacts?: ReadonlyArray<DetectedContact>;
 }
 
 interface WeldGraphCache {
@@ -676,7 +683,95 @@ export function generateBlockout(
     pre.odcFieldKey = axisFieldKey;
   }
 
-  const contacts: ContactFittingDiagnostic[] = detected
+  // Cross-stage contact continuity: ensure valid contacts from Stage 1 (or saved contactOverrides)
+  // never randomly vanish on intermediate stages while both adjacent teeth are still present.
+  const stageDetected: DetectedContact[] = [...detected];
+  if (pre.odcField && (options?.referenceContacts?.length || protocol.contactOverrides)) {
+    const existingKeys = new Set(stageDetected.map((c) => c.contactKey));
+    const isCovered = (key: string, pt: readonly [number, number, number]): boolean => {
+      if (existingKeys.has(key)) return true;
+      for (let i = 0; i < stageDetected.length; i++) {
+        const sc = stageDetected[i]!;
+        const dx = sc.position[0] - pt[0];
+        const dz = sc.position[2] - pt[2];
+        if (dx * dx + dz * dz < 3.4 * 3.4) return true;
+      }
+      return false;
+    };
+
+    const tryCarryOver = (cand: DetectedContact) => {
+      if (protocol.disabledContacts?.[cand.contactKey]) return;
+      // Strict arch-quadrant guard: never carry Upper (11-28) contacts onto Lower (31-48) or vice versa
+      if (cand.toothA > 0 && cand.toothB > 0) {
+        const candIsUpper = cand.toothA < 30 && cand.toothB < 30;
+        if (candIsUpper !== isUpper) return;
+      }
+      if (isCovered(cand.contactKey, cand.position)) return;
+      let pos = cand.position;
+      let norm = cand.normal;
+      if (meshContext) {
+        const isAntC = Math.abs(cand.toothA % 10) <= 3 && Math.abs(cand.toothB % 10) <= 3;
+        const snapped = snapContactToLocalGap(pos, norm, meshContext, {
+          isCustomOrDragged: false,
+          snapYIfBuried: true,
+          isAnterior: isAntC,
+        });
+        // Reject carryover contacts floating in empty air away from this stage's teeth
+        if (!snapped.snapped) return;
+        pos = snapped.position;
+        norm = snapped.normal;
+        if (isCovered(cand.contactKey, pos)) return;
+      }
+      const carried: DetectedContact = {
+        ...cand,
+        index: stageDetected.length,
+        position: pos,
+        normal: norm,
+        apexY: pos[1],
+      };
+      if (!hasEnamelOnBothSides(baseGeometry, pre.odcField!, carried, true)) return;
+      stageDetected.push(carried);
+      existingKeys.add(carried.contactKey);
+    };
+
+    if (stageNumber > 1 && options?.referenceContacts) {
+      for (const ref of options.referenceContacts) {
+        tryCarryOver(ref);
+      }
+    }
+    if (stageNumber > 1 && protocol.contactOverrides) {
+      for (const [ovKey, ovPt] of Object.entries(protocol.contactOverrides)) {
+        if (existingKeys.has(ovKey) || protocol.disabledContacts?.[ovKey]) continue;
+        const m = ovKey.match(/^(\d+)-(\d+)/);
+        const toothA = m ? parseInt(m[1]!, 10) : 0;
+        const toothB = m ? parseInt(m[2]!, 10) : 0;
+        if (toothA > 0 && toothB > 0) {
+          const ovIsUpper = toothA < 30 && toothB < 30;
+          if (ovIsUpper !== isUpper) continue;
+        }
+        const refMatch = options?.referenceContacts?.find((r) => r.contactKey === ovKey);
+        const normal: [number, number, number] = refMatch?.normal ?? [1, 0, 0];
+        tryCarryOver({
+          id: `carry-ov-${ovKey}`,
+          index: stageDetected.length,
+          contactKey: ovKey,
+          label: `Gap ${ovKey}`,
+          toothA,
+          toothB,
+          position: [ovPt[0], ovPt[1], ovPt[2]],
+          normal,
+          clearanceMm: refMatch?.clearanceMm ?? 0.25,
+          spanMm: refMatch?.spanMm ?? 0.85,
+          apexY: ovPt[1],
+          baseY: isUpper ? ovPt[1] + 2.0 : ovPt[1] - 2.0,
+          buccalWidthMm: refMatch?.buccalWidthMm ?? 2.2,
+          lingualWidthMm: refMatch?.lingualWidthMm ?? 2.2,
+        });
+      }
+    }
+  }
+
+  const contacts: ContactFittingDiagnostic[] = stageDetected
     .filter((c) => !protocol.disabledContacts?.[c.contactKey])
     .map((c) => {
       const override = protocol.contactOverrides?.[c.contactKey];
@@ -859,7 +954,7 @@ export function generateBlockout(
           const flushRes = pre.odcField
             ? generateFlushInterproximalGapMesh(baseGeometry, pre.odcField, detectedC, {
                 thicknessMm,
-                voxelStepMm: 0.20,
+                voxelStepMm: 0.16,
                 isAnterior: isAnt,
                 toothIdA: segMeta?.toothIdA,
                 toothIdB: segMeta?.toothIdB,

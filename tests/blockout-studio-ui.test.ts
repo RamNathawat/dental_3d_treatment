@@ -599,4 +599,28 @@ describe("Blockout Studio UI & Interaction", () => {
 
     studio.unmount();
   });
+
+  it("never flashes deleted auto or custom markers back when a stale stage result arrives", () => {
+    const container = document.createElement("div");
+    const studio = new BlockoutStudio({
+      viewport: mockViewport,
+      manifest,
+      initialArch: "upper",
+    });
+    studio.mount(container);
+
+    // Simulate deleting auto contact 11-21 and custom contact custom-1
+    (studio as any).protocol.disabledContacts = { "11-21": true };
+    (studio as any).protocol.customContacts = [];
+
+    const staleContacts = [
+      { contactKey: "11-21", contactPoint: [0, 2, 0] },
+      { contactKey: "12-11", contactPoint: [-5, 2, 0] },
+      { contactKey: "custom-1", contactPoint: [5, 2, 0] },
+    ];
+    const filtered = (studio as any).filterActiveContacts(staleContacts);
+    expect(filtered.map((c: any) => c.contactKey)).toEqual(["12-11"]);
+
+    studio.unmount();
+  });
 });

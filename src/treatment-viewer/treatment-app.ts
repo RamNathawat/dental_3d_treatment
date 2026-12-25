@@ -816,6 +816,13 @@ export function createTreatmentApp(
   }
 
   // ── Milestone 4: Automated Undercut & Blockout Studio ─────────────────────
+  const safeSetVis = (id: string, vis: boolean) => {
+    try {
+      viewport.setLayerVisible(id, vis);
+    } catch {
+      // Single-arch cases (upper-only or lower-only) do not register the opposite arch layer
+    }
+  };
   let blockoutStudioInstance: BlockoutStudio | null = null;
   let savedArchState: { upper: boolean; lower: boolean } | null = null;
   let applyBlockoutStudioLayout: (active: boolean) => void = () => {};
@@ -835,8 +842,8 @@ export function createTreatmentApp(
         state.lowerVisible = savedArchState.lower;
         savedArchState = null;
       }
-      viewport.setLayerVisible(activeUpperId, state.upperVisible);
-      viewport.setLayerVisible(activeLowerId, state.lowerVisible);
+      safeSetVis(activeUpperId, state.upperVisible);
+      safeSetVis(activeLowerId, state.lowerVisible);
       viewport.setHoverEnabled?.(state.toothInfoActive && !state.isPlaying);
       syncUI();
     } else {
@@ -854,8 +861,8 @@ export function createTreatmentApp(
       // Enforce single arch isolation in 3D viewport
       state.upperVisible = isInitialUpper;
       state.lowerVisible = !isInitialUpper;
-      viewport.setLayerVisible(activeUpperId, isInitialUpper);
-      viewport.setLayerVisible(activeLowerId, !isInitialUpper);
+      safeSetVis(activeUpperId, isInitialUpper);
+      safeSetVis(activeLowerId, !isInitialUpper);
       viewport.setView("top");
       viewport.fitAll();
 
@@ -899,8 +906,8 @@ export function createTreatmentApp(
           const isUp = arch === "upper";
           state.upperVisible = isUp;
           state.lowerVisible = !isUp;
-          viewport.setLayerVisible(activeUpperId, isUp);
-          viewport.setLayerVisible(activeLowerId, !isUp);
+          safeSetVis(activeUpperId, isUp);
+          safeSetVis(activeLowerId, !isUp);
           viewport.setView("top");
           viewport.fitAll();
           syncCadTopBar(arch, state.currentIndex);
@@ -1649,11 +1656,15 @@ export function createTreatmentApp(
   // ── Keyboard shortcuts ────────────────────────────────────────────────────
 
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (
-      e.target instanceof HTMLInputElement ||
-      e.target instanceof HTMLTextAreaElement
-    )
-      return;
+    const target = e.target as HTMLElement | null;
+    const isTextInput =
+      target instanceof HTMLTextAreaElement ||
+      Boolean(target?.isContentEditable) ||
+      (target instanceof HTMLInputElement &&
+        !["range", "checkbox", "radio", "button", "submit", "reset"].includes(
+          target.type,
+        ));
+    if (isTextInput) return;
     if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
       e.preventDefault();
       stopPlay();
@@ -1662,9 +1673,19 @@ export function createTreatmentApp(
       e.preventDefault();
       stopPlay();
       void navigate(state.currentIndex + 1);
-    } else if (e.key === " " || e.key === "Spacebar") {
+    } else if (e.key === " " || e.key === "Spacebar" || e.code === "Space") {
       e.preventDefault();
-      togglePlay();
+      e.stopPropagation();
+      // Blur focused button/slider so keyup never fires a duplicate synthetic click on circularPlayBtn
+      if (
+        document.activeElement instanceof HTMLElement &&
+        document.activeElement !== document.body
+      ) {
+        document.activeElement.blur();
+      }
+      if (!circularPlayBtn.disabled) {
+        togglePlay();
+      }
     } else if (e.key === "m" || e.key === "M") {
       e.preventDefault();
       toggleDockMinimized();
@@ -1866,6 +1887,7 @@ export function createTreatmentApp(
     playBtn.classList.add("tv-btn--active");
     circularPlayBtn.textContent = "⏸";
     circularPlayBtn.classList.add("tv-btn--active");
+    circularPlayBtn.setAttribute("aria-pressed", "true");
 
     if (playTimer !== null) {
       clearTimeout(playTimer);
@@ -1886,6 +1908,7 @@ export function createTreatmentApp(
     playBtn.classList.remove("tv-btn--active");
     circularPlayBtn.textContent = "▶";
     circularPlayBtn.classList.remove("tv-btn--active");
+    circularPlayBtn.setAttribute("aria-pressed", "false");
   }
 
   // ── Stage Navigation ──────────────────────────────────────────────────────
@@ -2258,8 +2281,8 @@ export function createTreatmentApp(
           const isUp = (blockoutStudioInstance?.getArch() ?? (state.upperVisible ? "upper" : "lower")) === "upper";
           state.upperVisible = isUp;
           state.lowerVisible = !isUp;
-          viewport.setLayerVisible(activeUpperId, isUp);
-          viewport.setLayerVisible(activeLowerId, !isUp);
+          safeSetVis(activeUpperId, isUp);
+          safeSetVis(activeLowerId, !isUp);
           if (prevUpperId) viewport.setLayerVisible(prevUpperId, isUp);
           if (prevLowerId) viewport.setLayerVisible(prevLowerId, !isUp);
         }
@@ -2380,8 +2403,8 @@ export function createTreatmentApp(
           const isUp = (blockoutStudioInstance?.getArch() ?? (state.upperVisible ? "upper" : "lower")) === "upper";
           state.upperVisible = isUp;
           state.lowerVisible = !isUp;
-          viewport.setLayerVisible(activeUpperId, isUp);
-          viewport.setLayerVisible(activeLowerId, !isUp);
+          safeSetVis(activeUpperId, isUp);
+          safeSetVis(activeLowerId, !isUp);
           if (prevUpperId) viewport.setLayerVisible(prevUpperId, isUp);
           if (prevLowerId) viewport.setLayerVisible(prevLowerId, !isUp);
         }

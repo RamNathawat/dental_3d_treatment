@@ -12,6 +12,7 @@
 
 import { BufferAttribute, BufferGeometry } from "three";
 import { generateBlockout } from "./blockout-generator";
+import type { DetectedContact } from "./mesh-contact-detector";
 import { optimizePullOffAxis, segmentDentalArch } from "./odc-raycast-blockout";
 import type {
   BlockoutProtocol,
@@ -116,6 +117,8 @@ function serializeLayer(
   return { positions, normals, colors };
 }
 
+const referenceContactsByArch = new Map<boolean, DetectedContact[]>();
+
 self.addEventListener("message", (ev: MessageEvent<BlockoutWorkerRequest>) => {
   const msg = ev.data;
   if (!msg) return;
@@ -123,6 +126,7 @@ self.addEventListener("message", (ev: MessageEvent<BlockoutWorkerRequest>) => {
   if (msg.type === "clear") {
     for (const g of meshCache.values()) g.dispose();
     meshCache.clear();
+    referenceContactsByArch.clear();
     return;
   }
 
@@ -200,6 +204,9 @@ self.addEventListener("message", (ev: MessageEvent<BlockoutWorkerRequest>) => {
     }
 
     try {
+      // Only carry Stage 1 contacts forward to later stages (stageNum > 1); NEVER feed
+      // later expanded stages' contact coordinates back into Stage 1!
+      const refContacts = msg.stageNum > 1 ? referenceContactsByArch.get(msg.isUpper) : undefined;
       const result = generateBlockout(
         geom,
         msg.isUpper,
@@ -210,8 +217,33 @@ self.addEventListener("message", (ev: MessageEvent<BlockoutWorkerRequest>) => {
         {
           skipMergedGeometry: true,
           sculptStrokes: msg.sculptStrokes,
+          referenceContacts: refContacts,
         },
       );
+
+      // Record ONLY Stage 1 contacts as the temporal continuity anchor for this arch
+      const diagContacts = result.fittingSummary?.contacts;
+      if (msg.stageNum === 1 && diagContacts && diagContacts.length > 0) {
+        referenceContactsByArch.set(
+          msg.isUpper,
+          diagContacts.map((c, idx) => ({
+            id: `ref-${c.contactKey}`,
+            index: idx,
+            contactKey: c.contactKey,
+            label: c.label,
+            toothA: c.toothA,
+            toothB: c.toothB,
+            position: [c.contactPoint[0], c.contactPoint[1], c.contactPoint[2]],
+            normal: c.normal ? [c.normal[0], c.normal[1], c.normal[2]] : [1, 0, 0],
+            clearanceMm: c.clearanceMm ?? 0.25,
+            spanMm: c.spanMm ?? 0.85,
+            apexY: c.apexY,
+            baseY: c.baseY,
+            buccalWidthMm: c.buccalWidthMm ?? 2.2,
+            lingualWidthMm: c.lingualWidthMm ?? 2.2,
+          })),
+        );
+      }
 
       const transfer: Transferable[] = [];
       const wax = serializeLayer(result.waxGeometry, transfer);
