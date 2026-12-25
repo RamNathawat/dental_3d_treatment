@@ -53,12 +53,9 @@ Around each contact marker, the engine builds a local 3D coordinate frame `(s, b
 - **`h` (Occlusal–Gingival axis):** Runs along `pullDir` from the gingival floor up to the marginal ridge ceiling.
 
 ### A. Horizontal Boundary (2D Convex-Hull Tangent)
-- The local height span is sliced every `0.20 mm` along `h`.
-- On each slice, the engine computes a **2D Convex Hull** across the buccal/labial points of `Tooth A` and `Tooth B` (`hullBuc`) and across their palatal/lingual points (`hullLing`). This creates the straight tangent line bridging the two adjacent crowns at that exact height.
-- Both the initial 3D fill and the vertical pull-off extrusion pass are clamped to `hullLing(s, h) <= b <= hullBuc(s, h)`. This is designed to:
-  - Keep wax contained inside the labial/buccal tooth contour rather than bulging outside the tooth surface.
-  - Follow the gingival taper on proclined incisors instead of extruding a vertical ledge out past the gums.
-  - Suppress seeding on smooth outer tooth flanks outside the embrasure valley (`|s| > 0.72 mm` where the pocket opening is minimal), helping reduce stray surface blobs.
+- Just as you drew in your sketch, the horizontal boundary is the straight tangent line bridging the outer surfaces of both adjacent teeth.
+- The engine slices the height every `0.20 mm` along `h`, computes the 2D convex-hull tangent on the buccal (`hullBuc`) and lingual (`hullLing`) sides, and clamps both the initial fill and vertical sweep strictly inside `[hullLing, hullBuc]`.
+- Seeding is also suppressed on smooth outer tooth flanks (`|s| > 0.72 mm` outside the embrasure valley) to help reduce stray blobs.
 
 ### B. Vertical Boundaries (Ceiling & Gingival Floor)
 1. **Upper Limit (Occlusal / Incisal Ceiling):**
@@ -93,10 +90,7 @@ At every `(s, b, h)` voxel, the engine computes the signed distance to each clin
 
 ### Thickness Slider, Pull-Axis Sweep & Surface Extraction
 1. **Thickness Slider (`0.10 mm` -> `1.50 mm`):**
-   - Maps to a normalized fill factor (`fillFrac` from `0` to `1`) controlling an inward meniscus dip (`dipMm`, up to `0.34 mm`, capped at `<= 42%` of local pocket depth and applied only in the open embrasure center):
-     - **`0.10 mm` (Conservative):** Deeper inward concave curve in the center while keeping wall contact against both teeth.
-     - **`0.60 mm` (Balanced Default):** Moderate concave fill seated inside the tangent line.
-     - **`1.50 mm` (Maximum):** Fills up to the 2D convex-hull tangent line (`dipMm = 0`), designed not to bulge outward beyond the teeth.
+   - Controls an inward meniscus dip (`dipMm`, up to `0.34 mm`, capped at `<= 42%` of pocket depth) strictly inside that tangent line—from a deeper concave center at `0.10 mm` up to meeting the tangent line at `1.50 mm`, as you showed in your drawing.
 2. **Pull-Axis Vertical Sweep:** A top-down pass propagates positive `phi` values downward toward `colFloor` along `pullDir` while remaining clamped inside `[hullLing, hullBuc]` and below `colRoofGuard`, filling vertical undercut pockets inside the embrasure.
 3. **Scalar Relaxation & Island Pruning:**
    - 3 passes of active-voxel 3D scalar relaxation + a post-guard pass soften sharp voxel transitions in `phi`.
