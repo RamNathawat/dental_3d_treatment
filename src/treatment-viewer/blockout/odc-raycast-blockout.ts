@@ -2706,7 +2706,7 @@ export function generateFlushInterproximalGapMesh(
   let globalMinB = Infinity;
   let globalMaxB = -Infinity;
   const thickExtra = Math.max(0, thicknessMm - 0.65);
-  const shReach = (isAnt ? 1.38 : 1.54) + thickExtra * 0.34;
+  const shReach = (isAnt ? 1.24 : 1.54) + thickExtra * 0.30;
   const ridgeSReach = isAnt ? 0.85 : 0.92;
 
   for (let i = 0; i < smpS.length; i++) {
@@ -2781,8 +2781,8 @@ export function generateFlushInterproximalGapMesh(
   fillAndSmoothCeilProf(ceilProfHA, shoulderMaxHA);
   fillAndSmoothCeilProf(ceilProfHB, shoulderMaxHB);
 
-  const occlusalClearanceMm = isAnt ? 0.52 : 0.68;
-  const maxCeilSkew = isAnt ? 0.45 : 0.36;
+  const occlusalClearanceMm = isAnt ? 0.54 : 0.68;
+  const maxCeilSkew = isAnt ? 0.18 : 0.34;
   let globalCeilMax = -Infinity;
   for (let i = 0; i < nCeilB; i++) {
     const aRaw = ceilProfHA[i]! - occlusalClearanceMm;
@@ -3323,11 +3323,11 @@ export function generateFlushInterproximalGapMesh(
 
       const eTop = colEnamelTopH[cIdx]!;
       if (Number.isFinite(eTop)) {
-        // Always guard every posterior enamel column strictly below eTop (-0.22 mm) so auto and
-        // dragged molar markers can NEVER bleed onto occlusal cusps or triangular fossae.
-        // On anterior teeth, guard upper incisal/marginal ridges (eTop >= localCeil - 0.12) while
-        // letting colLocalCeil smoothly cap sloped crowded incisor walls without organ-pipe steps.
-        const nearOcclusalRidge = !isAnt || eTop >= localCeil - 0.12;
+        // Guard upper occlusal cusps, marginal ridges, and deep posterior pits/fossae strictly
+        // below eTop (-0.16 / -0.22 mm) while letting steep lower proximal walls (below +1.05 mm
+        // above gumAtCenter) hug curved molar walls tightly without a visible side sliver.
+        const nearOcclusalRidge =
+          eTop >= localCeil - 0.12 || (!isAnt && eTop >= gumAtCenter + 1.05);
         if (nearOcclusalRidge) {
           colRoofGuard[cIdx] = eTop - (isAnt ? 0.16 : 0.22);
         }
@@ -3403,7 +3403,7 @@ export function generateFlushInterproximalGapMesh(
         // Zero inset inside the central contact crease (|s| <= 0.45 mm) so wax hugs the tooth
         // contact seamlessly with zero pink V-slit; gentle inset only on outer convex crown flanks.
         const sideTrimB = (1 - openFracB) * sFade * 0.08;
-        const sideTrimL = (1 - openFracL) * sFade * 0.05;
+        const sideTrimL = (1 - openFracL) * sFade * (isAnt ? 0.12 : 0.05);
 
         const spanTot = Math.max(0.4, sMaxH - sMinH);
         const tS = Math.max(0, Math.min(1, (s - sMinH) / spanTot));
@@ -3574,7 +3574,8 @@ export function generateFlushInterproximalGapMesh(
         const eTop = colEnamelTopH[cIdx]!;
         const localCeil = colLocalCeil[cIdx]!;
         const hardEnamelRoof =
-          Number.isFinite(eTop) && (!isAnt || eTop >= localCeil - 0.12)
+          Number.isFinite(eTop) &&
+          (eTop >= localCeil - 0.12 || (!isAnt && eTop >= gumAtCenter + 1.05))
             ? eTop - (isAnt ? 0.14 : 0.18)
             : Infinity;
         for (let ihV = 1; ihV < nVh - 1; ihV++) {

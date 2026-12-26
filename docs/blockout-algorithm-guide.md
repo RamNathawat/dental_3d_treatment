@@ -37,15 +37,17 @@ For every adjacent tooth pair `(Tooth A, Tooth B)` along the ordered arch:
 
 ![Path of Insertion & Raycast Undercut Detection](./diagrams/01-raycast-undercut-axis.jpg)
 
-1. **Parallel Raycast Survey:** The engine casts a grid of parallel rays (`0.20–0.24 mm` spacing) along the **Pull-Off Axis (`pullDir`)**—vertical (`0°`) by default on Stage 1, or tilted when **Auto-Axis** is active.
-2. **Height of Contour (Survey Line):** For each `(u, v)` ray column, the highest enamel hit (`topH`) defines the survey line, while the gingival hit (`gumTopH`) records the underlying gum surface. Regions below the survey line along `pullDir` represent undercuts where a thermoformed aligner sheet can lock onto the cast.
-3. **Auto-Axis Optimization:** On transitional/final stages (when Auto-Axis is enabled), the engine evaluates anterior–posterior (`tiltX`) and lateral (`tiltY`) pull-off angles to choose an axis that reduces total undercut depth across the arch for the configured draft angle (`default 3°`).
+1. **Parallel Raycast Survey:** The engine casts a grid of parallel rays (`0.20–0.24 mm` spacing) along **one fixed Pull-Off Axis (`pullDir`)**—vertical (`0°`) by default, or a single doctor-chosen tilt applied consistently across all stages (`Stage 1..N`).
+2. **Height of Contour (Survey Line):** For each `(u, v)` ray column, the highest enamel hit (`topH`) defines the survey line, while the gingival hit (`gumTopH`) records the underlying gum surface. Regions below the survey line steeper than the configured **draft angle (`default 3°` release taper)** represent undercuts where a thermoformed aligner sheet can lock onto the cast.
+3. **Consistent Axis Across Stages:** The pull-off axis stays fixed from start to finish so undercuts naturally decrease as the teeth upright into alignment (rather than shifting the pull-off angle on intermediate stages).
 
 ---
 
 ## 4. Where Wax Is Placed & How Boundaries Are Set
 
 ![Horizontal & Vertical Boundaries of Interproximal Wax Blockout](./diagrams/02-horizontal-vertical-boundaries.jpg)
+
+![Clinical Parameter Map — Local Coordinates, Boundaries & 3° Draft Angle](./diagrams/04-parameter-reference-map.jpg)
 
 Around each contact marker, the engine builds a local 3D coordinate frame `(s, b, h)` and collects all nearby enamel triangles from `Tooth A` and `Tooth B`:
 - **`s` (Mesiodistal axis):** Centered at the contact seam (`s = 0`), reaching `±1.38 mm` on anteriors and `±1.54 mm` on posteriors (expanding slightly as thickness increases).
@@ -103,7 +105,7 @@ At every `(s, b, h)` voxel, the engine computes the signed distance to each clin
 
 ## 6. Manual Marker Editing & Multi-Stage Continuity
 
-- **Dragging a Marker:** Dragging a contact marker updates its buccal–lingual position (`contactOverrides`). For segmented tooth pairs (`toothIdA`, `toothIdB`), the engine automatically re-centers the mesiodistal origin (`s = 0`) onto the seam between the two teeth so shifting a marker adjusts coverage without losing the neighboring tooth.
+- **Dragging & Rotating a Marker:** Dragging a contact marker updates its buccal–lingual position (`contactOverrides`), while the **Rotate Plane (`-45°` to `+45°`)** slider rotates the contact plane (`eS`/`eB`) around the pull-off axis so rotated molars or premolars can be aligned cleanly with the interdental gap. For segmented tooth pairs (`toothIdA`, `toothIdB`), the engine automatically keeps the mesiodistal origin (`s = 0`) centered on the seam between the two teeth.
 - **Adding & Removing Markers:** **`+ Add Marker`** creates a custom contact point (useful for wide gaps or diastemas); **`- Remove Marker`** (or double-clicking a marker) disables an auto marker or removes a custom marker with Undo/Redo support.
 - **Multi-Stage Continuity:** Stage 1's detected contacts serve as the reference anchor for `Stage 2..N` on the same arch. If a tight contact is momentarily missed on an intermediate stage, Stage 1's anchor is snapped to local enamel on that stage and carried over (restricted to the same arch quadrant). Stage 1 itself does not pull coordinates back from later expanded stages.
 

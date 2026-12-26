@@ -696,6 +696,7 @@ export class BlockoutStudio {
       ty: this.protocol.insertionAxis.tiltY,
       ao: this.protocol.insertionAxis.autoOptimize ?? true,
       co: this.protocol.contactOverrides ?? null,
+      cr: this.protocol.contactRotations ?? null,
       cc: this.protocol.customContacts ?? null,
       dc: this.protocol.disabledContacts ?? null,
     });
@@ -892,6 +893,9 @@ export class BlockoutStudio {
               [v[0], v[1], v[2]] as [number, number, number],
             ]),
           )
+        : undefined,
+      contactRotations: this.protocol.contactRotations
+        ? { ...this.protocol.contactRotations }
         : undefined,
       customContacts: this.protocol.customContacts
         ? this.protocol.customContacts.map((c) => ({
@@ -1379,6 +1383,7 @@ export class BlockoutStudio {
         uc: this.protocol.undercut,
         ia: this.protocol.insertionAxis,
         co: this.protocol.contactOverrides ?? null,
+      cr: this.protocol.contactRotations ?? null,
         cc: this.protocol.customContacts ?? null,
         dc: this.protocol.disabledContacts ?? null,
       },
@@ -1898,6 +1903,7 @@ export class BlockoutStudio {
       cm: this.protocol.colorMode ?? "clinical",
       ia: this.protocol.insertionAxis,
       co: this.protocol.contactOverrides ?? null,
+      cr: this.protocol.contactRotations ?? null,
       cc: this.protocol.customContacts ?? null,
       dc: this.protocol.disabledContacts ?? null,
       sc: strokes ? strokes.length : 0,
@@ -1913,6 +1919,7 @@ export class BlockoutStudio {
       cm: this.protocol.colorMode ?? "clinical",
       ia: this.protocol.insertionAxis,
       co: this.protocol.contactOverrides ?? null,
+      cr: this.protocol.contactRotations ?? null,
       cc: this.protocol.customContacts ?? null,
       dc: this.protocol.disabledContacts ?? null,
     });
@@ -2896,6 +2903,7 @@ export class BlockoutStudio {
         ty: otherProto.insertionAxis.tiltY,
         ao: otherProto.insertionAxis.autoOptimize ?? true,
         co: otherProto.contactOverrides ?? null,
+        cr: otherProto.contactRotations ?? null,
         cc: otherProto.customContacts ?? null,
         dc: otherProto.disabledContacts ?? null,
       });
@@ -4039,6 +4047,9 @@ export class BlockoutStudio {
         if (this.protocol.contactOverrides?.[key]) {
           delete this.protocol.contactOverrides[key];
         }
+        if (this.protocol.contactRotations?.[key] !== undefined) {
+          delete this.protocol.contactRotations[key];
+        }
         if (this.selectedContactKey === key) {
           this.selectedContactKey = null;
         }
@@ -4251,6 +4262,9 @@ export class BlockoutStudio {
         ).filter((c) => c.key !== key);
         if (this.protocol.contactOverrides?.[key]) {
           delete this.protocol.contactOverrides[key];
+        }
+        if (this.protocol.contactRotations?.[key] !== undefined) {
+          delete this.protocol.contactRotations[key];
         }
         this.clearStageResultsSafely();
         this.recomputeCurrentBlockout();
@@ -4916,6 +4930,12 @@ export class BlockoutStudio {
                   <button type="button" class="bo-btn-remove-contact" style="background: rgba(239,68,68,0.14); border: 1px solid rgba(248,113,113,0.4); color: #f87171; border-radius: 3px; font-size: 10px; font-weight: 600; padding: 2px 7px; cursor: pointer;">- Remove Marker</button>
                   <button type="button" class="bo-btn-copy-coords" style="display: none; background: rgba(250,204,21,0.15); border: 1px solid rgba(250,204,21,0.3); color: #fde047; border-radius: 3px; font-size: 9px; padding: 2px 6px; cursor: pointer;">📋 Copy Coords</button>
                 </div>
+              </div>
+              <div class="bo-contact-rotate-row" style="display: flex; align-items: center; gap: 6px; margin-top: 6px; padding: 5px 7px; background: rgba(15,23,42,0.55); border: 1px solid rgba(148,163,184,0.18); border-radius: 4px; font-size: 10px; color: #cbd5e1;">
+                <span style="white-space: nowrap;">↻ Rotate Plane (<strong class="bo-rotate-key" style="color: #38bdf8;">${this.selectedContactKey || (this.isUpper ? "11-21" : "41-31")}</strong>)</span>
+                <input type="range" class="bo-sld-contact-rotate" min="-45" max="45" step="1" value="0" style="flex: 1; min-width: 70px; accent-color: #38bdf8; cursor: pointer;" />
+                <span class="bo-val-contact-rotate" style="min-width: 30px; text-align: right; font-variant-numeric: tabular-nums; color: #f8fafc;">0°</span>
+                <button type="button" class="bo-btn-reset-rotate" title="Reset plane angle to 0°" style="background: rgba(148,163,184,0.15); border: 1px solid rgba(148,163,184,0.3); color: #cbd5e1; border-radius: 3px; font-size: 9px; padding: 1px 5px; cursor: pointer;">0°</button>
               </div>
             </div>
           </details>
@@ -5662,6 +5682,43 @@ export class BlockoutStudio {
         });
       });
 
+    // Rotate Selected Contact Plane (-45° to +45°)
+    this.panelEl
+      .querySelectorAll<HTMLInputElement>(".bo-sld-contact-rotate")
+      .forEach((sld) => {
+        sld.addEventListener("input", () => {
+          const deg = Math.max(-45, Math.min(45, parseInt(sld.value, 10) || 0));
+          const key =
+            this.selectedContactKey || (this.isUpper ? "11-21" : "41-31");
+          if (!this.protocol.contactRotations) {
+            this.protocol.contactRotations = {};
+          }
+          if (deg === 0) {
+            delete this.protocol.contactRotations[key];
+          } else {
+            this.protocol.contactRotations[key] = deg;
+          }
+          this.syncContactRotateUI();
+          this.clearStageResultsSafely();
+          this.recomputeCurrentBlockout();
+        });
+      });
+    this.panelEl
+      .querySelectorAll<HTMLButtonElement>(".bo-btn-reset-rotate")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const key =
+            this.selectedContactKey || (this.isUpper ? "11-21" : "41-31");
+          if (this.protocol.contactRotations?.[key] !== undefined) {
+            this.pushProtocolUndoSnapshot();
+            delete this.protocol.contactRotations[key];
+            this.syncContactRotateUI();
+            this.clearStageResultsSafely();
+            this.recomputeCurrentBlockout();
+          }
+        });
+      });
+
     // Copy Tuned Contact Coordinates
     this.panelEl
       .querySelectorAll<HTMLButtonElement>(".bo-btn-copy-coords")
@@ -6121,12 +6178,32 @@ export class BlockoutStudio {
       });
 
     this.syncOverlayCheckboxes();
+    this.syncContactRotateUI();
     this.updateActiveTabPanes();
     const chartKey = `${this.isUpper ? 1 : 0}:${JSON.stringify(this.protocol.undercut.perTooth)}`;
     if (chartKey !== this.lastToothChartKey) {
       this.lastToothChartKey = chartKey;
       this.renderToothChart();
     }
+  }
+
+  /**
+   * Sync the Contact Plane Rotation slider & label to the currently selected contact marker.
+   */
+  private syncContactRotateUI(): void {
+    const key = this.selectedContactKey || (this.isUpper ? "11-21" : "41-31");
+    const deg = this.protocol.contactRotations?.[key] ?? 0;
+    this.container?.querySelectorAll(".bo-rotate-key").forEach((el) => {
+      el.textContent = key;
+    });
+    this.container
+      ?.querySelectorAll<HTMLInputElement>(".bo-sld-contact-rotate")
+      .forEach((sld) => {
+        sld.value = String(deg);
+      });
+    this.container?.querySelectorAll(".bo-val-contact-rotate").forEach((el) => {
+      el.textContent = `${deg > 0 ? "+" : ""}${deg}°`;
+    });
   }
 
   /**

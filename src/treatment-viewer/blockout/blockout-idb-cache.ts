@@ -9,7 +9,7 @@ import type { ModelFittingSummary, StageBlockoutResult } from "./types";
 
 const DB_NAME = "dental_blockout_stage_cache_v1";
 const STORE_NAME = "stages";
-const CACHE_SCHEMA_VERSION = "v23-molar-reach-and-marker-sync-25dec";
+const CACHE_SCHEMA_VERSION = "v24-fixed-axis-rotate-plane-26dec";
 const MAX_STORED_ENTRIES = 180;
 
 export interface SerializedLayerBuffer {

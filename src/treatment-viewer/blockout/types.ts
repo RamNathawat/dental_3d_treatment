@@ -166,6 +166,11 @@ export interface BlockoutProtocol {
    */
   contactOverrides?: Record<string, [number, number, number]>;
   /**
+   * User-adjusted contact plane rotation in degrees (-45..+45) around the pull-off axis,
+   * keyed by contactKey (e.g. "34-35": 15).
+   */
+  contactRotations?: Record<string, number>;
+  /**
    * User-added custom contact points.
    */
   customContacts?: Array<{
@@ -193,7 +198,7 @@ export interface BlockoutProtocol {
 }
 
 export const DEFAULT_BLOCKOUT_PROTOCOL: BlockoutProtocol = {
-  insertionAxis: { x: 0, y: -1, z: 0, tiltX: 0, tiltY: 0 },
+  insertionAxis: { x: 0, y: -1, z: 0, tiltX: 0, tiltY: 0, autoOptimize: false },
   interproximal: { enabled: true, thicknessMm: 0.6, bridgeSpaces: false },
   singleGapFocusKey: "all",
   gingival: { enabled: false, reliefMm: 0.3, excludeEdentulous: true },

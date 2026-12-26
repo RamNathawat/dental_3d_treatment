@@ -583,10 +583,12 @@ export function generateBlockout(
   // Shared geometry-level precompute (contacts, bounds, Curve of Spee, gum/tooth segmentation)
   const pre = getOrCreatePrecomputeCache(baseGeometry, isUpper);
 
-  // Adapt insertion pull-off axis dynamically per transitional stage when Auto-Axis is active
+  // Keep ONE fixed pull-off axis across all stages by default (clinical aligner standard:
+  // undercuts reduce because teeth upright into alignment, not because the pull-off axis shifts).
+  // Only adapt per stage when protocol.insertionAxis.autoOptimize is explicitly set to true.
   let effectiveAxis = protocol.insertionAxis;
   let adaptedAxis: StageBlockoutResult["adaptedAxis"];
-  if (stageNumber > 1 && protocol.insertionAxis.autoOptimize !== false) {
+  if (stageNumber > 1 && protocol.insertionAxis.autoOptimize === true) {
     if (!pre.odcSegmentation) {
       pre.odcSegmentation = segmentDentalArch(baseGeometry);
     }
@@ -857,6 +859,7 @@ export function generateBlockout(
       axisFieldKey,
       disabled: protocol.disabledContacts ?? null,
       overrides: protocol.contactOverrides ?? null,
+      rotations: protocol.contactRotations ?? null,
       custom: protocol.customContacts ?? null,
     });
     const overridesKey = JSON.stringify({
@@ -942,7 +945,8 @@ export function generateBlockout(
 
         const isAnt = Math.abs(c.toothA % 10) <= 3 && Math.abs(c.toothB % 10) <= 3;
         const isMolar = Math.abs(c.toothA % 10) >= 6 || Math.abs(c.toothB % 10) >= 6;
-        const contactCacheKey = `${c.contactKey}|${isUpper ? 1 : 0}|${axisFieldKey}|${thicknessMm.toFixed(2)}|${bridgeSpaces ? 1 : 0}|${isUserTuned ? 1 : 0}|${c.contactPoint[0].toFixed(2)},${c.contactPoint[1].toFixed(2)},${c.contactPoint[2].toFixed(2)}|${(c.normal?.[0] ?? 1).toFixed(3)},${(c.normal?.[2] ?? 0).toFixed(3)}|${c.toothA},${c.toothB}`;
+        const rotDeg = protocol.contactRotations?.[c.contactKey] ?? 0;
+        const contactCacheKey = `${c.contactKey}|${isUpper ? 1 : 0}|${axisFieldKey}|${thicknessMm.toFixed(2)}|${bridgeSpaces ? 1 : 0}|${isUserTuned ? 1 : 0}|${rotDeg.toFixed(1)}|${c.contactPoint[0].toFixed(2)},${c.contactPoint[1].toFixed(2)},${c.contactPoint[2].toFixed(2)}|${(c.normal?.[0] ?? 1).toFixed(3)},${(c.normal?.[2] ?? 0).toFixed(3)}|${c.toothA},${c.toothB}`;
         let perContactMap = pre.perContactWedgeCache;
         if (!perContactMap) {
           perContactMap = new Map();
@@ -951,14 +955,23 @@ export function generateBlockout(
         let cachedSingle = perContactMap.get(contactCacheKey);
         if (!cachedSingle) {
           const segMeta = pre.odcMetaByKey?.get(c.contactKey);
+          let effectiveTangent: readonly [number, number, number] | undefined = segMeta?.tangent;
+          let activeDetectedC = detectedC;
+          if (Math.abs(rotDeg) > 0.05) {
+            const baseT = segMeta?.tangent ?? detectedC.normal;
+            const vT = new Vector3(baseT[0], baseT[1], baseT[2]);
+            vT.applyAxisAngle(pullDirVec, (rotDeg * Math.PI) / 180).normalize();
+            effectiveTangent = [vT.x, vT.y, vT.z];
+            activeDetectedC = { ...detectedC, normal: [vT.x, vT.y, vT.z] };
+          }
           const flushRes = pre.odcField
-            ? generateFlushInterproximalGapMesh(baseGeometry, pre.odcField, detectedC, {
+            ? generateFlushInterproximalGapMesh(baseGeometry, pre.odcField, activeDetectedC, {
                 thicknessMm,
                 voxelStepMm: 0.16,
                 isAnterior: isAnt,
                 toothIdA: segMeta?.toothIdA,
                 toothIdB: segMeta?.toothIdB,
-                tangent: segMeta?.tangent,
+                tangent: effectiveTangent,
               })
             : null;
           if (flushRes && flushRes.positions.length >= 18) {
