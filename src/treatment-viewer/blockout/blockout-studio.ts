@@ -619,6 +619,7 @@ export class BlockoutStudio {
     }
 
     this.protocol.selectedContactKey = key;
+    this.syncContactRotateUI();
     if (this.protocol.singleGapFocusKey !== "all" && key) {
       if (this.protocol.singleGapFocusKey !== key) {
         this.protocol.singleGapFocusKey = key;

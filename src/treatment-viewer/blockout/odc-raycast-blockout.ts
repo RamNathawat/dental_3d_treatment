@@ -1159,8 +1159,12 @@ export function runOdcRaycastBlockoutPilot(
         // Smooth cosine collar taper down to 0 at maxGumSkirtMm
         const collarFade = dEnam > 0 ? 0.5 * (1 + Math.cos((Math.PI * dEnam) / maxGumSkirtMm)) : 1;
         const rawDrop = (env - th) * collarFade;
+        // On pure enamel face columns (dEnam === 0), require a genuinely deep drop (> +0.95 mm)
+        // so shallow cervical curvature on uprighted central incisors (Stages 14-17) or flat
+        // posterior flanks never paints stray cyan blotches onto smooth mid-facial enamel.
+        const colMinDrop = dEnam === 0 ? minRequiredDropMm + 0.95 : minRequiredDropMm;
         const effTop = th + rawDrop - allowMm * 1.45;
-        if (effTop > th + 0.06 && rawDrop > minRequiredDropMm) {
+        if (effTop > th + 0.06 && rawDrop > colMinDrop) {
           const clampedBot = Math.max(th - 0.04, effTop - maxPocketColHeight);
           if (effTop > topPocketH[c]!) {
             topPocketH[c] = effTop;
@@ -3323,13 +3327,23 @@ export function generateFlushInterproximalGapMesh(
 
       const eTop = colEnamelTopH[cIdx]!;
       if (Number.isFinite(eTop)) {
-        // Guard upper occlusal cusps, marginal ridges, and deep posterior pits/fossae strictly
-        // below eTop (-0.16 / -0.22 mm) while letting steep lower proximal walls (below +1.05 mm
-        // above gumAtCenter) hug curved molar walls tightly without a visible side sliver.
-        const nearOcclusalRidge =
-          eTop >= localCeil - 0.12 || (!isAnt && eTop >= gumAtCenter + 1.05);
-        if (nearOcclusalRidge) {
-          colRoofGuard[cIdx] = eTop - (isAnt ? 0.16 : 0.22);
+        const isInteriorEnamel =
+          isV > 0 &&
+          isV < nVs - 1 &&
+          ibV > 0 &&
+          ibV < nVb - 1 &&
+          Number.isFinite(colEnamelTopH[(isV - 1) * nVb + ibV]!) &&
+          Number.isFinite(colEnamelTopH[(isV + 1) * nVb + ibV]!) &&
+          Number.isFinite(colEnamelTopH[isV * nVb + (ibV - 1)]!) &&
+          Number.isFinite(colEnamelTopH[isV * nVb + (ibV + 1)]!);
+        if (!isAnt) {
+          // Guard interior posterior occlusal surfaces (cusps, ridges, deep central pits like 16)
+          // strictly below eTop (-0.22 mm), while embedding the outer 1-voxel tooth-wall border
+          // +0.08 mm into the opaque white enamel so curved proximal walls have zero hairline gap
+          // and zero jagged binary step.
+          colRoofGuard[cIdx] = isInteriorEnamel ? eTop - 0.22 : eTop + 0.08;
+        } else if (eTop >= localCeil - 0.12) {
+          colRoofGuard[cIdx] = eTop - 0.16;
         }
       }
     }
@@ -3390,10 +3404,12 @@ export function generateFlushInterproximalGapMesh(
         const gapBuc = Number.isFinite(exBuc) ? Math.max(0, uVal - exBuc) : 1.0;
         const gapLing = Number.isFinite(exLing) ? Math.max(0, exLing - lVal) : 1.0;
 
-        // Keep outer labial/buccal enamel strictly bleed-free while keeping the wax embedded
-        // flush against both tooth walls with ZERO air gap even at 0.10 mm thickness.
+        // Keep outer labial/buccal enamel bleed-free and tighten anterior palatal gate so wax
+        // stays strictly in the embrasure instead of smudging onto concave incisor palatal fossae.
         const openFracB = Math.max(0, Math.min(1, (gapBuc - 0.05) / 0.14));
-        const openFracL = Math.max(0, Math.min(1, (gapLing - 0.025) / 0.11));
+        const openFracL = isAnt
+          ? Math.max(0, Math.min(1, (gapLing - 0.08) / 0.16))
+          : Math.max(0, Math.min(1, (gapLing - 0.025) / 0.11));
 
         const absS = Math.abs(s);
         // Never seed stray wax blobs on smooth convex tooth flanks far outside the embrasure valley
@@ -3417,16 +3433,18 @@ export function generateFlushInterproximalGapMesh(
             ? Math.pow((hFrac - 0.58) / 0.42, 1.55) * (isAnt ? 0.22 : 0.18) * (1 - fillFrac * 0.65)
             : 0;
         const meniscusRecess = (1 - fillFrac) * 0.07 * hFrac * archSin;
-        const meniscusB = openFracB * (topTaper + meniscusRecess);
-        const meniscusL = openFracL * (topTaper + meniscusRecess);
-
-        // Apply dipMm ONLY in the open center of the embrasure (quadratic openFrac falloff and
-        // capped to <= 42% of the local pocket depth) so wax NEVER detaches from tooth walls at 0.10 mm.
-        const dipB = Math.min(dipMm * openFracB * openFracB * archSin, gapBuc * 0.42);
-        const dipL = Math.min(dipMm * openFracL * openFracL * archSin, gapLing * 0.42);
+        // Cap the COMBINED inward recess (dip + topTaper + meniscus) to <= 35% of local pocket
+        // depth so shallow premolar embrasures (e.g. 24-25, ~0.45mm deep) never get recessed
+        // below 1 voxel (< 0.16mm) and vanish at default 0.65mm thickness.
+        const rawRecessB =
+          dipMm * openFracB * openFracB * archSin + openFracB * (topTaper + meniscusRecess);
+        const rawRecessL =
+          dipMm * openFracL * openFracL * archSin + openFracL * (topTaper + meniscusRecess);
+        const totalRecessB = Math.min(rawRecessB, gapBuc * 0.35);
+        const totalRecessL = Math.min(rawRecessL, gapLing * 0.35);
         void centerPlumpMm;
-        const effU = uVal - dipB - sideTrimB - meniscusB - flushInsetMm;
-        const effL = lVal + dipL + sideTrimL + meniscusL + flushInsetMm;
+        const effU = uVal - totalRecessB - sideTrimB - flushInsetMm;
+        const effL = lVal + totalRecessL + sideTrimL + flushInsetMm;
 
         const dBuccal = effU - b;
         const dLing = b - effL;
@@ -3573,11 +3591,19 @@ export function generateFlushInterproximalGapMesh(
         const bOff = sOff + ibV * strideB;
         const eTop = colEnamelTopH[cIdx]!;
         const localCeil = colLocalCeil[cIdx]!;
-        const hardEnamelRoof =
+        const isInteriorEnamel =
           Number.isFinite(eTop) &&
-          (eTop >= localCeil - 0.12 || (!isAnt && eTop >= gumAtCenter + 1.05))
-            ? eTop - (isAnt ? 0.14 : 0.18)
-            : Infinity;
+          Number.isFinite(colEnamelTopH[(isV - 1) * nVb + ibV]!) &&
+          Number.isFinite(colEnamelTopH[(isV + 1) * nVb + ibV]!) &&
+          Number.isFinite(colEnamelTopH[isV * nVb + (ibV - 1)]!) &&
+          Number.isFinite(colEnamelTopH[isV * nVb + (ibV + 1)]!);
+        const hardEnamelRoof = !Number.isFinite(eTop)
+          ? Infinity
+          : !isAnt
+            ? (isInteriorEnamel ? eTop - 0.18 : eTop + 0.08)
+            : eTop >= localCeil - 0.12
+              ? eTop - 0.14
+              : Infinity;
         for (let ihV = 1; ihV < nVh - 1; ihV++) {
           const idx = bOff + ihV;
           const vC = tmp[idx]!;
