@@ -12,10 +12,12 @@ export interface InsertionAxis {
   z: number;
   /** Manual tilt adjustment in degrees along X (mesial-distal) */
   tiltX: number;
-  /** Manual tilt adjustment in degrees along Y/Z (buccal-lingual) */
+  /** Manual tilt adjustment in degrees along Y/Z (buccal-lingual; locked to 0 in Pitch-Only mode) */
   tiltY: number;
-  /** When true (default), auto-adapts pull-off angle per treatment stage; set false when user locks manual tilt. */
+  /** When true, auto-adapts pull-off angle per treatment stage; default false (locked single pull-off axis). */
   autoOptimize?: boolean;
+  /** When true, the operator has explicitly locked this arch's pull-off pitch for the entire case. */
+  locked?: boolean;
 }
 
 /** Result of automated surveying and undercut depth analysis. */
@@ -203,7 +205,7 @@ export const DEFAULT_BLOCKOUT_PROTOCOL: BlockoutProtocol = {
   singleGapFocusKey: "all",
   gingival: { enabled: false, reliefMm: 0.3, excludeEdentulous: true },
   undercut: {
-    enabled: true,
+    enabled: false,
     maxDepthMm: 0.25,
     draftAngleDeg: 2.0,
     perTooth: {},

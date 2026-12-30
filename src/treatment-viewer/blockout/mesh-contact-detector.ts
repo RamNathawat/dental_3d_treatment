@@ -91,6 +91,7 @@ function interpLinear(xGrid: Float64Array, yGrid: Float64Array, x: number): numb
 export function detectMeshContacts(
   baseGeometry: BufferGeometry,
   isUpper: boolean,
+  referenceContacts?: readonly DetectedContact[],
 ): DetectedContact[] {
   const pos = baseGeometry.getAttribute("position");
   if (!pos || pos.count === 0) return [];
@@ -119,7 +120,9 @@ export function detectMeshContacts(
   if (!Number.isFinite(minX) || yRange <= 1e-3) return [];
 
   const midX = (minX + maxX) * 0.5;
-  const focalZ = minZ - 2.0;
+  // Place polar origin well posterior to minZ so distal 2nd/3rd molars (17, 27, 37, 47)
+  // always remain inside the angular sweep and 16-17 / 26-27 contacts are never clipped.
+  const focalZ = minZ - 10.0;
 
   const colorAttr = baseGeometry.getAttribute("color");
   let colorScale = 1.0;
@@ -193,10 +196,10 @@ export function detectMeshContacts(
     archMidX = 0.5 * (p10 + p90);
   }
 
-  // 2. Trace the true mid-crown arch centerline across 72 angular sectors
-  const numSectors = 72;
-  const thMin = -1.35;
-  const thMax = 1.35;
+  // 2. Trace the true mid-crown arch centerline across 84 angular sectors covering full 2nd/3rd molars
+  const numSectors = 84;
+  const thMin = -1.52;
+  const thMax = 1.52;
   const dTh = (thMax - thMin) / numSectors;
 
   const secX: number[] = [];
@@ -344,6 +347,7 @@ export function detectMeshContacts(
   const hBucV = new Float64Array(nGrid);
   const hLingV = new Float64Array(nGrid);
   const hCrestLocal = new Float64Array(nGrid);
+  const hGumPeak = new Float64Array(nGrid);
 
   for (let k = 0; k < nGrid; k++) {
     const cx = cxS[k]!, cz = czS[k]!, htop = chS[k]!;
@@ -353,6 +357,7 @@ export function detectMeshContacts(
     const nearCrestHs: number[] = [];
     let maxHBuc = htop - 4.0;
     let maxHLing = htop - 4.0;
+    let maxHGum = htop - 6.0;
 
     for (let i = 0; i < nPts; i++) {
       const dx = vx[i]! - cx;
@@ -365,6 +370,13 @@ export function detectMeshContacts(
 
       const d = dx * bx + dz * bz;
       const h = vh[i]!;
+      // On color-segmented scans (e.g. Jewel U/L), never let tall pink interdental papillae
+      // fill in the enamel crown waist profile (`bandDs` / `hBucV` / `hLingV`); instead record
+      // their peak height (`maxHGum`) as a positive interdental papilla beacon!
+      if (useToothMask && vIsTooth[i] === 0) {
+        if (d > -5.5 && d < 5.5 && h > maxHGum) maxHGum = h;
+        continue;
+      }
       if (d > -5.0 && d < 5.0) {
         nearCrestHs.push(h);
       }
@@ -388,6 +400,7 @@ export function detectMeshContacts(
     }
     hBucV[k] = maxHBuc;
     hLingV[k] = maxHLing;
+    hGumPeak[k] = maxHGum;
   }
 
   const bucIndent = new Float64Array(nGrid);
@@ -406,6 +419,8 @@ export function detectMeshContacts(
   const hLingFine = gaussianSmooth1D(hLingV, 1.2);
   const hCrestBroad = gaussianSmooth1D(hCrestLocal, 8.0);
   const hCrestFine = gaussianSmooth1D(hCrestLocal, 1.1);
+  const hGumBroad = useToothMask ? gaussianSmooth1D(hGumPeak, 8.0) : null;
+  const hGumFine = useToothMask ? gaussianSmooth1D(hGumPeak, 1.2) : null;
 
   const bucScore = new Float64Array(nGrid);
   const lingScore = new Float64Array(nGrid);
@@ -424,15 +439,21 @@ export function detectMeshContacts(
     // Detect labio-lingual step shear across overlapping/crowded incisors (e.g. proclined 21 stepping over 22),
     // where a monotonic step has zero 2nd-derivative indent (dBroad - dFine ~ 0) yet sharp 1st-derivative shear!
     let stepShear = 0.0;
+    let papillaBoost = 0.0;
     if (Math.abs(cxS[k]! - archMidX) < 16.5 && k >= 2 && k < nGrid - 2) {
       const bShear = Math.max(0.0, Math.abs(dBucFine[k + 2]! - dBucFine[k - 2]!) - 0.35);
       const lShear = Math.max(0.0, Math.abs(dLingFine[k + 2]! - dLingFine[k - 2]!) - 0.35);
       const hShear = Math.max(0.0, Math.abs(hCrestFine[k + 2]! - hCrestFine[k - 2]!) - 0.30);
       stepShear = 0.85 * (bShear + lShear) + 0.45 * hShear;
+      if (hGumFine && hGumBroad) {
+        // Interdental papilla rises to a sharp peak strictly between adjacent teeth while dipping
+        // to its lowest zenith on mid-crown labial faces (prevents unsegmented splits like #32!).
+        papillaBoost = 0.85 * Math.max(0.0, hGumFine[k]! - hGumBroad[k]!);
+      }
     }
 
     const antAsymBoost = Math.abs(cxS[k]! - archMidX) < 16.0
-      ? 0.45 * Math.max(bucScore[k]!, lingScore[k]!) + stepShear
+      ? 0.45 * Math.max(bucScore[k]!, lingScore[k]!) + stepShear + papillaBoost
       : 0.0;
     rawJointScore[k] = bucScore[k]! + lingScore[k]! + antAsymBoost;
   }
@@ -646,6 +667,50 @@ export function detectMeshContacts(
       if (bestK < 0 && wIdx >= 5) {
         bestK = findWithPenalty(tol + 4.5, true);
       }
+      // Tapered upper 2nd molars (e.g. 27 narrower than 26) can flatten the edge-clamped broad
+      // radial indent at 26-27 even when a clear 2nd-molar crown sits distally. Score the true
+      // local buccolingual WAIST PINCH (min(leftWidthPeak, rightWidthPeak) - width[k]) so we lock
+      // dead-center onto the actual 26-27 embrasure waist instead of drifting onto #26's cusp!
+      if (bestK < 0 && wIdx === 5 && totalArc > 55.0) {
+        let fallbackK = -1;
+        let fallbackVal = -Infinity;
+        for (let k = 0; k < nGrid; k++) {
+          const sv = sGrid[k]!;
+          if (sv < minSBound || sv > maxSBound) continue;
+          const diff = sv - expectedS;
+          if (Math.abs(diff) > 3.8) continue;
+          if (signDir === 1 && sv < curS + 6.5 * Math.min(1.0, scale)) continue;
+          if (signDir === -1 && sv > curS - 6.5 * Math.min(1.0, scale)) continue;
+          if (!hasBroadCrownAfter(k, signDir)) continue;
+
+          // Measure local buccolingual waist prominence between molar 1 (1..5mm mesial) and molar 2 (1..5mm distal)
+          const curW = dBucFine[k]! + dLingFine[k]!;
+          let mesialPeakW = curW;
+          let distalPeakW = curW;
+          for (let j = 0; j < nGrid; j++) {
+            const rel = (sGrid[j]! - sv) * signDir;
+            if (rel >= -5.5 && rel <= -1.2) {
+              const wj = dBucFine[j]! + dLingFine[j]!;
+              if (wj > mesialPeakW) mesialPeakW = wj;
+            } else if (rel >= 1.2 && rel <= 5.5) {
+              const wj = dBucFine[j]! + dLingFine[j]!;
+              if (wj > distalPeakW) distalPeakW = wj;
+            }
+          }
+          const waistPinch = Math.min(mesialPeakW, distalPeakW) - curW;
+          const valleySig =
+            2.4 * waistPinch +
+            0.7 * (bucDrop[k]! + lingDrop[k]!) +
+            0.35 * jointScore[k]!;
+          if (waistPinch <= 0.15 && valleySig <= 0.25) continue;
+          const val = valleySig - 0.06 * diff * diff;
+          if (val > fallbackVal) {
+            fallbackVal = val;
+            fallbackK = k;
+          }
+        }
+        bestK = fallbackK;
+      }
 
       if (bestK < 0) break;
       curS = sGrid[bestK]!;
@@ -669,9 +734,6 @@ export function detectMeshContacts(
     return picks;
   }
 
-  const rightPicks = walkSide(-1);
-  const leftPicks = walkSide(1);
-
   interface JointEntry {
     readonly key: string;
     readonly label: string;
@@ -681,6 +743,7 @@ export function detectMeshContacts(
     readonly isAnterior: boolean;
     readonly isMolar: boolean;
     readonly dropMm: number;
+    readonly ref?: DetectedContact;
   }
 
   const upperDrops = [1.3, 1.4, 1.5, 1.1, 0.9, 0.9, 0.9, 0.9];
@@ -703,51 +766,123 @@ export function detectMeshContacts(
 
   const entries: JointEntry[] = [];
 
-  // Patient Right (posterior-to-midline order, matching clinical FDI convention)
-  for (let i = rightPicks.length - 1; i >= 0; i--) {
-    const pick = rightPicks[i]!;
-    const meta = resolvePairMeta("right", pick.slotIdx);
-    const dropSlot = pick.slotIdx === 99 ? 5 : pick.slotIdx + 1;
-    entries.push({
-      key: meta.key,
-      label: `${meta.a} - ${meta.b}`,
-      toothA: meta.a,
-      toothB: meta.b,
-      k: pick.k,
-      isAnterior: meta.ant,
-      isMolar: meta.mol,
-      dropMm: drops[dropSlot]!,
-    });
-  }
+  // Filter referenceContacts strictly to the current arch (Upper: 11-28, Lower: 31-48)
+  const validRefs =
+    referenceContacts && referenceContacts.length >= 2
+      ? referenceContacts.filter((rc) => {
+          if (rc.toothA > 0 && rc.toothB > 0) {
+            const rcUpper = rc.toothA < 30 && rc.toothB < 30;
+            if (rcUpper !== isUpper) return false;
+          }
+          return true;
+        })
+      : [];
 
-  // Midline
-  const midPair = isUpper ? [11, 21] : [41, 31];
-  entries.push({
-    key: `${midPair[0]}-${midPair[1]}`,
-    label: `${midPair[0]} - ${midPair[1]}`,
-    toothA: midPair[0]!,
-    toothB: midPair[1]!,
-    k: midK,
-    isAnterior: true,
-    isMolar: false,
-    dropMm: drops[0]!,
-  });
+  if (validRefs.length >= 2) {
+    // Sequential Stage-to-Stage Local Tracking: lock canonical Stage-1 contact roster so
+    // phantom wisdom teeth (e.g. 27-28) never flicker in and real molars (16-17, 26-27) never drop out.
+    // Track each contact locally within a physiological +-1.35 mm arc-length window.
+    for (let rIdx = 0; rIdx < validRefs.length; rIdx++) {
+      const ref = validRefs[rIdx]!;
+      const rx = ref.position[0];
+      const rz = ref.position[2];
 
-  // Patient Left (midline-to-posterior order)
-  for (let i = 0; i < leftPicks.length; i++) {
-    const pick = leftPicks[i]!;
-    const meta = resolvePairMeta("left", pick.slotIdx);
-    const dropSlot = pick.slotIdx === 99 ? 5 : pick.slotIdx + 1;
+      // Find nearest centerline station kRef to ref.position in XZ
+      let kRef = 0;
+      let bestD2 = Infinity;
+      for (let k = 0; k < nGrid; k++) {
+        const dx = cxS[k]! - rx;
+        const dz = czS[k]! - rz;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          kRef = k;
+        }
+      }
+      const sRef = sGrid[kRef]!;
+
+      // Search locally within +-1.35 mm along the arch centerline for the strongest embrasure peak
+      let bestK = kRef;
+      let bestVal = -Infinity;
+      for (let k = 0; k < nGrid; k++) {
+        const diff = sGrid[k]! - sRef;
+        if (Math.abs(diff) > 1.35) continue;
+        const val = jointScore[k]! - 0.22 * diff * diff;
+        if (val > bestVal) {
+          bestVal = val;
+          bestK = k;
+        }
+      }
+
+      const dA = Math.abs(ref.toothA % 10);
+      const dB = Math.abs(ref.toothB % 10);
+      const isAnt = dA > 0 && dB > 0 ? dA <= 3 && dB <= 3 : false;
+      const isMol = dA >= 6 || dB >= 6;
+      const maxD = Math.max(dA, dB);
+      const dropSlot = Math.max(0, Math.min(drops.length - 1, maxD > 0 ? maxD - 1 : 2));
+
+      entries.push({
+        key: ref.contactKey,
+        label: ref.label,
+        toothA: ref.toothA,
+        toothB: ref.toothB,
+        k: bestK,
+        isAnterior: isAnt,
+        isMolar: isMol,
+        dropMm: drops[dropSlot]!,
+        ref,
+      });
+    }
+  } else {
+    const rightPicks = walkSide(-1);
+    const leftPicks = walkSide(1);
+
+    // Patient Right (posterior-to-midline order, matching clinical FDI convention)
+    for (let i = rightPicks.length - 1; i >= 0; i--) {
+      const pick = rightPicks[i]!;
+      const meta = resolvePairMeta("right", pick.slotIdx);
+      const dropSlot = pick.slotIdx === 99 ? 5 : pick.slotIdx + 1;
+      entries.push({
+        key: meta.key,
+        label: `${meta.a} - ${meta.b}`,
+        toothA: meta.a,
+        toothB: meta.b,
+        k: pick.k,
+        isAnterior: meta.ant,
+        isMolar: meta.mol,
+        dropMm: drops[dropSlot]!,
+      });
+    }
+
+    // Midline
+    const midPair = isUpper ? [11, 21] : [41, 31];
     entries.push({
-      key: meta.key,
-      label: `${meta.a} - ${meta.b}`,
-      toothA: meta.a,
-      toothB: meta.b,
-      k: pick.k,
-      isAnterior: meta.ant,
-      isMolar: meta.mol,
-      dropMm: drops[dropSlot]!,
+      key: `${midPair[0]}-${midPair[1]}`,
+      label: `${midPair[0]} - ${midPair[1]}`,
+      toothA: midPair[0]!,
+      toothB: midPair[1]!,
+      k: midK,
+      isAnterior: true,
+      isMolar: false,
+      dropMm: drops[0]!,
     });
+
+    // Patient Left (midline-to-posterior order)
+    for (let i = 0; i < leftPicks.length; i++) {
+      const pick = leftPicks[i]!;
+      const meta = resolvePairMeta("left", pick.slotIdx);
+      const dropSlot = pick.slotIdx === 99 ? 5 : pick.slotIdx + 1;
+      entries.push({
+        key: meta.key,
+        label: `${meta.a} - ${meta.b}`,
+        toothA: meta.a,
+        toothB: meta.b,
+        k: pick.k,
+        isAnterior: meta.ant,
+        isMolar: meta.mol,
+        dropMm: drops[dropSlot]!,
+      });
+    }
   }
 
   // 6. Dual-Anchor Buccal + Lingual/Palatal V-Notch Alignment for Every Joint
@@ -831,8 +966,58 @@ export function detectMeshContacts(
       jointTz = -jointTz;
     }
 
-    const midJointX = 0.5 * (pBx + pLx);
-    const midJointZ = 0.5 * (pBz + pLz);
+    let midJointX = 0.5 * (pBx + pLx);
+    let midJointZ = 0.5 * (pBz + pLz);
+
+    // Temporal continuity damping when tracking from previous/reference stage:
+    // Clamp single-stage tangent swing to +-14 deg and gently damp sub-millimeter XZ jitter
+    // so moving teeth adapt like liquid silk instead of snapping between adjacent stages.
+    if (e.ref) {
+      let rTx = e.ref.normal[0];
+      let rTz = e.ref.normal[2];
+      const rTLen = Math.hypot(rTx, rTz);
+      if (rTLen > 1e-4) {
+        rTx /= rTLen;
+        rTz /= rTLen;
+        let dotR = jointTx * rTx + jointTz * rTz;
+        if (dotR < 0) {
+          rTx = -rTx;
+          rTz = -rTz;
+          dotR = -dotR;
+        }
+        const maxRefSin = 0.2419; // sin(14 deg)
+        const crossR = rTx * jointTz - rTz * jointTx;
+        if (Math.abs(crossR) > maxRefSin || dotR < 0.9703) {
+          const cSin = crossR > 0 ? maxRefSin : -maxRefSin;
+          const cCos = Math.sqrt(1 - cSin * cSin);
+          jointTx = rTx * cCos - rTz * cSin;
+          jointTz = rTx * cSin + rTz * cCos;
+        } else {
+          // Gentle 75/25 angular smoothing
+          let bxT = jointTx * 0.75 + rTx * 0.25;
+          let bzT = jointTz * 0.75 + rTz * 0.25;
+          const bL = Math.hypot(bxT, bzT) || 1;
+          jointTx = bxT / bL;
+          jointTz = bzT / bL;
+        }
+        axisBx = -jointTz;
+        axisBz = jointTx;
+        if (axisBx * bx0 + axisBz * bz0 < 0) {
+          axisBx = -axisBx;
+          axisBz = -axisBz;
+        }
+      }
+      const dRefXZ = Math.hypot(midJointX - e.ref.position[0], midJointZ - e.ref.position[2]);
+      if (dRefXZ < 0.85) {
+        midJointX = midJointX * 0.72 + e.ref.position[0] * 0.28;
+        midJointZ = midJointZ * 0.72 + e.ref.position[2] * 0.28;
+      } else if (dRefXZ > 1.8) {
+        // Prevent sudden outlier jump away from previous stage's tooth pair
+        const cap = 1.8 / dRefXZ;
+        midJointX = e.ref.position[0] + (midJointX - e.ref.position[0]) * cap;
+        midJointZ = e.ref.position[2] + (midJointZ - e.ref.position[2]) * cap;
+      }
+    }
 
     // Measure local interdental gap & adjacent crown/papilla heights dynamically
     // so open diastemas never bury apexY below the gingival papilla crest.

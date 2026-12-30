@@ -71,9 +71,14 @@ import {
   downloadFile,
   exportBinaryStl,
   prepareGeometryForPrint,
-  verifyPrintableStlMesh,
+  verifyBlockoutAndScanHealth,
 } from "./print-prep";
-import { optimizePullOffAxis, segmentDentalArch } from "./odc-raycast-blockout";
+import {
+  analyzeThermoformingPullOffTraps,
+  optimizePullOffAxis,
+  segmentDentalArch,
+  type ThermoformingPullOffReport,
+} from "./odc-raycast-blockout";
 import { getInsertionVector } from "./undercut-analyzer";
 import {
   extractEmbrasureSilhouettes,
@@ -91,6 +96,7 @@ export interface BlockoutStudioOptions {
   onStageChange?: (stageIndex: number) => void;
   onArchChange?: (arch: "upper" | "lower") => void;
   onTabChange?: (tab: "blockout" | "sculpt" | "prep") => void;
+  onViewChange?: (preset: "front" | "bottom") => void;
   isAttachmentsVisible?: () => boolean;
 }
 
@@ -114,13 +120,14 @@ export class BlockoutStudio {
       tiltY: number;
       reductionPercent: number;
       autoOptimize: boolean;
+      locked?: boolean;
     }
   >();
   private readonly maxStageResultsCache = 48;
 
-  // Active protocol (starts on Stage 1 as the reference)
+  // Active protocol (starts on Stage 1 as the reference; operator locks single pull-off pitch per arch)
   private protocol: BlockoutProtocol = {
-    insertionAxis: { x: 0, y: -1, z: 0, tiltX: 0, tiltY: 0, autoOptimize: true },
+    insertionAxis: { x: 0, y: -1, z: 0, tiltX: 0, tiltY: 0, autoOptimize: false, locked: false },
     interproximal: { enabled: true, thicknessMm: 0.6, bridgeSpaces: false },
     singleGapFocusKey: "all",
     selectedContactKey: null,
@@ -165,7 +172,6 @@ export class BlockoutStudio {
   private builtInterproxKey = "";
   private builtGingivalKey = "";
   private builtUndercutKey = "";
-  private builtProxThicknessMm = 0.6;
   private builtGingReliefMm = 0.3;
 
   // Dedicated Off-Main-Thread Web Worker (single-slot latest-wins queue) + Parallel Background Pre-warmer
@@ -185,16 +191,26 @@ export class BlockoutStudio {
   private prewarmToken = 0;
   private prewarmTimerId: ReturnType<typeof setTimeout> | null = null;
   private prewarmWorkers: Worker[] = [];
+  private prewarmPhase: "idle" | "current-arch" | "other-arch" = "idle";
+  private prewarmQueuedStages = new Set<number>();
+  private archRefContacts = new Map<"upper" | "lower", DetectedContact[]>();
   private isMounted = false;
   private lastAppliedResultRef: StageBlockoutResult | null = null;
   private playTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  private playWaitFallbackTimerId: ReturnType<typeof setTimeout> | null = null;
   private playWaitingForStageIdx: number | null = null;
   private isHeatmapApplied = false;
+  private heatmapMutatedGeoms = new Set<BufferGeometry>();
+  private cloudPersistUnauthorized = false;
+  private isStageComputing = false;
   private lastMarkersKey = "";
   private lastToothChartKey = "";
   private sculptor: WaxSculptor | null = null;
   private contactMarkersGroup: Group | null = null;
   private embrasureSilhouettesGroup: Group | null = null;
+  private lockTrapPinsGroup: Group | null = null;
+  private showLockTrapPins = true;
+  private lastPullOffReport: ThermoformingPullOffReport | null = null;
   private showEmbrasureSilhouettes = false;
   private showContactMarkers = false;
   private selectedContactKey: string | null = null;
@@ -205,6 +221,9 @@ export class BlockoutStudio {
   private isRemovingContactMode = false;
   private activeDraggedMarker: Mesh | null = null;
   private dragStartPos = new Vector3();
+  private markerDownClientX = 0;
+  private markerDownClientY = 0;
+  private markerHasDragged = false;
   private hoveredMarker: Mesh | null = null;
   private markerRaycaster = new Raycaster();
   private markerPointerPos = new Vector2();
@@ -225,6 +244,12 @@ export class BlockoutStudio {
   private protocolRedoStack: BlockoutProtocol[] = [];
   private readonly maxProtocolHistory = 40;
 
+  // Step 1 Occlusal Pitch-Only Setup State (Yaw & Roll locked until operator clicks Lock)
+  private pitchBarEl: HTMLElement | null = null;
+  private isPitchSetupActive = false;
+  private prePitchHeatmapState: boolean | null = null;
+  private pitchPreviewRafId: number | null = null;
+
   // UI State
   private activeTab: "blockout" | "sculpt" | "prep" = "blockout";
   private showHeatmap = false;
@@ -241,6 +266,7 @@ export class BlockoutStudio {
   private onStageChangeCallback?: (stageIndex: number) => void;
   private onArchChangeCallback?: (arch: "upper" | "lower") => void;
   private onTabChangeCallback?: (tab: "blockout" | "sculpt" | "prep") => void;
+  private onViewChangeCallback?: (preset: "front" | "bottom") => void;
   private isAttachmentsVisibleCallback?: () => boolean;
 
   constructor(options: BlockoutStudioOptions) {
@@ -254,6 +280,7 @@ export class BlockoutStudio {
     this.onStageChangeCallback = options.onStageChange;
     this.onArchChangeCallback = options.onArchChange;
     this.onTabChangeCallback = options.onTabChange;
+    this.onViewChangeCallback = options.onViewChange;
     this.isAttachmentsVisibleCallback = options.isAttachmentsVisible;
 
     this.threeScene = this.viewport.getThreeScene
@@ -263,14 +290,14 @@ export class BlockoutStudio {
       ? this.viewport.getThreeCamera()
       : null;
 
-    // Creamy satin lab-wax material (soft studio specular matching client reference)
+    // Smooth CAD satin lab-wax material (Titan-grade soft matte-satin finish, zero wet specular glare)
     this.waxMaterial = new MeshPhysicalMaterial({
       color: new Color(0xffffff),
       vertexColors: true,
-      roughness: 0.28,
-      metalness: 0.02,
-      clearcoat: 0.30,
-      clearcoatRoughness: 0.22,
+      roughness: 0.42,
+      metalness: 0.01,
+      clearcoat: 0.08,
+      clearcoatRoughness: 0.40,
       sheen: 0.0,
       transparent: false,
       opacity: 1.0,
@@ -278,8 +305,8 @@ export class BlockoutStudio {
       depthTest: true,
       depthWrite: true,
       polygonOffset: true,
-      polygonOffsetFactor: -0.5,
-      polygonOffsetUnits: -1.0,
+      polygonOffsetFactor: -0.25,
+      polygonOffsetUnits: -0.5,
     });
   }
 
@@ -304,9 +331,12 @@ export class BlockoutStudio {
     }
     this.renderUI();
     try {
-      this.loadCurrentStageBlockout();
-      this.maybeAutoOptimizeInitialAxis();
-      this.scheduleBackgroundPrewarm();
+      if (this.shouldEnterPitchSetupOnCurrentArch()) {
+        this.enterPitchSetupMode();
+      } else {
+        this.loadCurrentStageBlockout();
+        this.scheduleBackgroundPrewarm();
+      }
     } catch (e) {
       console.warn("loadCurrentStageBlockout warning:", e);
     }
@@ -314,6 +344,19 @@ export class BlockoutStudio {
 
   public unmount(): void {
     this.isMounted = false;
+    this.isPitchSetupActive = false;
+    this.prePitchHeatmapState = null;
+    if (this.pitchPreviewRafId !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.pitchPreviewRafId);
+      } else {
+        clearTimeout(this.pitchPreviewRafId);
+      }
+      this.pitchPreviewRafId = null;
+    }
+    this.viewport.setPitchOnlyMode?.(null);
+    this.pitchBarEl?.remove();
+    this.pitchBarEl = null;
     this.stopPlayback();
     this.disposeBlockoutWorker();
     if (this.sliderDebounceId !== null) {
@@ -430,6 +473,7 @@ export class BlockoutStudio {
       }
       this.contactMarkersGroup = null;
     }
+    this.clearLockTrapPins3D();
     if (this.embrasureSilhouettesGroup) {
       if (this.embrasureSilhouettesGroup.parent) {
         this.embrasureSilhouettesGroup.parent.remove(
@@ -482,6 +526,7 @@ export class BlockoutStudio {
       this.expandPillEl.classList.toggle("bo-expand-pill--visible", minimized);
     }
     this.dockEl?.classList.toggle("bo-bottom-dock--centered", minimized);
+    this.pitchBarEl?.classList.toggle("bo-pitch-bar--centered", minimized);
   }
 
   public toggleMinimized(): boolean {
@@ -510,6 +555,9 @@ export class BlockoutStudio {
     this.updateActiveTabPanes();
     if (tab === "prep") {
       this.refreshPreExportStatus();
+    } else if (this.lockTrapPinsGroup) {
+      this.lockTrapPinsGroup.visible = false;
+      this.viewport.requestRender?.();
     }
     if (this.onTabChangeCallback) {
       this.onTabChangeCallback(tab);
@@ -625,9 +673,8 @@ export class BlockoutStudio {
         this.protocol.singleGapFocusKey = key;
         this.recomputeCurrentBlockout();
       }
-    } else if (key) {
-      this.recomputeCurrentBlockout();
     }
+    this.viewport.requestRender?.();
   }
 
   private highlightActiveSilhouette(activeKey: string | null): void {
@@ -682,25 +729,117 @@ export class BlockoutStudio {
     return aLower && bLower;
   }
 
-  private buildArchProtocolSignature(): string {
+  /**
+   * Returns the true number of active treatment stages for the given arch (handles unequal
+   * Upper/Lower stage counts such as Muhsina U = 43 Upper / 25 Lower).
+   */
+  public getActiveArchStageCount(isUpper = this.isUpper): number {
+    const stages = this.manifest.treatmentStages;
+    const total = stages.length;
+    if (total <= 1) return Math.max(1, total);
+
+    const explicit = isUpper
+      ? (this.manifest.upperStagesCount ?? this.manifest.doctorNotes?.aligner_counts?.upper)
+      : (this.manifest.lowerStagesCount ?? this.manifest.doctorNotes?.aligner_counts?.lower);
+    if (typeof explicit === "number" && Number.isFinite(explicit) && explicit >= 1 && explicit < total) {
+      return Math.floor(explicit);
+    }
+
+    // Detect trailing repeated/held arch assets when manifest omits explicit per-arch count
+    let lastDistinctIdx = 0;
+    let prevKey = "";
+    for (let i = 0; i < total; i++) {
+      const s = stages[i]!;
+      const asset = isUpper ? s.upper : s.lower;
+      const archNum = isUpper ? s.upperStageNumber : s.lowerStageNumber;
+      const key =
+        archNum !== undefined
+          ? `n:${archNum}`
+          : asset
+            ? `a:${asset.url ?? asset.filename ?? i}`
+            : `i:${i}`;
+      if (i === 0 || key !== prevKey) {
+        lastDistinctIdx = i;
+        prevKey = key;
+      }
+    }
+    return Math.max(1, Math.min(total, lastDistinctIdx + 1));
+  }
+
+  private buildProtocolSignatureFor(proto: BlockoutProtocol): string {
     return JSON.stringify({
-      ip: this.protocol.interproximal,
-      sg: this.protocol.singleGapFocusKey ?? "all",
-      g: this.protocol.gingival,
+      ip: proto.interproximal,
+      sg: proto.singleGapFocusKey ?? "all",
+      g: proto.gingival,
       uc: {
-        enabled: this.protocol.undercut.enabled,
-        maxDepthMm: this.protocol.undercut.maxDepthMm,
-        draftAngleDeg: this.protocol.undercut.draftAngleDeg,
-        perTooth: this.protocol.undercut.perTooth,
+        enabled: proto.undercut.enabled,
+        maxDepthMm: proto.undercut.maxDepthMm,
+        draftAngleDeg: proto.undercut.draftAngleDeg,
+        perTooth: proto.undercut.perTooth,
       },
-      tx: this.protocol.insertionAxis.tiltX,
-      ty: this.protocol.insertionAxis.tiltY,
-      ao: this.protocol.insertionAxis.autoOptimize ?? true,
-      co: this.protocol.contactOverrides ?? null,
-      cr: this.protocol.contactRotations ?? null,
-      cc: this.protocol.customContacts ?? null,
-      dc: this.protocol.disabledContacts ?? null,
+      tx: proto.insertionAxis.tiltX,
+      ty: proto.insertionAxis.tiltY,
+      ao: proto.insertionAxis.autoOptimize ?? false,
+      co: proto.contactOverrides ?? null,
+      cr: proto.contactRotations ?? null,
+      cc: proto.customContacts ?? null,
+      dc: proto.disabledContacts ?? null,
     });
+  }
+
+  private buildArchProtocolSignature(): string {
+    return this.buildProtocolSignatureFor(this.protocol);
+  }
+
+  private clearContactTableDisplay(badgeText = "Surveying arch..."): void {
+    this.container?.querySelectorAll<HTMLElement>(".bo-fit-badge").forEach((el) => {
+      el.style.background = "#334155";
+      el.textContent = badgeText;
+    });
+    this.container?.querySelectorAll<HTMLElement>(".bo-wax-volume").forEach((el) => {
+      el.textContent = "—";
+    });
+    this.container?.querySelectorAll<HTMLElement>(".bo-contacts-sealed").forEach((el) => {
+      el.textContent = "—";
+    });
+    this.container?.querySelectorAll<HTMLElement>(".bo-contacts-table-body").forEach((el) => {
+      el.innerHTML = `<tr><td colspan="3" style="padding: 6px 4px; color: #94a3b8; text-align: center;">${badgeText}</td></tr>`;
+    });
+  }
+
+  private setStageComputingIndicator(computing: boolean): void {
+    this.isStageComputing = computing;
+    if (!this.dockEl) return;
+    const stageBadgeEl = this.dockEl.querySelector<HTMLElement>(".bo-dock-stage-badge");
+    if (!stageBadgeEl) return;
+    if (computing) {
+      stageBadgeEl.className = "bo-dock-stage-badge";
+      stageBadgeEl.textContent = "Updating wax…";
+    } else {
+      const totalStages = this.getActiveArchStageCount();
+      if (this.currentStageIndex === 0) {
+        stageBadgeEl.className = "bo-dock-stage-badge bo-dock-stage-badge--ref";
+        stageBadgeEl.textContent = "★ Ref";
+      } else {
+        stageBadgeEl.className = "bo-dock-stage-badge";
+        stageBadgeEl.textContent = `Stage ${this.currentStageIndex + 1}/${totalStages}`;
+      }
+    }
+  }
+
+  private hideAllWaxOverlaysTemporarily(): void {
+    for (const meshRef of [
+      this.waxMesh,
+      this.gingivalMesh,
+      this.undercutMesh,
+      this.sculptMesh,
+      this.liveSculptMesh,
+    ]) {
+      if (meshRef) meshRef.visible = false;
+    }
+    if (this.contactMarkersGroup) this.contactMarkersGroup.visible = false;
+    if (this.embrasureSilhouettesGroup) this.embrasureSilhouettesGroup.visible = false;
+    this.viewport.requestRender?.();
   }
 
   /** Fast deterministic geometry fingerprint to detect identical passive-arch stages. */
@@ -752,6 +891,8 @@ export class BlockoutStudio {
 
   public setArch(arch: "upper" | "lower"): void {
     if ((arch === "upper") === this.isUpper) return;
+    this.clearLockTrapPins3D();
+    this.lastPullOffReport = null;
     const outgoingArch: "upper" | "lower" = this.isUpper ? "upper" : "lower";
     const outgoingKey: "U" | "L" = this.isUpper ? "U" : "L";
     const prevAxis = this.archAxisByKey.get(outgoingKey);
@@ -759,7 +900,8 @@ export class BlockoutStudio {
       tiltX: this.protocol.insertionAxis.tiltX,
       tiltY: this.protocol.insertionAxis.tiltY,
       reductionPercent: prevAxis?.reductionPercent ?? 0,
-      autoOptimize: this.protocol.insertionAxis.autoOptimize ?? true,
+      autoOptimize: this.protocol.insertionAxis.autoOptimize ?? false,
+      locked: this.protocol.insertionAxis.locked ?? prevAxis?.locked ?? false,
     });
     const outgoingSig = this.buildArchProtocolSignature();
     if (
@@ -788,21 +930,29 @@ export class BlockoutStudio {
     }
     this.stopPlayback();
     this.cancelBackgroundPrewarm();
+    // Invalidate any in-flight interactive worker request from the outgoing arch
+    this.latestInteractiveJobId++;
+    this.pendingInteractiveCompute = null;
+    this.clearContactTableDisplay(
+      this.isUpper ? "Surveying Upper Arch..." : "Surveying Lower Arch...",
+    );
+
+    // Clamp active stage index to incoming arch's actual stage count (e.g. Muhsina 43U -> 25L)
+    const maxIncomingIdx = Math.max(0, this.getActiveArchStageCount() - 1);
+    const stageWasClamped = this.currentStageIndex > maxIncomingIdx;
+    if (stageWasClamped) {
+      this.currentStageIndex = maxIncomingIdx;
+    }
+
     const incomingKey: "U" | "L" = this.isUpper ? "U" : "L";
     const savedIncomingAxis = this.archAxisByKey.get(incomingKey);
     this.protocol.insertionAxis.y = this.isUpper ? -1 : 1;
     this.protocol.insertionAxis.tiltX = savedIncomingAxis?.tiltX ?? 0;
     this.protocol.insertionAxis.tiltY = savedIncomingAxis?.tiltY ?? 0;
     this.protocol.insertionAxis.autoOptimize =
-      savedIncomingAxis?.autoOptimize ?? true;
-    const statusEl = this.panelEl?.querySelector<HTMLElement>(".bo-axis-status");
-    if (statusEl) {
-      const pctText =
-        savedIncomingAxis && savedIncomingAxis.reductionPercent > 0
-          ? ` • -${savedIncomingAxis.reductionPercent.toFixed(1)}% undercut`
-          : "";
-      statusEl.textContent = `Tilt (${this.protocol.insertionAxis.tiltX.toFixed(1)}°, ${this.protocol.insertionAxis.tiltY.toFixed(1)}°)${pctText}`;
-    }
+      savedIncomingAxis?.autoOptimize ?? false;
+    this.protocol.insertionAxis.locked = savedIncomingAxis?.locked ?? false;
+    this.syncPitchBarDOM();
     this.clearStageResultsSafely();
     this.protocolResultCache.clear();
     const incomingSig = this.buildArchProtocolSignature();
@@ -863,9 +1013,17 @@ export class BlockoutStudio {
     if (this.onArchChangeCallback) {
       this.onArchChangeCallback(arch);
     }
-    this.loadCurrentStageBlockout();
-    this.maybeAutoOptimizeInitialAxis();
-    this.scheduleBackgroundPrewarm();
+    if (stageWasClamped && this.onStageChangeCallback) {
+      this.onStageChangeCallback(this.currentStageIndex);
+    }
+    if (this.shouldEnterPitchSetupOnCurrentArch()) {
+      this.enterPitchSetupMode();
+    } else {
+      this.exitPitchSetupUiOnly();
+      this.loadCurrentStageBlockout();
+      this.scheduleBackgroundPrewarm();
+    }
+    this.syncPitchBarDOM();
     this.updateUI();
     this.syncWaxModeUI();
   }
@@ -1063,6 +1221,8 @@ export class BlockoutStudio {
 
   public setStageIndex(index: number): void {
     if (index === this.currentStageIndex) return;
+    this.clearLockTrapPins3D();
+    this.lastPullOffReport = null;
     this.currentStageIndex = index;
     if (this.onStageChangeCallback) {
       // Host (treatment-app) will navigate to the stage mesh and then call applyCurrentStageBlockout()
@@ -1818,14 +1978,22 @@ export class BlockoutStudio {
     }
 
     this.currentStageIndex = 0;
-    this.loadCurrentStageBlockout();
-    this.maybeAutoOptimizeInitialAxis();
-    this.scheduleBackgroundPrewarm(30);
+    if (this.shouldEnterPitchSetupOnCurrentArch()) {
+      this.enterPitchSetupMode();
+    } else {
+      this.loadCurrentStageBlockout();
+      this.scheduleBackgroundPrewarm(30);
+    }
     this.updateUI();
     this.syncWaxModeUI();
   }
 
   private loadCurrentStageBlockout(): void {
+    if (this.isPitchSetupActive) {
+      this.applyLivePitchSurveyPreview();
+      this.syncPitchBarDOM();
+      return;
+    }
     const baseGeom = this.getBaseGeometry();
     if (!baseGeom) return;
 
@@ -1835,14 +2003,61 @@ export class BlockoutStudio {
     let result = this.stageResults.get(this.currentStageIndex);
     if (!result) {
       if (this.blockoutWorker && this.currentStageIndex > 0) {
-        this.recomputeCurrentBlockoutAsync();
-        if (this.prewarmWorkers.length === 0 && this.prewarmTimerId === null) {
-          this.scheduleBackgroundPrewarm(80);
+        // NEVER leave stale wax from a previous stage impaling newly moved teeth!
+        // Hide stale overlays immediately and check IndexedDB first (<15ms).
+        this.hideAllWaxOverlaysTemporarily();
+        const targetStage = this.currentStageIndex;
+        const targetArch = this.isUpper;
+        // During active Play, if our parallel prewarm pool is ALREADY computing this arch's stages
+        // including targetStage, do NOT kill & respawn the pool (avoids 30+ worker churn & speeds Play 3x!).
+        const prewarmWillDeliver =
+          this.isPlaying &&
+          this.prewarmWorkers.length > 0 &&
+          this.prewarmPhase === "current-arch" &&
+          this.prewarmQueuedStages.has(targetStage);
+        if (!prewarmWillDeliver) {
+          this.cancelBackgroundPrewarm();
         }
+        this.setStageComputingIndicator(true);
+        const archSig = this.buildArchProtocolSignature();
+        void this.tryHydrateStageFromIdb(targetStage, targetArch, archSig).then((hydrated) => {
+          if (!this.isMounted || this.currentStageIndex !== targetStage || this.isUpper !== targetArch) {
+            return;
+          }
+          if (hydrated) {
+            this.setStageResultCached(targetStage, hydrated);
+            this.applyResultTo3D(hydrated);
+            this.updateUI();
+            if (this.playWaitingForStageIdx === targetStage) {
+              this.playWaitingForStageIdx = null;
+              this.clearPlayWaitFallback();
+              this.scheduleNextPlayTick();
+            }
+            if (!prewarmWillDeliver) {
+              this.scheduleBackgroundPrewarm(120);
+            }
+          } else if (
+            prewarmWillDeliver &&
+            this.prewarmWorkers.length > 0 &&
+            this.prewarmPhase === "current-arch"
+          ) {
+            // Parallel pool is actively finishing this stage + lookahead stages;
+            // runBackgroundPrewarm's wakeup hook will apply & advance Play the millisecond it finishes!
+            if (this.isPlaying && this.playWaitingForStageIdx === null) {
+              this.playWaitingForStageIdx = targetStage;
+            }
+          } else {
+            this.recomputeCurrentBlockoutAsync({ schedulePrewarmOnFinish: true });
+          }
+        });
         return;
       }
       const deltas = this.stageSculptDeltas.get(this.currentStageIndex);
       const strokes = this.stageSculptStrokes.get(this.currentStageIndex);
+      const refContacts = this.getReferenceContactsForStage(
+        this.currentStageIndex,
+        this.isUpper,
+      );
       result = generateBlockout(
         baseGeom,
         this.isUpper,
@@ -1850,14 +2065,18 @@ export class BlockoutStudio {
         stageNum,
         stageId,
         deltas,
-        { skipMergedGeometry: true, sculptStrokes: strokes },
+        {
+          skipMergedGeometry: true,
+          sculptStrokes: strokes,
+          referenceContacts: refContacts,
+        },
       );
       this.setStageResultCached(this.currentStageIndex, result);
     }
 
     this.applyResultTo3D(result);
     if (this.prewarmWorkers.length === 0 && this.prewarmTimerId === null) {
-      const totalStages = this.manifest.treatmentStages.length;
+      const totalStages = this.getActiveArchStageCount();
       for (let ahead = 1; ahead <= 4; ahead++) {
         const checkIdx = this.currentStageIndex + ahead;
         if (checkIdx < totalStages && !this.stageResults.has(checkIdx)) {
@@ -1868,20 +2087,25 @@ export class BlockoutStudio {
     }
     if (this.playWaitingForStageIdx === this.currentStageIndex) {
       this.playWaitingForStageIdx = null;
+      this.clearPlayWaitFallback();
       this.scheduleNextPlayTick();
     }
   }
 
-  private scheduleRecomputeDebounced(delayMs = 60, preferAsync = false): void {
+  private scheduleRecomputeDebounced(
+    delayMs = 60,
+    preferAsync = false,
+    skipPersist = false,
+  ): void {
     if (this.sliderDebounceId !== null) {
       clearTimeout(this.sliderDebounceId);
     }
     this.sliderDebounceId = setTimeout(() => {
       this.sliderDebounceId = null;
       if (preferAsync) {
-        this.recomputeCurrentBlockoutAsync();
+        this.recomputeCurrentBlockoutAsync({ skipPersist });
       } else {
-        this.recomputeCurrentBlockout();
+        this.recomputeCurrentBlockout(skipPersist);
       }
     }, delayMs);
   }
@@ -1900,7 +2124,6 @@ export class BlockoutStudio {
       t: this.protocol.interproximal.thicknessMm,
       b: this.protocol.interproximal.bridgeSpaces,
       sg: this.protocol.singleGapFocusKey ?? "all",
-      sk: this.protocol.selectedContactKey ?? null,
       cm: this.protocol.colorMode ?? "clinical",
       ia: this.protocol.insertionAxis,
       co: this.protocol.contactOverrides ?? null,
@@ -2001,40 +2224,6 @@ export class BlockoutStudio {
     }
   }
 
-  private applyLiveProxThicknessPreview(nextThicknessMm: number): void {
-    if (!this.waxMesh || !this.waxMesh.visible) return;
-    let geom = this.waxMesh.geometry;
-    const posAttr = geom.getAttribute("position");
-    const normAttr = geom.getAttribute("normal");
-    if (!posAttr || !normAttr || posAttr.count === 0) return;
-
-    if (!geom.userData.__isSliderClone) {
-      geom = geom.clone();
-      geom.userData.__isSliderClone = true;
-      geom.userData.__baseProxPos = new Float32Array(posAttr.array as Float32Array);
-      geom.userData.__baseProxThick = this.builtProxThicknessMm;
-      this.waxMesh.geometry = geom;
-    }
-
-    const basePos = geom.userData.__baseProxPos as Float32Array | undefined;
-    const baseThick = (geom.userData.__baseProxThick as number | undefined) ?? this.builtProxThicknessMm;
-    if (!basePos) return;
-
-    const livePos = geom.getAttribute("position") as BufferAttribute;
-    const liveNorm = geom.getAttribute("normal") as BufferAttribute;
-    const arr = livePos.array as Float32Array;
-    const nArr = liveNorm.array as Float32Array;
-    const deltaMm = Math.max(-0.20, Math.min(0.28, (nextThicknessMm - baseThick) * 0.28));
-    for (let i = 0; i < arr.length; i += 3) {
-      arr[i] = basePos[i]! + nArr[i]! * deltaMm;
-      // Keep vertical normal growth minimal during live slider preview to match worker SDF bounds
-      arr[i + 1] = basePos[i + 1]! + nArr[i + 1]! * deltaMm * 0.12;
-      arr[i + 2] = basePos[i + 2]! + nArr[i + 2]! * deltaMm;
-    }
-    livePos.needsUpdate = true;
-    this.viewport.requestRender?.();
-  }
-
   private applyLiveGingivalReliefPreview(nextReliefMm: number): void {
     if (!this.gingivalMesh || !this.gingivalMesh.visible) return;
     let geom = this.gingivalMesh.geometry;
@@ -2109,6 +2298,8 @@ export class BlockoutStudio {
 
   private cancelBackgroundPrewarm(): void {
     this.prewarmToken++;
+    this.prewarmPhase = "idle";
+    this.prewarmQueuedStages.clear();
     if (this.prewarmTimerId !== null) {
       clearTimeout(this.prewarmTimerId);
       this.prewarmTimerId = null;
@@ -2309,6 +2500,60 @@ export class BlockoutStudio {
     };
   }
 
+  private extractDetectedContacts(result: StageBlockoutResult | null | undefined): DetectedContact[] | undefined {
+    const diagContacts = result?.fittingSummary?.contacts;
+    if (!diagContacts || diagContacts.length < 2) return undefined;
+    return diagContacts.map((c, idx) => ({
+      id: `ref-${c.contactKey}`,
+      index: idx,
+      contactKey: c.contactKey,
+      label: c.label,
+      toothA: c.toothA,
+      toothB: c.toothB,
+      position: [c.contactPoint[0], c.contactPoint[1], c.contactPoint[2]],
+      normal: c.normal ? [c.normal[0], c.normal[1], c.normal[2]] : [1, 0, 0],
+      clearanceMm: c.clearanceMm ?? 0.25,
+      spanMm: c.spanMm ?? 0.85,
+      apexY: c.apexY,
+      baseY: c.baseY,
+      buccalWidthMm: c.buccalWidthMm ?? 2.2,
+      lingualWidthMm: c.lingualWidthMm ?? 2.2,
+    }));
+  }
+
+  private getReferenceContactsForStage(
+    stageIndex: number,
+    archIsUpper: boolean,
+  ): DetectedContact[] | undefined {
+    if (stageIndex <= 0) return undefined;
+    const archKey: "upper" | "lower" = archIsUpper ? "upper" : "lower";
+    // Prefer immediately preceding stage's tracked contacts for smooth sequential propagation
+    if (archIsUpper === this.isUpper) {
+      const prevRes = this.stageResults.get(stageIndex - 1);
+      const prevContacts = this.extractDetectedContacts(prevRes);
+      if (prevContacts && prevContacts.length >= 2) return prevContacts;
+      const stage0Contacts = this.extractDetectedContacts(this.stageResults.get(0));
+      if (stage0Contacts && stage0Contacts.length >= 2) {
+        this.archRefContacts.set(archKey, stage0Contacts);
+        return stage0Contacts;
+      }
+    }
+    return this.archRefContacts.get(archKey);
+  }
+
+  private recordStageReferenceContacts(
+    stageIndex: number,
+    archIsUpper: boolean,
+    result: StageBlockoutResult | null | undefined,
+  ): void {
+    if (stageIndex !== 0 || !result) return;
+    const raw = this.extractDetectedContacts(result);
+    const contacts = raw?.filter((c) => this.isContactKeyForArch(c.contactKey, archIsUpper));
+    if (contacts && contacts.length >= 2) {
+      this.archRefContacts.set(archIsUpper ? "upper" : "lower", contacts);
+    }
+  }
+
   private computeStageOnStandaloneWorker(
     worker: Worker,
     stageIndex: number,
@@ -2326,6 +2571,7 @@ export class BlockoutStudio {
     const jobId = ++this.workerJobSeq;
     const stageNum = stageIndex + 1;
     const stageId = `stage-${String(stageNum).padStart(2, "0")}`;
+    const referenceContacts = this.getReferenceContactsForStage(stageIndex, targetUpper);
 
     return new Promise<StageBlockoutResult | null>((resolve, reject) => {
       const cleanup = () => {
@@ -2339,7 +2585,9 @@ export class BlockoutStudio {
         if (resp.type === "error") {
           reject(new Error(resp.error || "Blockout pool worker error"));
         } else {
-          resolve(this.workerResponseToResult(resp, stageIndex, baseGeom));
+          const out = this.workerResponseToResult(resp, stageIndex, baseGeom);
+          this.recordStageReferenceContacts(stageIndex, targetUpper, out);
+          resolve(out);
         }
       };
       const onErr = () => {
@@ -2359,6 +2607,7 @@ export class BlockoutStudio {
         stageId,
         sculptStrokes,
         includeSurvey,
+        referenceContacts,
       };
       worker.postMessage(computeMsg);
     });
@@ -2378,6 +2627,7 @@ export class BlockoutStudio {
     const jobId = ++this.workerJobSeq;
     const stageNum = stageIndex + 1;
     const stageId = `stage-${String(stageNum).padStart(2, "0")}`;
+    const referenceContacts = this.getReferenceContactsForStage(stageIndex, this.isUpper);
 
     const resp = await new Promise<BlockoutWorkerResponse>((resolve, reject) => {
       this.workerPendingJobs.set(jobId, { resolve, reject });
@@ -2391,15 +2641,20 @@ export class BlockoutStudio {
         stageId,
         sculptStrokes,
         includeSurvey,
+        referenceContacts,
       };
       this.blockoutWorker!.postMessage(msg);
     });
 
-    return this.workerResponseToResult(resp, stageIndex, baseGeom);
+    const out = this.workerResponseToResult(resp, stageIndex, baseGeom);
+    this.recordStageReferenceContacts(stageIndex, this.isUpper, out);
+    return out;
   }
 
   private recomputeCurrentBlockoutAsync(options?: {
     hideLivePreviewOnFinish?: boolean;
+    schedulePrewarmOnFinish?: boolean;
+    skipPersist?: boolean;
   }): void {
     const baseGeom = this.getBaseGeometry();
     if (!baseGeom) return;
@@ -2424,7 +2679,7 @@ export class BlockoutStudio {
           this.syncWaxLayerVisibility();
           this.viewport.requestRender?.();
         }
-        if (this.hasMountedHydration) this.schedulePersistProtocol();
+        if (this.hasMountedHydration && !options?.skipPersist) this.schedulePersistProtocol();
         if (this.playWaitingForStageIdx === this.currentStageIndex) {
           this.playWaitingForStageIdx = null;
           this.scheduleNextPlayTick();
@@ -2434,7 +2689,7 @@ export class BlockoutStudio {
     }
 
     if (!this.blockoutWorker || hasLegacyDeltasOnly) {
-      this.recomputeCurrentBlockout();
+      this.recomputeCurrentBlockout(options?.skipPersist);
       if (options?.hideLivePreviewOnFinish && this.liveSculptMesh) {
         this.liveSculptMesh.visible = false;
         this.syncWaxLayerVisibility();
@@ -2493,30 +2748,41 @@ export class BlockoutStudio {
           }
           this.applyResultTo3D(result);
           this.updateUI();
-          if (this.hasMountedHydration) {
+          if (this.hasMountedHydration && !options?.skipPersist) {
             this.schedulePersistProtocol();
+          }
+          if (options?.schedulePrewarmOnFinish) {
+            this.scheduleBackgroundPrewarm(160);
           }
           if (this.playWaitingForStageIdx === stageAtStart) {
             this.playWaitingForStageIdx = null;
+            this.clearPlayWaitFallback();
             this.scheduleNextPlayTick();
           }
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        if (err instanceof Error && err.message.includes("not registered")) {
+          this.workerRegisteredMeshes.delete(this.getStageMeshKey(stageAtStart));
+        }
         if (
           this.isMounted &&
           jobSeq === this.latestInteractiveJobId &&
           stageAtStart === this.currentStageIndex &&
           archAtStart === this.isUpper
         ) {
-          this.recomputeCurrentBlockout();
+          this.recomputeCurrentBlockout(options?.skipPersist);
           if (options?.hideLivePreviewOnFinish && this.liveSculptMesh) {
             this.liveSculptMesh.visible = false;
             this.syncWaxLayerVisibility();
             this.viewport.requestRender?.();
           }
+          if (options?.schedulePrewarmOnFinish) {
+            this.scheduleBackgroundPrewarm(160);
+          }
           if (this.playWaitingForStageIdx === stageAtStart) {
             this.playWaitingForStageIdx = null;
+            this.clearPlayWaitFallback();
             this.scheduleNextPlayTick();
           }
         }
@@ -2531,6 +2797,56 @@ export class BlockoutStudio {
       });
   }
 
+  private computeMeshAreaMm2(mesh: Mesh | null, scale = 1.0): number {
+    if (!mesh || !mesh.geometry) return 0;
+    const pos = mesh.geometry.getAttribute("position");
+    if (!pos || pos.count < 3) return 0;
+    const arr = pos.array as Float32Array;
+    const idx = mesh.geometry.getIndex();
+    let area = 0;
+    if (idx) {
+      const iArr = idx.array;
+      for (let t = 0; t + 2 < iArr.length; t += 3) {
+        const a = iArr[t]! * 3, b = iArr[t + 1]! * 3, c = iArr[t + 2]! * 3;
+        const abx = arr[b]! - arr[a]!, aby = arr[b + 1]! - arr[a + 1]!, abz = arr[b + 2]! - arr[a + 2]!;
+        const acx = arr[c]! - arr[a]!, acy = arr[c + 1]! - arr[a + 1]!, acz = arr[c + 2]! - arr[a + 2]!;
+        const cx = aby * acz - abz * acy;
+        const cy = abz * acx - abx * acz;
+        const cz = abx * acy - aby * acx;
+        area += 0.5 * Math.hypot(cx, cy, cz);
+      }
+    } else {
+      for (let o = 0; o + 8 < arr.length; o += 9) {
+        const abx = arr[o + 3]! - arr[o]!, aby = arr[o + 4]! - arr[o + 1]!, abz = arr[o + 5]! - arr[o + 2]!;
+        const acx = arr[o + 6]! - arr[o]!, acy = arr[o + 7]! - arr[o + 1]!, acz = arr[o + 8]! - arr[o + 2]!;
+        const cx = aby * acz - abz * acy;
+        const cy = abz * acx - abx * acz;
+        const cz = abx * acy - aby * acx;
+        area += 0.5 * Math.hypot(cx, cy, cz);
+      }
+    }
+    return area * scale;
+  }
+
+  private refreshDisplayedBlockoutArea(): void {
+    const areaEls = this.container?.querySelectorAll(".bo-metric-area");
+    if (!areaEls || areaEls.length === 0) return;
+    let total = 0;
+    if (this.protocol.interproximal.enabled && this.hasPositions(this.waxMesh)) {
+      total += this.computeMeshAreaMm2(this.waxMesh, 0.45);
+    }
+    if (this.protocol.gingival.enabled && this.hasPositions(this.gingivalMesh)) {
+      total += this.computeMeshAreaMm2(this.gingivalMesh, 1.0);
+    }
+    if (this.protocol.undercut.enabled && this.hasPositions(this.undercutMesh)) {
+      total += this.computeMeshAreaMm2(this.undercutMesh, 0.45);
+    }
+    const text = `${total.toFixed(1)} mm²`;
+    areaEls.forEach((el) => {
+      el.textContent = text;
+    });
+  }
+
   private handleInstantLayerToggle(layer: "interproximal" | "gingival" | "undercut"): void {
     const idx = this.currentStageIndex;
     this.clearStageResultsSafely(idx);
@@ -2539,8 +2855,9 @@ export class BlockoutStudio {
       curCached.mergedGeometry = null;
     }
 
-    // Immediate < 0.1 ms GPU visibility toggle
+    // Immediate < 0.5 ms GPU visibility toggle + live BLOCKOUT AREA KPI update
     this.syncWaxLayerVisibility();
+    this.refreshDisplayedBlockoutArea();
     this.viewport.requestRender?.();
 
     const enabled =
@@ -2664,7 +2981,7 @@ export class BlockoutStudio {
   }
 
   private scheduleBackgroundPrewarm(delayMs = 240): void {
-    if (typeof Worker === "undefined" || !this.isMounted) return;
+    if (typeof Worker === "undefined" || !this.isMounted || this.isPitchSetupActive) return;
     this.cancelBackgroundPrewarm();
     const token = this.prewarmToken;
     const archAtStart = this.isUpper;
@@ -2773,15 +3090,23 @@ export class BlockoutStudio {
       }
 
       // Step 2: Pre-warm all remaining forward stages on the CURRENT arch for stall-free playback
-      const totalStages = this.manifest.treatmentStages.length;
+      const totalStages = this.getActiveArchStageCount(archAtStart);
+      this.prewarmPhase = "current-arch";
+      this.prewarmQueuedStages.clear();
       const missing: number[] = [];
       for (let dist = 1; dist < totalStages; dist++) {
         const fwd = curIdx + dist;
-        if (fwd < totalStages && !this.stageResults.has(fwd)) missing.push(fwd);
+        if (fwd < totalStages && !this.stageResults.has(fwd)) {
+          missing.push(fwd);
+          this.prewarmQueuedStages.add(fwd);
+        }
       }
       for (let dist = 1; dist <= 2; dist++) {
         const bwd = curIdx - dist;
-        if (bwd >= 0 && !this.stageResults.has(bwd)) missing.push(bwd);
+        if (bwd >= 0 && !this.stageResults.has(bwd)) {
+          missing.push(bwd);
+          this.prewarmQueuedStages.add(bwd);
+        }
       }
 
       const protoSnap = this.cloneProtocolSnapshot();
@@ -2852,6 +3177,7 @@ export class BlockoutStudio {
                   }
                   if (this.playWaitingForStageIdx === stageIdx && this.isPlaying) {
                     this.playWaitingForStageIdx = null;
+                    this.clearPlayWaitFallback();
                     this.setStageIndex(stageIdx);
                     this.scheduleNextPlayTick();
                   } else if (this.currentStageIndex === stageIdx) {
@@ -2859,7 +3185,12 @@ export class BlockoutStudio {
                   }
                 }
               } catch {
-                // Best-effort stage prewarm
+                // If Play is actively blocked waiting for this exact stage, unblock via primary compute
+                if (this.playWaitingForStageIdx === stageIdx && this.isPlaying && this.isMounted) {
+                  this.playWaitingForStageIdx = null;
+                  this.clearPlayWaitFallback();
+                  this.setStageIndex(stageIdx);
+                }
               }
             }
           }),
@@ -2867,7 +3198,7 @@ export class BlockoutStudio {
       }
 
       // Step 3: Silently pre-warm the OPPOSITE arch into `archStageCache` so switching Upper <-> Lower
-      // and pressing Play immediately has zero wait even on heavy 18+ stage cases like Feba Lower!
+      // and pressing Play immediately has zero wait even on heavy 18+ stage cases!
       if (
         !this.isMounted ||
         token !== this.prewarmToken ||
@@ -2876,6 +3207,8 @@ export class BlockoutStudio {
       ) {
         return;
       }
+      this.prewarmPhase = "other-arch";
+      this.prewarmQueuedStages.clear();
       const otherIsUpper = !archAtStart;
       const otherArchKey: "upper" | "lower" = otherIsUpper ? "upper" : "lower";
       const otherArchCode: "U" | "L" = otherIsUpper ? "U" : "L";
@@ -2885,29 +3218,13 @@ export class BlockoutStudio {
       otherProto.insertionAxis.tiltX = savedOtherAxis?.tiltX ?? 0;
       otherProto.insertionAxis.tiltY = savedOtherAxis?.tiltY ?? 0;
       otherProto.insertionAxis.autoOptimize =
-        savedOtherAxis?.autoOptimize ?? true;
+        savedOtherAxis?.autoOptimize ?? false;
       if (otherProto.singleGapFocusKey && otherProto.singleGapFocusKey !== "all") {
         otherProto.singleGapFocusKey = otherIsUpper ? "11-21" : "41-31";
       }
-      const otherSig = JSON.stringify({
-        ip: otherProto.interproximal,
-        sg: otherProto.singleGapFocusKey ?? "all",
-        cm: otherProto.colorMode ?? "clinical",
-        g: otherProto.gingival,
-        uc: {
-          enabled: otherProto.undercut.enabled,
-          maxDepthMm: otherProto.undercut.maxDepthMm,
-          draftAngleDeg: otherProto.undercut.draftAngleDeg,
-          perTooth: otherProto.undercut.perTooth,
-        },
-        tx: otherProto.insertionAxis.tiltX,
-        ty: otherProto.insertionAxis.tiltY,
-        ao: otherProto.insertionAxis.autoOptimize ?? true,
-        co: otherProto.contactOverrides ?? null,
-        cr: otherProto.contactRotations ?? null,
-        cc: otherProto.customContacts ?? null,
-        dc: otherProto.disabledContacts ?? null,
-      });
+      // Use the EXACT same protocol signature generator as buildArchProtocolSignature()!
+      const otherSig = this.buildProtocolSignatureFor(otherProto);
+      const otherTotalStages = this.getActiveArchStageCount(otherIsUpper);
 
       let otherEntry = this.archStageCache.get(otherArchKey);
       if (!otherEntry || otherEntry.protocolKey !== otherSig) {
@@ -2917,9 +3234,9 @@ export class BlockoutStudio {
       const priorityCandidates = Array.from(
         new Set([
           0,
-          Math.max(0, totalStages - 1),
-          Math.floor(Math.max(0, totalStages - 1) * 0.5),
-          Math.min(1, Math.max(0, totalStages - 1)),
+          Math.max(0, otherTotalStages - 1),
+          Math.floor(Math.max(0, otherTotalStages - 1) * 0.5),
+          Math.min(1, Math.max(0, otherTotalStages - 1)),
         ]),
       ).slice(0, 4);
       const otherMissing: number[] = [];
@@ -2979,6 +3296,8 @@ export class BlockoutStudio {
       }
       if (this.prewarmWorkers === pool) {
         this.prewarmWorkers = [];
+        this.prewarmPhase = "idle";
+        this.prewarmQueuedStages.clear();
       }
     }
   }
@@ -3012,6 +3331,7 @@ export class BlockoutStudio {
   }
 
   private setStageResultCached(stageIndex: number, result: StageBlockoutResult): void {
+    this.recordStageReferenceContacts(stageIndex, this.isUpper, result);
     const prev = this.stageResults.get(stageIndex);
     if (prev && prev !== result) {
       this.stageResults.delete(stageIndex);
@@ -3075,7 +3395,7 @@ export class BlockoutStudio {
     return false;
   }
 
-  private recomputeCurrentBlockout(): void {
+  private recomputeCurrentBlockout(skipPersist = false): void {
     const baseGeom = this.getBaseGeometry();
     if (!baseGeom) return;
 
@@ -3088,6 +3408,10 @@ export class BlockoutStudio {
 
     let result = canUseProtocolCache ? this.protocolResultCache.get(cacheKey) : undefined;
     if (!result) {
+      const refContacts = this.getReferenceContactsForStage(
+        this.currentStageIndex,
+        this.isUpper,
+      );
       result = generateBlockout(
         baseGeom,
         this.isUpper,
@@ -3095,7 +3419,11 @@ export class BlockoutStudio {
         stageNum,
         stageId,
         deltas,
-        { skipMergedGeometry: true, sculptStrokes: strokes },
+        {
+          skipMergedGeometry: true,
+          sculptStrokes: strokes,
+          referenceContacts: refContacts,
+        },
       );
       if (canUseProtocolCache) {
         this.storeProtocolCache(cacheKey, result);
@@ -3104,7 +3432,7 @@ export class BlockoutStudio {
 
     this.setStageResultCached(this.currentStageIndex, result);
     this.applyResultTo3D(result);
-    if (this.hasMountedHydration) {
+    if (this.hasMountedHydration && !skipPersist) {
       this.schedulePersistProtocol();
     }
   }
@@ -3133,6 +3461,35 @@ export class BlockoutStudio {
       },
       printPrep: { ...this.protocol.printPrep, ...(saved.printPrep || {}) },
     };
+    if (saved.archAxes && typeof saved.archAxes === "object") {
+      for (const k of ["U", "L"] as const) {
+        const entry = saved.archAxes[k];
+        if (entry && typeof entry === "object") {
+          this.archAxisByKey.set(k, {
+            tiltX: Number(entry.tiltX) || 0,
+            tiltY: Number(entry.tiltY) || 0,
+            reductionPercent: Number(entry.reductionPercent) || 0,
+            autoOptimize: Boolean(entry.autoOptimize),
+            locked: entry.locked !== false,
+          });
+        }
+      }
+      const activeSaved = this.archAxisByKey.get(this.isUpper ? "U" : "L");
+      if (activeSaved) {
+        this.protocol.insertionAxis.tiltX = activeSaved.tiltX;
+        this.protocol.insertionAxis.tiltY = activeSaved.tiltY;
+        this.protocol.insertionAxis.autoOptimize = activeSaved.autoOptimize;
+        this.protocol.insertionAxis.locked = activeSaved.locked;
+      }
+    } else if (saved.insertionAxis && saved.insertionAxis.locked === true) {
+      this.archAxisByKey.set(this.isUpper ? "U" : "L", {
+        tiltX: Number(saved.insertionAxis.tiltX) || 0,
+        tiltY: Number(saved.insertionAxis.tiltY) || 0,
+        reductionPercent: 0,
+        autoOptimize: false,
+        locked: true,
+      });
+    }
     // Safety guard: always open in Full Arch mode so a saved Single Gap inspection
     // can never silently hide 12/13 contacts when a technician reopens the case for export.
     this.protocol.singleGapFocusKey = "all";
@@ -3159,9 +3516,23 @@ export class BlockoutStudio {
         sculptStrokesByStage[String(idx)] = strokes;
       }
     });
+    const activeKey: "U" | "L" = this.isUpper ? "U" : "L";
+    const curAxis = this.archAxisByKey.get(activeKey);
+    const archAxes: Record<string, unknown> = {};
+    this.archAxisByKey.forEach((val, key) => {
+      archAxes[key] = { ...val };
+    });
+    archAxes[activeKey] = {
+      tiltX: this.protocol.insertionAxis.tiltX,
+      tiltY: this.protocol.insertionAxis.tiltY,
+      reductionPercent: curAxis?.reductionPercent ?? 0,
+      autoOptimize: this.protocol.insertionAxis.autoOptimize ?? false,
+      locked: this.protocol.insertionAxis.locked ?? false,
+    };
     return {
       ...this.protocol,
       singleGapFocusKey: "all",
+      archAxes,
       sculptStrokesByStage,
     };
   }
@@ -3178,7 +3549,7 @@ export class BlockoutStudio {
       clearTimeout(this.persistDebounceId);
       this.persistDebounceId = null;
     }
-    return this.persistProtocolNow();
+    return this.persistProtocolNow(true);
   }
 
   public async resetProtocol(): Promise<"cloud" | "local"> {
@@ -3188,10 +3559,18 @@ export class BlockoutStudio {
     }
 
     this.pushProtocolUndoSnapshot();
+    this.exitPitchSetupUiOnly();
 
     this.protocol = {
       ...DEFAULT_BLOCKOUT_PROTOCOL,
-      insertionAxis: { ...DEFAULT_BLOCKOUT_PROTOCOL.insertionAxis },
+      insertionAxis: {
+        ...DEFAULT_BLOCKOUT_PROTOCOL.insertionAxis,
+        y: this.isUpper ? -1 : 1,
+        tiltX: 0,
+        tiltY: 0,
+        autoOptimize: false,
+        locked: true,
+      },
       interproximal: { ...DEFAULT_BLOCKOUT_PROTOCOL.interproximal },
       gingival: { ...DEFAULT_BLOCKOUT_PROTOCOL.gingival },
       undercut: { ...DEFAULT_BLOCKOUT_PROTOCOL.undercut, perTooth: {} },
@@ -3205,20 +3584,48 @@ export class BlockoutStudio {
     this.protocolResultCache.clear();
     this.autoOptimizedArchKeys.clear();
     this.archAxisByKey.clear();
+    this.archRefContacts.clear();
+    // Lock active arch cleanly at 0.0° so round-trip arch switches never trap it in unlocked-wax mismatch
+    this.archAxisByKey.set(this.isUpper ? "U" : "L", {
+      tiltX: 0,
+      tiltY: 0,
+      reductionPercent: 0,
+      autoOptimize: false,
+      locked: true,
+    });
     this.lastAppliedResultRef = null;
     this.clearBuiltLayerKeys();
     this.lastMarkersKey = "";
     this.selectedContactKey = null;
     this.manifest.blockoutProtocol = undefined;
+    this.restoreBaseColors();
+    this.isHeatmapApplied = false;
+    // Purge stale geometry-level & worker precompute caches so Reset matches worker runs bit-for-bit!
+    const resetBaseGeom = this.getBaseGeometry();
+    if (resetBaseGeom?.userData) {
+      delete resetBaseGeom.userData.__boPrecompute;
+      delete resetBaseGeom.userData.__ucSurveyResult;
+    }
+    if (this.blockoutWorker) {
+      try {
+        this.blockoutWorker.postMessage({ type: "clear" });
+      } catch {}
+      this.workerRegisteredMeshes.clear();
+    }
+    this.clearContactTableDisplay("Resetting blockout...");
 
     const stageId = `stage-${String(this.currentStageIndex + 1).padStart(2, "0")}`;
     this.sculptor?.setStageDeltas(stageId, undefined, false, []);
     this.updateUndoRedoButtons();
     this.syncOverlayCheckboxes();
+    this.syncPitchBarDOM();
     this.renderToothChart();
     this.renderHolesList();
-    this.recomputeCurrentBlockout();
-    this.scheduleBackgroundPrewarm();
+    // Run Reset through the exact same worker compute pipeline (and skipPersist so Reset never fires duplicate POSTs)
+    this.recomputeCurrentBlockoutAsync({
+      schedulePrewarmOnFinish: true,
+      skipPersist: true,
+    });
 
     // Sync sliders/toggles in DOM if mounted
     if (this.panelEl) {
@@ -3255,20 +3662,24 @@ export class BlockoutStudio {
         localStorage.removeItem(`dental_blockout_${caseId}`);
       } catch {}
     }
-    if (caseId && typeof fetch === "function") {
+    if (caseId && typeof fetch === "function" && !this.cloudPersistUnauthorized) {
       try {
         const res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/blockout`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ blockoutProtocol: null }),
         });
-        if (res.ok) return "cloud";
+        if (res.status === 401 || res.status === 403) {
+          this.cloudPersistUnauthorized = true;
+        } else if (res.ok) {
+          return "cloud";
+        }
       } catch {}
     }
     return "local";
   }
 
-  private async persistProtocolNow(): Promise<"cloud" | "local"> {
+  private async persistProtocolNow(forceCloud = false): Promise<"cloud" | "local"> {
     const caseId = this.manifest.caseId;
     if (!caseId) return "local";
     const payload = this.buildSerializableProtocol();
@@ -3280,14 +3691,19 @@ export class BlockoutStudio {
       } catch {}
     }
 
-    if (typeof fetch === "function") {
+    if (typeof fetch === "function" && (forceCloud || !this.cloudPersistUnauthorized)) {
       try {
         const res = await fetch(`/api/cases/${encodeURIComponent(caseId)}/blockout`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ blockoutProtocol: payload }),
         });
-        if (res.ok) return "cloud";
+        if (res.status === 401 || res.status === 403) {
+          this.cloudPersistUnauthorized = true;
+        } else if (res.ok) {
+          this.cloudPersistUnauthorized = false;
+          return "cloud";
+        }
       } catch {}
     }
     return "local";
@@ -3326,6 +3742,9 @@ export class BlockoutStudio {
   }
 
   private applyResultTo3D(result: StageBlockoutResult): void {
+    if (this.isStageComputing) {
+      this.setStageComputingIndicator(false);
+    }
     this.syncWaxLayerColorMode(result.interproximalOverlayGeometry);
     this.syncWaxLayerColorMode(result.undercutGeometry);
     this.syncWaxLayerColorMode(result.waxGeometry);
@@ -3338,7 +3757,13 @@ export class BlockoutStudio {
     }
 
     // Deduplicate identical same-frame applies (e.g. loadAndDisplayStage + onStageChange.then)
+    // Never skip when waxMesh or gingivalMesh holds a temporary __isSliderClone preview!
+    const hasSliderPreviewClone = Boolean(
+      this.waxMesh?.geometry?.userData?.__isSliderClone ||
+        this.gingivalMesh?.geometry?.userData?.__isSliderClone,
+    );
     if (
+      !hasSliderPreviewClone &&
       this.lastAppliedResultRef === result &&
       this.isHeatmapApplied === this.showHeatmap &&
       (!layerMesh || this.waxMesh?.parent === layerMesh) &&
@@ -3371,7 +3796,6 @@ export class BlockoutStudio {
           this.showWaxOverlay && this.protocol.interproximal.enabled,
         );
         this.builtInterproxKey = this.getInterproxLayerKey(idx);
-        this.builtProxThicknessMm = this.protocol.interproximal.thicknessMm;
       } else if (this.waxMesh) {
         this.waxMesh.visible = false;
         if (!this.protocol.interproximal.enabled) {
@@ -3607,11 +4031,27 @@ export class BlockoutStudio {
       this.embrasureSilhouettesGroup.visible = false;
     }
 
-    // 4. Base Mesh Shading (Heatmap or Anatomical)
+    // 4. Base Mesh Shading (Heatmap or Anatomical — tracks per-geometry mutation so non-active
+    //    stages like Stage 15 can NEVER stay permanently baked in magenta after toggling OFF!)
     if (baseGeom) {
+      const posCount = baseGeom.getAttribute("position")?.count ?? 0;
       if (this.showHeatmap && result.survey) {
+        if (
+          !baseGeom.userData.__heatmapApplied &&
+          (!(baseGeom.userData.baseColors instanceof BufferAttribute) ||
+            baseGeom.userData.baseColors.count !== posCount)
+        ) {
+          const existingCol = baseGeom.getAttribute("color");
+          if (existingCol && existingCol.count === posCount) {
+            baseGeom.userData.baseColors = existingCol.clone();
+          } else {
+            computeAnatomicalColors(baseGeom, this.isUpper ? "Upper Jaw" : "Lower Jaw");
+            const compCol = baseGeom.getAttribute("color");
+            if (compCol) baseGeom.userData.baseColors = compCol.clone();
+          }
+        }
         let hmColors = result.survey.heatmapColors;
-        const expectedLen = (baseGeom.getAttribute("position")?.count ?? 0) * 3;
+        const expectedLen = posCount * 3;
         if (!hmColors || hmColors.length !== expectedLen) {
           const hmAxis = result.adaptedAxis
             ? {
@@ -3638,8 +4078,15 @@ export class BlockoutStudio {
           layerMesh.material.vertexColors = true;
           layerMesh.material.needsUpdate = true;
         }
+        baseGeom.userData.__heatmapApplied = true;
+        baseGeom.userData.__heatmapIsUpper = this.isUpper;
+        this.heatmapMutatedGeoms.add(baseGeom);
         this.isHeatmapApplied = true;
-      } else if (this.isHeatmapApplied) {
+      } else if (
+        this.isHeatmapApplied ||
+        baseGeom.userData.__heatmapApplied ||
+        this.heatmapMutatedGeoms.size > 0
+      ) {
         this.restoreBaseColors();
         this.isHeatmapApplied = false;
       }
@@ -3717,52 +4164,76 @@ export class BlockoutStudio {
     this.viewport.requestRender?.();
   }
 
-  private restoreBaseColors(): void {
-    const baseGeom = this.getBaseGeometry();
-    if (!baseGeom) return;
-    const pos = baseGeom.getAttribute("position");
+  private restoreBaseColorsForGeometry(
+    geom: BufferGeometry,
+    archIsUpper: boolean,
+    layerMesh?: Mesh | null,
+  ): void {
+    const pos = geom.getAttribute("position");
     const posCount = pos ? pos.count : 0;
+    if (posCount === 0) return;
 
     if (
-      baseGeom.userData.baseColors instanceof BufferAttribute &&
-      baseGeom.userData.baseColors.count === posCount
+      geom.userData.baseColors instanceof BufferAttribute &&
+      geom.userData.baseColors.count === posCount
     ) {
-      baseGeom.setAttribute("color", baseGeom.userData.baseColors.clone());
+      geom.setAttribute("color", geom.userData.baseColors.clone());
     } else {
-      const currentColor = baseGeom.getAttribute("color");
+      const currentColor = geom.getAttribute("color");
       if (
         currentColor &&
         currentColor.count === posCount &&
-        !this.showHeatmap
+        !this.showHeatmap &&
+        !geom.userData.__heatmapApplied
       ) {
-        baseGeom.userData.baseColors = currentColor.clone();
+        geom.userData.baseColors = currentColor.clone();
       } else {
         computeAnatomicalColors(
-          baseGeom,
-          this.isUpper ? "Upper Jaw" : "Lower Jaw",
+          geom,
+          archIsUpper ? "Upper Jaw" : "Lower Jaw",
         );
-        if (baseGeom.getAttribute("color")) {
-          baseGeom.userData.baseColors = baseGeom
+        if (geom.getAttribute("color")) {
+          geom.userData.baseColors = geom
             .getAttribute("color")!
             .clone();
         }
       }
     }
-    if (baseGeom.attributes["color"]) {
-      baseGeom.attributes["color"].needsUpdate = true;
+    geom.userData.__heatmapApplied = false;
+    if (geom.attributes["color"]) {
+      geom.attributes["color"].needsUpdate = true;
     }
-    const layerMesh = this.viewport.getLayerMesh
-      ? this.viewport.getLayerMesh(this.getLayerId())
-      : null;
     if (layerMesh) {
       layerMesh.visible = true;
       if (layerMesh.material instanceof MeshStandardMaterial) {
-        const nextVertexColors = Boolean(baseGeom.getAttribute("color"));
+        const nextVertexColors = Boolean(geom.getAttribute("color"));
         if (layerMesh.material.vertexColors !== nextVertexColors) {
           layerMesh.material.vertexColors = nextVertexColors;
           layerMesh.material.needsUpdate = true;
         }
       }
+    }
+  }
+
+  private restoreBaseColors(): void {
+    const activeGeom = this.getBaseGeometry();
+    const layerMesh = this.viewport.getLayerMesh
+      ? this.viewport.getLayerMesh(this.getLayerId())
+      : null;
+    for (const mutated of this.heatmapMutatedGeoms) {
+      const mutatedUpper =
+        typeof mutated.userData.__heatmapIsUpper === "boolean"
+          ? mutated.userData.__heatmapIsUpper
+          : this.isUpper;
+      this.restoreBaseColorsForGeometry(
+        mutated,
+        mutatedUpper,
+        mutated === activeGeom ? layerMesh : null,
+      );
+    }
+    this.heatmapMutatedGeoms.clear();
+    if (activeGeom) {
+      this.restoreBaseColorsForGeometry(activeGeom, this.isUpper, layerMesh);
     }
   }
 
@@ -3850,14 +4321,24 @@ export class BlockoutStudio {
       e.stopPropagation();
       e.stopImmediatePropagation();
 
-      // While dragging: glide cleanly across open diastema gaps via the camera-aligned plane,
-      // and snap onto nearby enamel only when the ray hits close to the marker's depth (avoiding distant palate/gum snap-back).
+      // Require >= 5px pointer movement before starting a real drag so normal clicks/taps
+      // (with tiny 1-2px hand jitter) NEVER snap a buried contact marker out onto the tooth face.
+      if (!this.markerHasDragged) {
+        const movePx = Math.hypot(
+          e.clientX - this.markerDownClientX,
+          e.clientY - this.markerDownClientY,
+        );
+        if (movePx < 5) return;
+        this.markerHasDragged = true;
+        (this.activeDraggedMarker.material as MeshStandardMaterial).color.set(0xff9900);
+        (this.activeDraggedMarker.material as MeshStandardMaterial).emissive.set(0xff5500);
+      }
+
+      // Glide smoothly along the drag plane anchored at drag start; only snap onto enamel
+      // when the mesh hit sits right next to the drag plane (<= 1.5 mm) so the marker never jumps in depth.
       const layerMesh = this.viewport.getLayerMesh
         ? this.viewport.getLayerMesh(this.getLayerId())
         : null;
-      const worldMarkerPos = this.activeDraggedMarker.getWorldPosition(new Vector3());
-      camera.getWorldDirection(this.dragPlaneNormal).negate();
-      this.dragFallbackPlane.setFromNormalAndCoplanarPoint(this.dragPlaneNormal, worldMarkerPos);
       const hasPlaneHit = this.markerRaycaster.ray.intersectPlane(
         this.dragFallbackPlane,
         this.dragPlaneHit,
@@ -3868,7 +4349,7 @@ export class BlockoutStudio {
         const hits = this.markerRaycaster.intersectObject(layerMesh, false);
         if (hits.length > 0 && hits[0]) {
           const hitPt = hits[0].point;
-          const nearPlane = !hasPlaneHit || hitPt.distanceTo(this.dragPlaneHit) <= 3.5;
+          const nearPlane = !hasPlaneHit || hitPt.distanceTo(this.dragPlaneHit) <= 1.5;
           if (nearPlane) {
             worldPoint = hitPt.clone();
           }
@@ -4116,8 +4597,15 @@ export class BlockoutStudio {
         : hitMarker;
       this.activeDraggedMarker = liveMarker;
       this.dragStartPos.copy(liveMarker.position);
-      (liveMarker.material as MeshStandardMaterial).color.set(0xff9900);
-      (liveMarker.material as MeshStandardMaterial).emissive.set(0xff5500);
+      this.markerDownClientX = e.clientX;
+      this.markerDownClientY = e.clientY;
+      this.markerHasDragged = false;
+      const worldMarkerPos = liveMarker.getWorldPosition(new Vector3());
+      camera.getWorldDirection(this.dragPlaneNormal).negate();
+      this.dragFallbackPlane.setFromNormalAndCoplanarPoint(
+        this.dragPlaneNormal,
+        worldMarkerPos,
+      );
       domEl.style.cursor = "grabbing";
 
       try {
@@ -4152,7 +4640,7 @@ export class BlockoutStudio {
 
     const key = this.activeDraggedMarker.userData?.contactKey;
     const movedDist = this.activeDraggedMarker.position.distanceTo(this.dragStartPos);
-    if (key && movedDist >= 0.15) {
+    if (key && this.markerHasDragged && movedDist >= 0.15) {
       this.pushProtocolUndoSnapshot();
       const pos = this.activeDraggedMarker.position;
       const rawPos: [number, number, number] = [
@@ -4222,6 +4710,7 @@ export class BlockoutStudio {
     if (domEl) {
       domEl.style.cursor = "default";
     }
+    this.markerHasDragged = false;
     this.activeDraggedMarker = null;
     this.hoveredMarker = null;
   }
@@ -4359,7 +4848,7 @@ export class BlockoutStudio {
     if (this.isBatchProcessing) return;
     this.isBatchProcessing = true;
 
-    const totalStages = this.manifest.treatmentStages.length;
+    const totalStages = this.getActiveArchStageCount();
     const progressEls = this.container?.querySelectorAll<HTMLElement>(
       ".bo-propagate-progress",
     );
@@ -4583,7 +5072,7 @@ export class BlockoutStudio {
     labelPrefix: string,
   ): Promise<StageBlockoutResult[]> {
     const list: StageBlockoutResult[] = [];
-    const total = this.manifest.treatmentStages.length;
+    const total = this.getActiveArchStageCount();
     const fallbackBaseGeom = this.getBaseGeometry();
     if (!fallbackBaseGeom) return list;
 
@@ -4665,6 +5154,96 @@ export class BlockoutStudio {
     return list;
   }
 
+  private clearLockTrapPins3D(): void {
+    if (!this.lockTrapPinsGroup) return;
+    if (this.lockTrapPinsGroup.parent) {
+      this.lockTrapPinsGroup.parent.remove(this.lockTrapPinsGroup);
+    } else if (this.threeScene) {
+      this.threeScene.remove(this.lockTrapPinsGroup);
+    }
+    while (this.lockTrapPinsGroup.children.length > 0) {
+      const ch = this.lockTrapPinsGroup.children[0] as Mesh;
+      this.lockTrapPinsGroup.remove(ch);
+      ch.geometry?.dispose?.();
+      if (Array.isArray(ch.material)) {
+        ch.material.forEach((m) => m.dispose());
+      } else {
+        ch.material?.dispose?.();
+      }
+    }
+    this.lockTrapPinsGroup = null;
+  }
+
+  private renderLockTrapPins3D(report: ThermoformingPullOffReport): void {
+    this.clearLockTrapPins3D();
+    if (
+      !this.showLockTrapPins ||
+      this.activeTab !== "prep" ||
+      report.traps.length === 0
+    ) {
+      this.viewport.requestRender?.();
+      return;
+    }
+    const parent = this.viewport.getLayerMesh?.(this.getLayerId()) ?? this.threeScene;
+    if (!parent) return;
+
+    const grp = new Group();
+    grp.name = "thermoforming-lock-traps-group";
+    for (let i = 0; i < report.traps.length; i++) {
+      const trap = report.traps[i]!;
+      const isHigh = trap.severity === "high";
+      const color = isHigh ? 0xef4444 : 0xf59e0b;
+      const coreGeo = new SphereGeometry(isHigh ? 0.85 : 0.70, 14, 14);
+      const coreMat = new MeshBasicMaterial({
+        color,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.92,
+      });
+      const pin = new Mesh(coreGeo, coreMat);
+      pin.position.set(trap.position[0], trap.position[1], trap.position[2]);
+      pin.renderOrder = 999;
+      pin.userData = { trapId: trap.id, fdi: trap.fdi };
+      grp.add(pin);
+
+      const haloGeo = new SphereGeometry(isHigh ? 1.35 : 1.12, 14, 14);
+      const haloMat = new MeshBasicMaterial({
+        color,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.28,
+      });
+      const halo = new Mesh(haloGeo, haloMat);
+      halo.position.copy(pin.position);
+      halo.renderOrder = 998;
+      grp.add(halo);
+    }
+    parent.add(grp);
+    this.lockTrapPinsGroup = grp;
+    this.viewport.requestRender?.();
+  }
+
+  private getActiveWaxGeometriesForCheck(
+    result: StageBlockoutResult | undefined,
+  ): BufferGeometry[] {
+    const layers: BufferGeometry[] = [];
+    if (!result) return layers;
+    if (this.protocol.interproximal.enabled) {
+      const ip = result.interproximalGeometry ?? result.interproximalOverlayGeometry;
+      if (ip) layers.push(ip);
+    }
+    if (this.protocol.undercut.enabled && result.undercutGeometry) {
+      layers.push(result.undercutGeometry);
+    }
+    if (this.protocol.gingival.enabled && result.gingivalGeometry) {
+      layers.push(result.gingivalGeometry);
+    }
+    if (result.sculptOverlayGeometry) {
+      layers.push(result.sculptOverlayGeometry);
+    }
+    return layers;
+  }
+
   private refreshPreExportStatus(): void {
     const verifyEl = this.panelEl?.querySelector<HTMLElement>(".bo-verify-export-status");
     if (!verifyEl) return;
@@ -4672,10 +5251,72 @@ export class BlockoutStudio {
     const result = this.stageResults.get(this.currentStageIndex);
     const targetGeom = result?.mergedGeometry ?? baseGeom;
     if (!targetGeom) return;
+
     const pullDir = getInsertionVector(this.protocol.insertionAxis, this.isUpper);
-    const check = verifyPrintableStlMesh(targetGeom, pullDir);
-    verifyEl.textContent = check.summary;
-    verifyEl.style.color = check.passed ? "#4ade80" : "#fbbf24";
+    const activeWax = this.getActiveWaxGeometriesForCheck(result);
+
+    // 1. Separate Blockout Wax watertight verification from any raw-scan base mesh notice
+    const health = verifyBlockoutAndScanHealth(targetGeom, activeWax, pullDir);
+    verifyEl.textContent = health.waxWatertight
+      ? `✓ ${health.waxSummary}`
+      : `⚠ ${health.waxSummary}`;
+    verifyEl.style.color = health.waxWatertight ? "#4ade80" : "#fbbf24";
+
+    const scanNoteEl = this.panelEl?.querySelector<HTMLElement>(".bo-scan-note");
+    if (scanNoteEl) {
+      if (health.scanNotice) {
+        scanNoteEl.textContent = health.scanNotice;
+        scanNoteEl.style.display = "block";
+      } else {
+        scanNoteEl.textContent = "";
+        scanNoteEl.style.display = "none";
+      }
+    }
+
+    // 2. Thermoforming Pull-Off Lock-In Simulation on combined model (base + all active wax)
+    const pullOffEl = this.panelEl?.querySelector<HTMLElement>(".bo-pulloff-status");
+    const trapsListEl = this.panelEl?.querySelector<HTMLElement>(".bo-pulloff-traps-list");
+    if (pullOffEl) {
+      const contactPositions = (result?.fittingSummary?.contacts ?? []).map(
+        (c) => c.contactPoint,
+      );
+      const report = analyzeThermoformingPullOffTraps(
+        baseGeom ?? targetGeom,
+        activeWax,
+        pullDir,
+        this.isUpper,
+        { contactPositions },
+      );
+      this.lastPullOffReport = report;
+      pullOffEl.textContent = report.passed
+        ? `✓ ${report.summary}`
+        : `⚠ ${report.summary}`;
+      pullOffEl.style.color = report.passed
+        ? "#4ade80"
+        : report.highSeverityCount > 0
+          ? "#f87171"
+          : "#fbbf24";
+
+      if (trapsListEl) {
+        if (report.traps.length === 0) {
+          trapsListEl.innerHTML = "";
+          trapsListEl.style.display = "none";
+        } else {
+          trapsListEl.style.display = "flex";
+          trapsListEl.innerHTML = report.traps
+            .slice(0, 6)
+            .map(
+              (t) => `
+              <div class="bo-trap-row">
+                <span class="bo-trap-tooth">#${t.fdi} ${t.zone}</span>
+                <span class="bo-trap-badge ${t.severity === "high" ? "bo-trap-badge--high" : "bo-trap-badge--mod"}">${t.depthMm.toFixed(2)} mm</span>
+              </div>`,
+            )
+            .join("");
+        }
+      }
+      this.renderLockTrapPins3D(report);
+    }
   }
 
   private async exportCurrentStageStl(): Promise<void> {
@@ -4687,13 +5328,7 @@ export class BlockoutStudio {
 
     const raw = buildCombinedPrintableGeometry(result);
     const prep = prepareGeometryForPrint(raw, this.protocol.printPrep);
-    const pullDir = getInsertionVector(this.protocol.insertionAxis, this.isUpper);
-    const check = verifyPrintableStlMesh(prep, pullDir);
-    const verifyEl = this.panelEl?.querySelector<HTMLElement>(".bo-verify-export-status");
-    if (verifyEl) {
-      verifyEl.textContent = check.summary;
-      verifyEl.style.color = check.passed ? "#4ade80" : "#fbbf24";
-    }
+    this.refreshPreExportStatus();
     const pad = String(this.currentStageIndex + 1).padStart(2, "0");
     const patientName = this.manifest.patientName ?? this.manifest.caseId;
     const filename = `${patientName}_${this.isUpper ? "Upper" : "Lower"}_Stage_${pad}_Blocked.stl`;
@@ -4702,80 +5337,391 @@ export class BlockoutStudio {
     downloadFile(bytes, filename);
   }
 
-  private maybeAutoOptimizeInitialAxis(): void {
-    const archKey = `${this.isUpper ? "U" : "L"}`;
-    if (this.autoOptimizedArchKeys.has(archKey)) return;
-    if (
-      Math.abs(this.protocol.insertionAxis.tiltX) > 0.01 ||
-      Math.abs(this.protocol.insertionAxis.tiltY) > 0.01
-    ) {
-      this.autoOptimizedArchKeys.add(archKey);
-      return;
+  private shouldEnterPitchSetupOnCurrentArch(): boolean {
+    if (!this.isMounted) return false;
+    if (typeof this.viewport.setPitchOnlyMode !== "function") return false;
+    const saved = this.archAxisByKey.get(this.isUpper ? "U" : "L");
+    const isLocked = this.protocol.insertionAxis.locked === true || saved?.locked === true;
+    return !isLocked;
+  }
+
+  public isPitchSetupModeActive(): boolean {
+    return this.isPitchSetupActive;
+  }
+
+  /**
+   * Enters Nevin's guided Step 1: Occlusal Pitch-Only Setup mode.
+   * Aligns camera to the arch's occlusal aspect, locks Yaw & Lateral Roll (tiltY = 0),
+   * enables live vertex-level undercut heatmap preview, and defers heavy SDF/prewarm until locked.
+   */
+  public enterPitchSetupMode(): void {
+    this.cancelBackgroundPrewarm();
+    this.stopPlayback();
+    this.isPitchSetupActive = true;
+    this.protocol.insertionAxis.locked = false;
+    this.protocol.insertionAxis.tiltY = 0;
+    this.protocol.insertionAxis.autoOptimize = false;
+
+    if (this.prePitchHeatmapState === null) {
+      this.prePitchHeatmapState = this.showHeatmap;
     }
+    this.showHeatmap = true;
+
+    // Hide stale wax overlays & markers while surveying occlusal pitch
+    for (const meshRef of [
+      this.waxMesh,
+      this.gingivalMesh,
+      this.undercutMesh,
+      this.sculptMesh,
+      this.liveSculptMesh,
+    ]) {
+      if (meshRef) meshRef.visible = false;
+    }
+    if (this.contactMarkersGroup) this.contactMarkersGroup.visible = false;
+    if (this.embrasureSilhouettesGroup) this.embrasureSilhouettesGroup.visible = false;
+
+    this.viewport.setOcclusalPitchView?.(
+      this.isUpper,
+      this.protocol.insertionAxis.tiltX,
+      false,
+    );
+    this.onViewChangeCallback?.("bottom");
+    this.viewport.setPitchOnlyMode?.((dy: number) => {
+      this.adjustPitchDeg(dy * 0.16);
+    });
+    this.clearContactTableDisplay("Lock Pull-Off Axis to compute contacts");
+
+    this.applyLivePitchSurveyPreview();
+    this.syncPitchBarDOM();
+    this.updateUI();
+  }
+
+  private exitPitchSetupUiOnly(): void {
+    this.isPitchSetupActive = false;
+    if (this.pitchPreviewRafId !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.pitchPreviewRafId);
+      } else {
+        clearTimeout(this.pitchPreviewRafId);
+      }
+      this.pitchPreviewRafId = null;
+    }
+    this.viewport.setPitchOnlyMode?.(null);
+    if (this.prePitchHeatmapState !== null) {
+      this.showHeatmap = this.prePitchHeatmapState;
+      this.prePitchHeatmapState = null;
+    }
+    this.syncPitchBarDOM();
+  }
+
+  public setPitchDeg(deg: number, preserveZoom = true): void {
+    const clamped = Math.max(-30, Math.min(30, Math.round(deg * 2) / 2));
+    this.protocol.insertionAxis.tiltX = clamped;
+    this.protocol.insertionAxis.tiltY = 0;
+    this.protocol.insertionAxis.autoOptimize = false;
+    const key: "U" | "L" = this.isUpper ? "U" : "L";
+    // Reset stale auto-suggest reduction badge whenever pitch is changed manually or reset to 0°
+    this.archAxisByKey.set(key, {
+      tiltX: clamped,
+      tiltY: 0,
+      reductionPercent: 0,
+      autoOptimize: false,
+      locked: this.protocol.insertionAxis.locked ?? false,
+    });
+
+    if (this.isPitchSetupActive) {
+      this.viewport.setOcclusalPitchView?.(this.isUpper, clamped, preserveZoom);
+      if (this.pitchPreviewRafId === null) {
+        const run = () => {
+          this.pitchPreviewRafId = null;
+          this.applyLivePitchSurveyPreview();
+        };
+        if (typeof requestAnimationFrame === "function") {
+          this.pitchPreviewRafId = requestAnimationFrame(run);
+        } else {
+          run();
+        }
+      }
+    }
+    this.syncPitchBarDOM();
+  }
+
+  public adjustPitchDeg(deltaDeg: number): void {
+    this.setPitchDeg(this.protocol.insertionAxis.tiltX + deltaDeg, true);
+  }
+
+  /**
+   * Locks the operator's chosen A-P pitch (with 0° lateral roll) as the single fixed
+   * pull-off axis across Stage 1 -> Final Stage, unlocks full 3D orbit, and starts blockout generation.
+   */
+  public lockPullOffAxis(): void {
+    if (!this.isMounted) return;
+    this.pushProtocolUndoSnapshot();
+    const lockedPitch = Math.max(
+      -30,
+      Math.min(30, Math.round(this.protocol.insertionAxis.tiltX * 2) / 2),
+    );
+    this.isPitchSetupActive = false;
+    if (this.pitchPreviewRafId !== null) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.pitchPreviewRafId);
+      } else {
+        clearTimeout(this.pitchPreviewRafId);
+      }
+      this.pitchPreviewRafId = null;
+    }
+
+    this.protocol.insertionAxis.tiltX = lockedPitch;
+    this.protocol.insertionAxis.tiltY = 0;
+    this.protocol.insertionAxis.autoOptimize = false;
+    this.protocol.insertionAxis.locked = true;
+
+    const archKey: "U" | "L" = this.isUpper ? "U" : "L";
+    const prev = this.archAxisByKey.get(archKey);
+    this.archAxisByKey.set(archKey, {
+      tiltX: lockedPitch,
+      tiltY: 0,
+      reductionPercent: prev?.reductionPercent ?? 0,
+      autoOptimize: false,
+      locked: true,
+    });
+
+    this.viewport.setPitchOnlyMode?.(null);
+    if (this.prePitchHeatmapState !== null) {
+      this.showHeatmap = this.prePitchHeatmapState;
+      this.prePitchHeatmapState = null;
+    }
+    if (!this.showHeatmap && this.isHeatmapApplied) {
+      this.restoreBaseColors();
+      this.isHeatmapApplied = false;
+    }
+
+    this.syncPitchBarDOM();
+    this.clearStageResultsSafely();
+    this.archStageCache.delete(this.isUpper ? "upper" : "lower");
+    this.protocolResultCache.clear();
+    this.lastAppliedResultRef = null;
+    this.clearBuiltLayerKeys();
+    this.setStageComputingIndicator(true);
+    this.clearContactTableDisplay("Computing blockout...");
+    // Prioritize finishing the active stage's blockout at 100% CPU before launching background prewarm
+    // so switching arches mid-case (e.g. Upper Stage 15 -> Lower Arch + Lock) renders wax immediately.
+    this.recomputeCurrentBlockoutAsync({ schedulePrewarmOnFinish: true });
+    this.schedulePersistProtocol();
+    this.updateUI();
+  }
+
+  /**
+   * Fast vertex-level survey heatmap preview used during Pitch-Only setup (~2-5 ms, zero SDF rebuild).
+   */
+  private applyLivePitchSurveyPreview(): void {
     const baseGeom = this.getBaseGeometry();
-    const pos = baseGeom?.getAttribute("position");
-    if (!baseGeom || !pos || pos.count < 200) return;
-    this.autoOptimizedArchKeys.add(archKey);
-    void this.runAutoOptimizeAxis({ skipUndo: true });
+    if (!baseGeom) return;
+    const posCount = baseGeom.getAttribute("position")?.count ?? 0;
+    if (
+      !baseGeom.userData.__heatmapApplied &&
+      (!(baseGeom.userData.baseColors instanceof BufferAttribute) ||
+        baseGeom.userData.baseColors.count !== posCount)
+    ) {
+      const existingColor = baseGeom.getAttribute("color");
+      if (existingColor && existingColor.count === posCount) {
+        baseGeom.userData.baseColors = existingColor.clone();
+      } else {
+        computeAnatomicalColors(baseGeom, this.isUpper ? "Upper Jaw" : "Lower Jaw");
+        const compCol = baseGeom.getAttribute("color");
+        if (compCol) baseGeom.userData.baseColors = compCol.clone();
+      }
+    }
+    const layerMesh = this.viewport.getLayerMesh
+      ? this.viewport.getLayerMesh(this.getLayerId())
+      : null;
+
+    const survey = analyzeUndercuts(
+      baseGeom,
+      this.isUpper,
+      {
+        ...this.protocol.insertionAxis,
+        tiltY: 0,
+        autoOptimize: false,
+      },
+      this.protocol.undercut.draftAngleDeg,
+      this.protocol.undercut.maxDepthMm,
+    );
+
+    const hmColors = survey.heatmapColors;
+    const expectedLen = posCount * 3;
+    if (hmColors && hmColors.length === expectedLen) {
+      baseGeom.setAttribute("color", new BufferAttribute(hmColors, 3));
+      if (baseGeom.attributes["color"]) {
+        baseGeom.attributes["color"].needsUpdate = true;
+      }
+      if (layerMesh && layerMesh.material instanceof MeshStandardMaterial) {
+        layerMesh.material.vertexColors = true;
+        layerMesh.material.needsUpdate = true;
+      }
+      baseGeom.userData.__heatmapApplied = true;
+      baseGeom.userData.__heatmapIsUpper = this.isUpper;
+      this.heatmapMutatedGeoms.add(baseGeom);
+      this.isHeatmapApplied = true;
+    }
+
+    const maxEls = this.container?.querySelectorAll(".bo-metric-max");
+    const avgEls = this.container?.querySelectorAll(".bo-metric-avg");
+    const areaEls = this.container?.querySelectorAll(".bo-metric-area");
+    maxEls?.forEach((el) => {
+      el.textContent = `${survey.maxDepthMm.toFixed(2)} mm`;
+    });
+    avgEls?.forEach((el) => {
+      el.textContent = `${survey.avgDepthMm.toFixed(2)} mm`;
+    });
+    areaEls?.forEach((el) => {
+      el.textContent = `${survey.undercutAreaMm2.toFixed(1)} mm²`;
+    });
+
+    this.viewport.requestRender?.();
+  }
+
+  private syncPitchBarDOM(): void {
+    const tx = this.protocol.insertionAxis.tiltX;
+    const ty = this.protocol.insertionAxis.tiltY;
+    const locked = this.protocol.insertionAxis.locked === true;
+
+    if (this.pitchBarEl) {
+      this.pitchBarEl.classList.toggle("bo-pitch-bar--hidden", !this.isPitchSetupActive);
+      const archTag = this.pitchBarEl.querySelector<HTMLElement>(".bo-pitch-arch-tag");
+      if (archTag) archTag.textContent = this.isUpper ? "Upper Arch" : "Lower Arch";
+      const slider = this.pitchBarEl.querySelector<HTMLInputElement>(".bo-pitch-slider");
+      if (slider) {
+        slider.value = String(tx);
+        slider.style.setProperty("--attr-min", slider.min || "-30");
+        slider.style.setProperty("--attr-max", slider.max || "30");
+        slider.style.setProperty("--control-value", String(tx));
+        slider.setAttribute("aria-valuetext", `${tx > 0 ? "+" : ""}${tx.toFixed(1)} degrees anterior-posterior pitch`);
+      }
+      const valEl = this.pitchBarEl.querySelector<HTMLElement>(".bo-pitch-val");
+      if (valEl) valEl.textContent = `${tx > 0 ? "+" : ""}${tx.toFixed(1)}°`;
+      const cautionEl = this.pitchBarEl.querySelector<HTMLElement>(".bo-pitch-caution");
+      if (cautionEl) {
+        cautionEl.style.display = Math.abs(tx) > 20 ? "inline-flex" : "none";
+      }
+      const totalStages = this.getActiveArchStageCount();
+      const peekWrap = this.pitchBarEl.querySelector<HTMLElement>(".bo-pitch-peek");
+      if (peekWrap) {
+        peekWrap.style.display = totalStages > 1 ? "inline-flex" : "none";
+        const firstBtn = peekWrap.querySelector<HTMLButtonElement>(".bo-pitch-peek-first");
+        const lastBtn = peekWrap.querySelector<HTMLButtonElement>(".bo-pitch-peek-last");
+        if (firstBtn) {
+          firstBtn.classList.toggle("bo-pitch-peek-btn--active", this.currentStageIndex === 0);
+        }
+        if (lastBtn) {
+          lastBtn.textContent = `Stage ${totalStages}`;
+          lastBtn.classList.toggle(
+            "bo-pitch-peek-btn--active",
+            this.currentStageIndex === totalStages - 1,
+          );
+        }
+      }
+    }
+
+    const lockBtn = this.panelEl?.querySelector<HTMLButtonElement>(".bo-btn-lock-axis");
+    if (lockBtn) {
+      lockBtn.textContent = this.isPitchSetupActive
+        ? "🔒 Lock Pull-Off Axis"
+        : locked
+          ? "🔓 Adjust Pull-Off Pitch"
+          : "📐 Set Occlusal Pitch";
+    }
+    const statusEl = this.panelEl?.querySelector<HTMLElement>(".bo-axis-status");
+    if (statusEl) {
+      const saved = this.archAxisByKey.get(this.isUpper ? "U" : "L");
+      const pct =
+        saved && saved.reductionPercent > 0
+          ? ` • -${saved.reductionPercent.toFixed(1)}% undercut`
+          : "";
+      const prefix = locked ? "Locked " : "";
+      statusEl.textContent = `${prefix}Tilt (${tx.toFixed(1)}°, ${ty.toFixed(1)}°)${pct}`;
+    }
+    const chkHm = this.panelEl?.querySelector<HTMLInputElement>(".bo-chk-heatmap");
+    if (chkHm) chkHm.checked = this.showHeatmap;
   }
 
   private async runAutoOptimizeAxis(opts?: { skipUndo?: boolean }): Promise<void> {
     const baseGeom = this.getBaseGeometry();
     if (!baseGeom) return;
     const archAtStart = this.isUpper;
-    if (!opts?.skipUndo) {
+    if (!opts?.skipUndo && !this.isPitchSetupActive) {
       this.pushProtocolUndoSnapshot();
     }
     const statusEl = this.panelEl?.querySelector<HTMLElement>(".bo-axis-status");
-    if (statusEl) statusEl.textContent = "Optimizing pull-off angle...";
+    if (statusEl) statusEl.textContent = "Suggesting optimal A-P pitch...";
+    this.cancelBackgroundPrewarm();
 
     let tiltXDeg = 0;
     let tiltYDeg = 0;
     let reductionPercent = 0;
 
+    let workerOk = false;
     if (this.blockoutWorker && this.ensureMeshRegisteredInWorker(this.currentStageIndex, baseGeom)) {
-      const jobId = ++this.workerJobSeq;
-      const meshKey = this.getStageMeshKey(this.currentStageIndex);
-      const resp = await new Promise<BlockoutWorkerResponse>((resolve, reject) => {
-        this.workerPendingJobs.set(jobId, { resolve, reject });
-        this.blockoutWorker!.postMessage({
-          type: "optimize-axis",
-          jobId,
-          meshKey,
-          isUpper: archAtStart,
-        } satisfies BlockoutWorkerRequest);
-      });
-      if (resp.axisOptimization) {
-        tiltXDeg = resp.axisOptimization.tiltXDeg;
-        tiltYDeg = resp.axisOptimization.tiltYDeg;
-        reductionPercent = resp.axisOptimization.reductionPercent;
+      try {
+        const jobId = ++this.workerJobSeq;
+        const meshKey = this.getStageMeshKey(this.currentStageIndex);
+        const resp = await new Promise<BlockoutWorkerResponse>((resolve, reject) => {
+          this.workerPendingJobs.set(jobId, { resolve, reject });
+          this.blockoutWorker!.postMessage({
+            type: "optimize-axis",
+            jobId,
+            meshKey,
+            isUpper: archAtStart,
+            lockLateralRoll: true,
+          } satisfies BlockoutWorkerRequest);
+        });
+        if (resp.axisOptimization) {
+          tiltXDeg = resp.axisOptimization.tiltXDeg;
+          tiltYDeg = 0;
+          reductionPercent = resp.axisOptimization.reductionPercent;
+          workerOk = true;
+        }
+      } catch {
+        this.workerRegisteredMeshes.delete(this.getStageMeshKey(this.currentStageIndex));
       }
-    } else {
-      const seg = segmentDentalArch(baseGeom);
-      const opt = optimizePullOffAxis(baseGeom, seg, archAtStart);
+    }
+    if (!workerOk) {
+      const seg = segmentDentalArch(baseGeom, undefined, undefined, archAtStart);
+      const opt = optimizePullOffAxis(baseGeom, seg, archAtStart, {
+        lockLateralRoll: true,
+      });
       tiltXDeg = opt.tiltXDeg;
-      tiltYDeg = opt.tiltYDeg;
+      tiltYDeg = 0;
       reductionPercent = opt.reductionPercent;
     }
 
     if (!this.isMounted || this.isUpper !== archAtStart) return;
     this.protocol.insertionAxis.tiltX = tiltXDeg;
     this.protocol.insertionAxis.tiltY = tiltYDeg;
-    this.protocol.insertionAxis.autoOptimize = true;
+    this.protocol.insertionAxis.autoOptimize = false;
     this.archAxisByKey.set(archAtStart ? "U" : "L", {
       tiltX: tiltXDeg,
-      tiltY: tiltYDeg,
+      tiltY: 0,
       reductionPercent,
-      autoOptimize: true,
+      autoOptimize: false,
+      locked: this.protocol.insertionAxis.locked ?? false,
     });
-    if (statusEl) {
-      statusEl.textContent = `Tilt (${tiltXDeg.toFixed(1)}°, ${tiltYDeg.toFixed(1)}°) • -${reductionPercent.toFixed(1)}% undercut`;
+
+    if (this.isPitchSetupActive) {
+      // Snap occlusal pitch camera + live heatmap so operator can verify & tweak before locking
+      this.viewport.setOcclusalPitchView?.(this.isUpper, tiltXDeg, true);
+      this.applyLivePitchSurveyPreview();
+      this.syncPitchBarDOM();
+      return;
     }
+
+    this.syncPitchBarDOM();
     this.clearStageResultsSafely();
     this.archStageCache.clear();
+    this.protocolResultCache.clear();
     this.clearBuiltLayerKeys();
-    this.recomputeCurrentBlockoutAsync();
-    this.scheduleBackgroundPrewarm();
+    this.setStageComputingIndicator(true);
+    this.recomputeCurrentBlockoutAsync({ schedulePrewarmOnFinish: true });
     if (!opts?.skipUndo) {
       this.schedulePersistProtocol();
     }
@@ -5059,8 +6005,12 @@ export class BlockoutStudio {
             </div>
 
             <div style="margin: 8px 0 10px 0;">
-              <button type="button" class="bo-btn-action bo-btn-auto-axis" style="width:100%; font-size:11px; padding:6px 8px;">⚡ Auto-Optimize Pull-Off Axis</button>
-              <div class="bo-axis-status" style="font-size:10px; color:#94a3b8; margin-top:4px;">Tilt (${this.protocol.insertionAxis.tiltX.toFixed(1)}°, ${this.protocol.insertionAxis.tiltY.toFixed(1)}°)</div>
+              <div style="display:flex; gap:6px; margin-bottom:6px;">
+                <button type="button" class="bo-btn-action bo-btn-lock-axis" style="flex:1; font-size:11px; padding:6px 8px;">${this.protocol.insertionAxis.locked ? "🔓 Adjust Pull-Off Pitch" : "📐 Set Occlusal Pitch"}</button>
+                <button type="button" class="bo-btn-action bo-btn-reset-axis" title="Reset pull-off pitch to 0°" style="font-size:11px; padding:6px 8px;">0°</button>
+              </div>
+              <button type="button" class="bo-btn-action bo-btn-auto-axis" style="width:100%; font-size:11px; padding:6px 8px;">⚡ Auto-Suggest Pitch (0° Roll)</button>
+              <div class="bo-axis-status" style="font-size:10px; color:#94a3b8; margin-top:4px;">${this.protocol.insertionAxis.locked ? "Locked " : ""}Tilt (${this.protocol.insertionAxis.tiltX.toFixed(1)}°, ${this.protocol.insertionAxis.tiltY.toFixed(1)}°)</div>
             </div>
 
             <!-- Interactive FDI Tooth Chart -->
@@ -5150,8 +6100,31 @@ export class BlockoutStudio {
           </div>
 
           <div class="bo-section">
+            <h4 class="bo-section-title">Thermoforming &amp; Print Readiness</h4>
+            <div class="bo-readiness-card">
+              <div class="bo-readiness-row">
+                <span class="bo-readiness-label">Wax &amp; Mesh Integrity</span>
+                <div class="bo-verify-export-status">Verify-Before-Export ready</div>
+                <div class="bo-scan-note" style="display:none;"></div>
+              </div>
+              <div class="bo-readiness-divider"></div>
+              <div class="bo-readiness-row">
+                <div class="bo-pulloff-head">
+                  <span class="bo-readiness-label">Thermoforming Pull-Off Check</span>
+                  <button type="button" class="bo-btn-recheck-pulloff" title="Re-run vertical pull-off trap simulation along locked axis">Re-Check</button>
+                </div>
+                <div class="bo-pulloff-status">Ready to inspect along locked pull-off axis</div>
+                <label class="bo-checkbox-label" style="margin-top:4px;">
+                  <input type="checkbox" class="bo-chk-lock-spots" checked>
+                  <span>Highlight Lock Spots on 3D Model</span>
+                </label>
+                <div class="bo-pulloff-traps-list" style="display:none;"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bo-section">
             <h4 class="bo-section-title">Export Slicing Files</h4>
-            <div class="bo-verify-export-status" style="font-size:10px; color:#94a3b8; margin-bottom:6px;">Verify-Before-Export ready</div>
             <div class="bo-export-btns">
               <button type="button" class="bo-btn-export bo-btn-export-stage">Download Current Stage STL</button>
               <button type="button" class="bo-btn-export bo-btn-export-all">Export All Stages (.ZIP STLs)</button>
@@ -5176,7 +6149,7 @@ export class BlockoutStudio {
     `;
 
     // 2. CAD Studio Floating Center Dock (Compact & purpose-built)
-    const totalStages = this.manifest.treatmentStages.length || 1;
+    const totalStages = this.getActiveArchStageCount();
     const dock = document.createElement("div");
     dock.className = "bo-bottom-dock";
     this.dockEl = dock;
@@ -5230,12 +6203,74 @@ export class BlockoutStudio {
     });
     this.expandPillEl = expandPill;
 
+    // 4. Floating Step 1 Occlusal Pitch Setup Bar (Luxury Clinical Glassmorphic Studio UI)
+    this.pitchBarEl?.remove();
+    const pitchBar = document.createElement("div");
+    pitchBar.className = "bo-pitch-bar bo-pitch-bar--hidden";
+    const pitchTotalStages = this.getActiveArchStageCount();
+    const initTx = this.protocol.insertionAxis.tiltX;
+    pitchBar.innerHTML = `
+      <div class="bo-pitch-bar__top">
+        <div class="bo-pitch-bar__head-left">
+          <span class="bo-pitch-arch-tag">${this.isUpper ? "Upper Arch" : "Lower Arch"}</span>
+          <span class="bo-pitch-title">Pull-Off Axis Setup</span>
+          <span class="bo-pitch-lock-badge">Yaw &amp; Roll Locked · 0°</span>
+        </div>
+        <div class="bo-pitch-bar__head-right">
+          <span class="bo-pitch-caution" style="display:none;">Steep (&gt;20°)</span>
+          <span class="bo-pitch-val">${initTx > 0 ? "+" : ""}${initTx.toFixed(1)}°</span>
+        </div>
+      </div>
+      <div class="bo-pitch-bar__hint">Drag vertically on model or scrub pitch to balance anterior/posterior red undercut zones</div>
+      <div class="bo-pitch-bar__controls">
+        <button type="button" class="bo-pitch-step-btn bo-pitch-dec" title="Pitch -1°">-1°</button>
+        <input type="range" class="bo-pitch-slider" min="-30" max="30" step="0.5" value="${initTx}" aria-label="Occlusal A-P Pitch Angle" style="--attr-min:-30;--attr-max:30;--control-value:${initTx};">
+        <button type="button" class="bo-pitch-step-btn bo-pitch-inc" title="Pitch +1°">+1°</button>
+        <button type="button" class="bo-pitch-step-btn bo-pitch-zero" title="Reset pitch to 0°">0°</button>
+      </div>
+      <div class="bo-pitch-bar__actions">
+        <div class="bo-pitch-peek" style="display:${pitchTotalStages > 1 ? "inline-flex" : "none"};">
+          <button type="button" class="bo-pitch-peek-btn bo-pitch-peek-first bo-pitch-peek-btn--active" title="Preview undercut survey on Stage 1">Stage 1</button>
+          <button type="button" class="bo-pitch-peek-btn bo-pitch-peek-last" title="Preview undercut survey on Final Stage">Stage ${pitchTotalStages}</button>
+        </div>
+        <div class="bo-pitch-bar__cta-group">
+          <button type="button" class="bo-pitch-btn bo-pitch-auto" title="Suggest optimal pure A-P pitch (0° lateral roll)">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+            <span>Auto-Suggest</span>
+          </button>
+          <button type="button" class="bo-pitch-btn bo-pitch-lock">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            <span>Lock Pull-Off Axis</span>
+          </button>
+        </div>
+      </div>
+    `;
+    pitchBar.querySelector<HTMLInputElement>(".bo-pitch-slider")?.addEventListener("input", (e) => {
+      const v = parseFloat((e.target as HTMLInputElement).value);
+      if (Number.isFinite(v)) this.setPitchDeg(v, true);
+    });
+    pitchBar.querySelector(".bo-pitch-dec")?.addEventListener("click", () => this.adjustPitchDeg(-1));
+    pitchBar.querySelector(".bo-pitch-inc")?.addEventListener("click", () => this.adjustPitchDeg(1));
+    pitchBar.querySelector(".bo-pitch-zero")?.addEventListener("click", () => this.setPitchDeg(0, true));
+    pitchBar.querySelector(".bo-pitch-peek-first")?.addEventListener("click", () => {
+      this.setStageIndex(0);
+    });
+    pitchBar.querySelector(".bo-pitch-peek-last")?.addEventListener("click", () => {
+      const lastIdx = Math.max(0, this.getActiveArchStageCount() - 1);
+      this.setStageIndex(lastIdx);
+    });
+    pitchBar.querySelector(".bo-pitch-auto")?.addEventListener("click", () => void this.runAutoOptimizeAxis());
+    pitchBar.querySelector(".bo-pitch-lock")?.addEventListener("click", () => this.lockPullOffAxis());
+    this.pitchBarEl = pitchBar;
+
     this.container.appendChild(panel);
     this.container.appendChild(dock);
     this.container.appendChild(expandPill);
+    this.container.appendChild(pitchBar);
     this.bindPanelEvents();
     this.bindDockEvents();
     this.renderToothChart();
+    this.syncPitchBarDOM();
   }
 
   private renderToothChart(): void {
@@ -5464,14 +6499,30 @@ export class BlockoutStudio {
 
     const rngProx =
       this.panelEl.querySelector<HTMLInputElement>(".bo-range-prox");
-    rngProx?.addEventListener("pointerdown", () => this.pushProtocolUndoSnapshot());
+    rngProx?.addEventListener("pointerdown", () => {
+      this.pushProtocolUndoSnapshot();
+      // Pause background stage prewarming while interactively dragging so the worker stays 100% responsive
+      this.cancelBackgroundPrewarm();
+    });
     rngProx?.addEventListener("input", () => {
       const val = parseFloat(rngProx.value);
       this.protocol.interproximal.thicknessMm = val;
       const lbl = this.panelEl?.querySelector(".bo-val-prox");
       if (lbl) lbl.textContent = `${val.toFixed(2)} mm`;
-      this.applyLiveProxThicknessPreview(val);
-      this.scheduleRecomputeDebounced(260, true);
+      this.cancelBackgroundPrewarm();
+      // Instant <1ms apply if this exact thickness tick is already in protocolResultCache,
+      // otherwise fast 45ms latest-wins real rolling-ball compute on the cached voxel field
+      // (zero fake normal-puff bloat, zero jump/shrink on release!).
+      const deltas = this.stageSculptDeltas.get(this.currentStageIndex);
+      if ((!deltas || deltas.size === 0) && this.protocolResultCache.has(this.buildProtocolCacheKey(this.currentStageIndex))) {
+        if (this.sliderDebounceId !== null) {
+          clearTimeout(this.sliderDebounceId);
+          this.sliderDebounceId = null;
+        }
+        this.recomputeCurrentBlockoutAsync({ skipPersist: true });
+      } else {
+        this.scheduleRecomputeDebounced(45, true, true);
+      }
     });
     rngProx?.addEventListener("change", () => {
       if (this.sliderDebounceId !== null) {
@@ -5479,8 +6530,9 @@ export class BlockoutStudio {
         this.sliderDebounceId = null;
       }
       this.clearStageResultsSafely(this.currentStageIndex);
-      this.recomputeCurrentBlockoutAsync();
-      this.scheduleBackgroundPrewarm();
+      this.recomputeCurrentBlockoutAsync({ skipPersist: false });
+      // Defer background prewarm by 2.4s so quick slider re-adjustments never stall behind prewarm workers
+      this.scheduleBackgroundPrewarm(2400);
     });
 
     const chkBridgeSpaces = this.panelEl.querySelector<HTMLInputElement>(
@@ -5552,7 +6604,31 @@ export class BlockoutStudio {
       this.scheduleBackgroundPrewarm();
     });
 
-    // Component 4: Sculpt Tools
+    // Component 4: Pull-Off Axis & Sculpt Tools
+    this.panelEl
+      .querySelector(".bo-btn-lock-axis")
+      ?.addEventListener("click", () => {
+        if (this.isPitchSetupActive) {
+          this.lockPullOffAxis();
+        } else {
+          this.enterPitchSetupMode();
+        }
+      });
+    this.panelEl
+      .querySelector(".bo-btn-reset-axis")
+      ?.addEventListener("click", () => {
+        this.setPitchDeg(0, true);
+        if (!this.isPitchSetupActive) {
+          this.cancelBackgroundPrewarm();
+          this.clearStageResultsSafely();
+          this.archStageCache.delete(this.isUpper ? "upper" : "lower");
+          this.protocolResultCache.clear();
+          this.clearBuiltLayerKeys();
+          this.setStageComputingIndicator(true);
+          this.recomputeCurrentBlockoutAsync({ schedulePrewarmOnFinish: true });
+          this.schedulePersistProtocol();
+        }
+      });
     this.panelEl
       .querySelector(".bo-btn-auto-axis")
       ?.addEventListener("click", () => void this.runAutoOptimizeAxis());
@@ -5741,6 +6817,21 @@ export class BlockoutStudio {
         });
       });
 
+    // Thermoforming Pull-Off Check controls
+    this.panelEl
+      .querySelector(".bo-btn-recheck-pulloff")
+      ?.addEventListener("click", () => this.refreshPreExportStatus());
+    this.panelEl
+      .querySelector<HTMLInputElement>(".bo-chk-lock-spots")
+      ?.addEventListener("change", (e) => {
+        this.showLockTrapPins = (e.target as HTMLInputElement).checked;
+        if (this.lastPullOffReport) {
+          this.renderLockTrapPins3D(this.lastPullOffReport);
+        } else {
+          this.clearLockTrapPins3D();
+        }
+      });
+
     // Export Buttons
     this.panelEl
       .querySelector(".bo-btn-export-stage")
@@ -5764,6 +6855,13 @@ export class BlockoutStudio {
       : `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
   }
 
+  private clearPlayWaitFallback(): void {
+    if (this.playWaitFallbackTimerId !== null) {
+      clearTimeout(this.playWaitFallbackTimerId);
+      this.playWaitFallbackTimerId = null;
+    }
+  }
+
   private scheduleNextPlayTick(): void {
     if (!this.isPlaying) return;
     if (this.playTimeoutId !== null) {
@@ -5773,7 +6871,7 @@ export class BlockoutStudio {
     this.playTimeoutId = setTimeout(() => {
       this.playTimeoutId = null;
       if (!this.isPlaying) return;
-      const total = this.manifest.treatmentStages.length || 1;
+      const total = this.getActiveArchStageCount();
       if (this.currentStageIndex < total - 1) {
         const nextIdx = this.currentStageIndex + 1;
         const hasWaxReady = this.stageResults.has(nextIdx);
@@ -5785,11 +6883,24 @@ export class BlockoutStudio {
           this.setStageIndex(nextIdx);
           this.scheduleNextPlayTick();
         } else {
-          // Hold current stage (teeth + wax stay locked in sync) until nextIdx wax lands, then swap atomically
+          // Hold current stage (teeth + wax stay locked in sync) until nextIdx wax lands, then swap atomically.
+          // Restart prewarm immediately if prewarm is idle, working on the opposite arch, or didn't queue nextIdx!
           this.playWaitingForStageIdx = nextIdx;
-          if (this.prewarmWorkers.length === 0 && this.prewarmTimerId === null) {
+          if (
+            (this.prewarmWorkers.length === 0 && this.prewarmTimerId === null) ||
+            this.prewarmPhase !== "current-arch" ||
+            !this.prewarmQueuedStages.has(nextIdx)
+          ) {
             this.scheduleBackgroundPrewarm(0);
           }
+          // Safety deadline: never deadlock Play if a background worker drops a stage
+          this.clearPlayWaitFallback();
+          this.playWaitFallbackTimerId = setTimeout(() => {
+            this.playWaitFallbackTimerId = null;
+            if (this.isPlaying && this.playWaitingForStageIdx === nextIdx && this.isMounted) {
+              this.setStageIndex(nextIdx);
+            }
+          }, 4500);
         }
       } else {
         this.stopPlayback();
@@ -5800,17 +6911,18 @@ export class BlockoutStudio {
   public togglePlayback(play?: boolean): boolean {
     const nextState = typeof play === "boolean" ? play : !this.isPlaying;
     if (nextState) {
-      const totalStages = this.manifest.treatmentStages.length || 1;
+      const totalStages = this.getActiveArchStageCount();
       if (this.currentStageIndex >= totalStages - 1) {
         this.setStageIndex(0);
       }
       this.isPlaying = true;
       this.playWaitingForStageIdx = null;
+      this.clearPlayWaitFallback();
       if (this.playIntervalId !== null) {
         clearInterval(this.playIntervalId);
         this.playIntervalId = null;
       }
-      if (this.prewarmWorkers.length === 0) {
+      if (this.prewarmWorkers.length === 0 || this.prewarmPhase !== "current-arch") {
         this.scheduleBackgroundPrewarm(0);
       }
       this.scheduleNextPlayTick();
@@ -5825,6 +6937,7 @@ export class BlockoutStudio {
     const wasPlaying = this.isPlaying;
     this.isPlaying = false;
     this.playWaitingForStageIdx = null;
+    this.clearPlayWaitFallback();
     if (this.playIntervalId !== null) {
       clearInterval(this.playIntervalId);
       this.playIntervalId = null;
@@ -5877,7 +6990,7 @@ export class BlockoutStudio {
 
     nextBtn?.addEventListener("click", () => {
       if (this.isPlaying) this.stopPlayback();
-      const total = this.manifest.treatmentStages.length;
+      const total = this.getActiveArchStageCount();
       if (this.currentStageIndex < total - 1) {
         this.setStageIndex(this.currentStageIndex + 1);
       }
@@ -6010,7 +7123,8 @@ export class BlockoutStudio {
         const tx = saved?.tiltX ?? this.protocol.insertionAxis.tiltX;
         const ty = saved?.tiltY ?? this.protocol.insertionAxis.tiltY;
         const pct = saved && saved.reductionPercent > 0 ? ` • -${saved.reductionPercent.toFixed(1)}% undercut` : "";
-        statusEl.textContent = `Tilt (${tx.toFixed(1)}°, ${ty.toFixed(1)}°)${pct}`;
+        const prefix = (saved?.locked || this.protocol.insertionAxis.locked) ? "Locked " : "";
+        statusEl.textContent = `${prefix}Tilt (${tx.toFixed(1)}°, ${ty.toFixed(1)}°)${pct}`;
       }
     }
 
@@ -6129,7 +7243,7 @@ export class BlockoutStudio {
   }
 
   private updateUI(): void {
-    const totalStages = this.manifest.treatmentStages.length || 1;
+    const totalStages = this.getActiveArchStageCount();
 
     // Update all stage tags across panel and bottom dock
     const stageTags = this.container?.querySelectorAll(".bo-stage-tag");
@@ -6143,10 +7257,10 @@ export class BlockoutStudio {
       }
     });
 
-    // Update dock stepper indicator, slider and button disabled states
+    // Update dock stepper indicator, slider max/value and button disabled states
     if (this.dockEl) {
       const stageBadgeEl = this.dockEl.querySelector(".bo-dock-stage-badge");
-      if (stageBadgeEl) {
+      if (stageBadgeEl && !this.isStageComputing) {
         if (this.currentStageIndex === 0) {
           stageBadgeEl.className =
             "bo-dock-stage-badge bo-dock-stage-badge--ref";
@@ -6166,6 +7280,7 @@ export class BlockoutStudio {
       const slider =
         this.dockEl.querySelector<HTMLInputElement>(".bo-dock-slider");
       if (slider) {
+        slider.max = String(Math.max(0, totalStages - 1));
         slider.value = String(this.currentStageIndex);
       }
     }

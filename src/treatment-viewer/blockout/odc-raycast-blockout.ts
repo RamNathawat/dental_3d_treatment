@@ -13,7 +13,8 @@ import { BufferAttribute, BufferGeometry, Vector3 } from "three";
 import { intersectRayGeometryBvh } from "../../viewer/mesh-bvh";
 import { identifyToothAtPoint } from "../tooth-data";
 import { isGumVertexColor } from "./undercut-analyzer";
-import type { DetectedContact } from "./mesh-contact-detector";
+import { detectMeshContacts, type DetectedContact } from "./mesh-contact-detector";
+import { buildRollingBallInterproximalWedge } from "./rolling-ball-interproximal";
 
 export const SEG_GUM = 0;
 export const SEG_ENAMEL = 1;
@@ -119,9 +120,24 @@ export function segmentDentalArch(
   geometry: BufferGeometry,
   preTaggedAttachmentMask?: Uint8Array,
   preTaggedToothIds?: Int32Array,
+  isUpperHint?: boolean,
+  preDetectedContacts?: readonly DetectedContact[],
 ): ArchSegmentation {
   const pos = geometry.getAttribute("position");
-  const col = geometry.getAttribute("color");
+  const rawBaseColors = geometry.userData?.baseColors;
+  const col =
+    rawBaseColors && typeof rawBaseColors.getX === "function" && pos && rawBaseColors.count === pos.count
+      ? rawBaseColors
+      : geometry.getAttribute("color");
+  const colArr = col?.array;
+  const colScale =
+    !col || col.normalized
+      ? 1
+      : colArr instanceof Uint8Array || colArr instanceof Uint8ClampedArray
+        ? 1 / 255
+        : colArr instanceof Uint16Array
+          ? 1 / 65535
+          : 1;
   const index = geometry.getIndex();
   const triCount = pos ? (index ? Math.floor(index.count / 3) : Math.floor(pos.count / 3)) : 0;
 
@@ -143,6 +159,8 @@ export function segmentDentalArch(
   let gumTriCount = 0;
   let enamelTriCount = 0;
   let attachmentTriCount = 0;
+  let gumYSum = 0;
+  let enamelYSum = 0;
 
   for (let t = 0; t < triCount; t++) {
     if (preTaggedAttachmentMask && preTaggedAttachmentMask[t] === 1) {
@@ -153,24 +171,28 @@ export function segmentDentalArch(
     const i0 = index ? index.getX(t * 3) : t * 3;
     const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
     const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+    const cy = (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3;
 
     if (col) {
-      const r = (col.getX(i0) + col.getX(i1) + col.getX(i2)) / 3;
-      const g = (col.getY(i0) + col.getY(i1) + col.getY(i2)) / 3;
-      const b = (col.getZ(i0) + col.getZ(i1) + col.getZ(i2)) / 3;
+      const r = ((col.getX(i0) + col.getX(i1) + col.getX(i2)) / 3) * colScale;
+      const g = ((col.getY(i0) + col.getY(i1) + col.getY(i2)) / 3) * colScale;
+      const b = ((col.getZ(i0) + col.getZ(i1) + col.getZ(i2)) / 3) * colScale;
       if (isAttachmentVertexColor(r, g, b)) {
         triClass[t] = SEG_ATTACHMENT;
         attachmentTriCount++;
       } else if (isGumVertexColor(r, g, b)) {
         triClass[t] = SEG_GUM;
         gumTriCount++;
+        gumYSum += cy;
       } else {
         triClass[t] = SEG_ENAMEL;
         enamelTriCount++;
+        enamelYSum += cy;
       }
     } else {
       triClass[t] = SEG_ENAMEL;
       enamelTriCount++;
+      enamelYSum += cy;
     }
   }
 
@@ -261,124 +283,187 @@ export function segmentDentalArch(
     }
   }
 
-  // Valley-split any merged multi-tooth clusters (e.g. unsegmented combined OBJs like Atul L where
-  // neighboring crowns touch at contacts and share vertices)
+  // Split any fused multi-tooth clusters (e.g. unsegmented single-mesh clinical scans like
+  // Jewel U/L or Atul L where adjacent crowns share vertices) strictly along the true arc-length
+  // dual-side buccal+lingual V-notch interproximal planes from detectMeshContacts().
+  // Never slice molars through their central occlusal grooves with distorted polar rays!
   geometry.computeBoundingBox();
   const box = geometry.boundingBox;
   if (box && enamelTriCount > 200) {
-    const midX = (box.min.x + box.max.x) * 0.5;
-    const focalZ = box.min.z + (box.max.z - box.min.z) * 0.22;
-    const signY =
-      Math.abs(box.max.y) >= Math.abs(box.min.y) && box.min.y < -5 && box.max.y < 12 ? -1 : 1;
+    const inferredIsUpper =
+      isUpperHint !== undefined
+        ? isUpperHint
+        : gumTriCount > 20 && enamelTriCount > 20
+          ? gumYSum / gumTriCount > enamelYSum / enamelTriCount
+          : Math.abs(box.max.y) >= Math.abs(box.min.y) && box.min.y < -5 && box.max.y < 12;
+
+    // Detect whether the scan is ALREADY cleanly segmented into individual tooth shells (10+ separate
+    // connected components, e.g. Aibel/Niya/Krishnendu/Muhsina/Devika): never let approximate 2D
+    // contact heuristics slice a single wide central incisor (#21) or lower 1st molar (#36) in half,
+    // while STILL splitting genuinely fused elongated 2-tooth clusters (crowded incisors/premolars
+    // welded by mergeVertices on Krishnendu/Devika/Niya L Stage 1)!
+    const alreadyIndividuallySegmented = compTriLists.length >= 10;
+
+    let meshContacts: readonly DetectedContact[] | null = null;
 
     for (let cid = 0; cid < compTriLists.length; cid++) {
       const tris = compTriLists[cid]!;
-      // Normal single molar is <=11% of enamel tris and <=11.5mm diag; only split fused multi-tooth clusters
-      if (tris.length <= Math.max(600, enamelTriCount * 0.115)) continue;
+      if (alreadyIndividuallySegmented) {
+        // Never gate fused lower-incisor/premolar pairs (10-15k tris) behind medianCompTris*1.45
+        // (wide molars inflate medianCompTris on lower arches); rely on geometric span and
+        // anatomical aspect ratio below so fused pairs split cleanly while single teeth stay intact.
+        if (tris.length < 1200) continue;
+      } else {
+        if (tris.length <= Math.max(350, enamelTriCount * 0.065)) continue;
+      }
 
-      const tTheta = new Float32Array(tris.length);
-      const tR = new Float32Array(tris.length);
-      const tH = new Float32Array(tris.length);
-      let minTh = Infinity;
-      let maxTh = -Infinity;
-      let maxCompH = -Infinity;
       let cMinX = Infinity, cMaxX = -Infinity, cMinZ = Infinity, cMaxZ = -Infinity;
-
+      const tCx = new Float32Array(tris.length);
+      const tCz = new Float32Array(tris.length);
       for (let i = 0; i < tris.length; i++) {
         const t = tris[i]!;
         const i0 = index ? index.getX(t * 3) : t * 3;
         const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
         const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
         const cx = (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3;
-        const cy = (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3;
         const cz = (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3;
-        const th = Math.atan2(cx - midX, cz - focalZ);
-        const r = Math.hypot(cx - midX, cz - focalZ);
-        const h = signY * cy;
-        tTheta[i] = th;
-        tR[i] = r;
-        tH[i] = h;
+        tCx[i] = cx;
+        tCz[i] = cz;
         if (cx < cMinX) cMinX = cx;
         if (cx > cMaxX) cMaxX = cx;
         if (cz < cMinZ) cMinZ = cz;
         if (cz > cMaxZ) cMaxZ = cz;
-        if (th < minTh) minTh = th;
-        if (th > maxTh) maxTh = th;
-        if (h > maxCompH) maxCompH = h;
       }
 
       const compDiagXZ = Math.hypot(cMaxX - cMinX, cMaxZ - cMinZ);
-      const thSpan = maxTh - minTh;
-      if (thSpan < 0.20 || compDiagXZ < 12.0) continue;
+      if (compDiagXZ < (alreadyIndividuallySegmented ? 10.2 : 10.0)) continue;
 
-      const binStep = 0.022;
-      const nBins = Math.max(12, Math.ceil(thSpan / binStep) + 1);
-      const binRMin = new Float32Array(nBins).fill(Infinity);
-      const binRMax = new Float32Array(nBins).fill(-Infinity);
-      const binCrestH = new Float32Array(nBins).fill(-Infinity);
+      if (!meshContacts) {
+        meshContacts =
+          preDetectedContacts && preDetectedContacts.length >= 2
+            ? preDetectedContacts
+            : detectMeshContacts(geometry, inferredIsUpper);
+      }
 
-      for (let i = 0; i < tris.length; i++) {
-        const b = Math.min(nBins - 1, Math.max(0, Math.floor((tTheta[i]! - minTh) / binStep)));
-        const h = tH[i]!;
-        if (h > binCrestH[b]!) binCrestH[b] = h;
-        // Measure radial thickness primarily on the upper crown half where interproximal notches pinch sharply
-        if (h > maxCompH - 4.2) {
-          const r = tR[i]!;
-          if (r < binRMin[b]!) binRMin[b] = r;
-          if (r > binRMax[b]!) binRMax[b] = r;
+      // Filter ordered interproximal contact planes that genuinely divide two real crowns
+      const clusterPlanes: Array<{ px: number; pz: number; tx: number; tz: number }> = [];
+      for (let ci = 0; ci < meshContacts.length; ci++) {
+        const mc = meshContacts[ci]!;
+        const pxC = mc.position[0];
+        const pzC = mc.position[2];
+        if (pxC < cMinX - 4.5 || pxC > cMaxX + 4.5 || pzC < cMinZ - 4.5 || pzC > cMaxZ + 4.5) {
+          continue;
+        }
+        let tx = mc.normal[0];
+        let tz = mc.normal[2];
+        const tLen = Math.hypot(tx, tz);
+        if (tLen < 1e-4) continue;
+        tx /= tLen;
+        tz /= tLen;
+        let hasNeg = 0;
+        let hasPos = 0;
+        let negX = 0, negZ = 0, posX = 0, posZ = 0;
+        let minT = Infinity, maxT = -Infinity, minP = Infinity, maxP = -Infinity;
+        const strideCheck = Math.max(1, Math.floor(tris.length / 800));
+        for (let i = 0; i < tris.length; i += strideCheck) {
+          const dx = tCx[i]! - pxC;
+          const dz = tCz[i]! - pzC;
+          const proj = dx * tx + dz * tz;
+          const perp = -dx * tz + dz * tx;
+          if (proj < minT) minT = proj;
+          if (proj > maxT) maxT = proj;
+          if (perp < minP) minP = perp;
+          if (perp > maxP) maxP = perp;
+          if (dx * dx + dz * dz > 6.5 * 6.5) continue;
+          if (proj < -0.55) {
+            hasNeg++;
+            negX += tCx[i]!;
+            negZ += tCz[i]!;
+          } else if (proj > 0.55) {
+            hasPos++;
+            posX += tCx[i]!;
+            posZ += tCz[i]!;
+          }
+        }
+        const minSideSamples = alreadyIndividuallySegmented
+          ? Math.max(20, Math.floor((hasNeg + hasPos) * 0.14))
+          : 8;
+        if (hasNeg >= minSideSamples && hasPos >= minSideSamples) {
+          const sepMm = Math.hypot(negX / hasNeg - posX / hasPos, negZ / hasNeg - posZ / hasPos);
+          // Anatomical aspect-ratio check on already-segmented arches:
+          // A single wide molar (#36/#26, ratio ~0.96-1.10) or central incisor (#11/#21, span ~8.4-8.9,
+          // ratio <= 1.32) stays whole; two fused adjacent teeth (even narrow 5mm lower incisors!)
+          // are elongated >= 1.38:1 along the contact tangent with spanAlongTan >= 9.6 mm!
+          const spanAlongTan = maxT - minT;
+          const spanPerp = Math.max(3.5, maxP - minP);
+          const isElongatedMultiTooth =
+            !alreadyIndividuallySegmented ||
+            (spanAlongTan >= 9.6 && spanAlongTan / spanPerp >= 1.38);
+          if (sepMm >= 3.6 && isElongatedMultiTooth) {
+            clusterPlanes.push({ px: pxC, pz: pzC, tx, tz });
+          }
         }
       }
 
-      const sig = new Float32Array(nBins);
-      for (let b = 0; b < nBins; b++) {
-        const width = binRMax[b]! > binRMin[b]! ? binRMax[b]! - binRMin[b]! : 0;
-        const hRel = Number.isFinite(binCrestH[b]!) ? Math.max(0, binCrestH[b]! - (maxCompH - 6.0)) : 0;
-        sig[b] = width * 0.72 + hRel * 0.85;
-      }
-      // Smooth slightly to kill triangle noise while preserving real interdental pinches
-      for (let pass = 0; pass < 2; pass++) {
-        const tmp = Float32Array.from(sig);
-        for (let b = 1; b < nBins - 1; b++) {
-          sig[b] = 0.25 * tmp[b - 1]! + 0.5 * tmp[b]! + 0.25 * tmp[b + 1]!;
-        }
-      }
+      if (clusterPlanes.length > 0) {
+        const bucketCount = clusterPlanes.length + 1;
+        const bucketTriCounts = new Int32Array(bucketCount);
+        const triBucket = new Int32Array(tris.length);
 
-      const valleys: number[] = [];
-      const minBinSep = Math.max(3, Math.round(0.11 / binStep)); // ~3.8mm minimum tooth width (incisors)
-      for (let b = 2; b < nBins - 2; b++) {
-        const v = sig[b]!;
-        if (v <= sig[b - 1]! && v <= sig[b + 1]! && v > 0.2) {
-          let leftPeak = v;
-          for (let k = Math.max(0, b - minBinSep); k < b; k++) {
-            if (sig[k]! > leftPeak) leftPeak = sig[k]!;
-          }
-          let rightPeak = v;
-          for (let k = b + 1; k <= Math.min(nBins - 1, b + minBinSep); k++) {
-            if (sig[k]! > rightPeak) rightPeak = sig[k]!;
-          }
-          const prominence = Math.min(leftPeak, rightPeak) - v;
-          if (prominence > 0.40) {
-            const thValley = minTh + b * binStep;
-            if (valleys.length === 0 || thValley - valleys[valleys.length - 1]! >= 0.12) {
-              valleys.push(thValley);
-            } else if (v < sig[Math.round((valleys[valleys.length - 1]! - minTh) / binStep)]!) {
-              valleys[valleys.length - 1] = thValley;
+        for (let i = 0; i < tris.length; i++) {
+          const cx = tCx[i]!;
+          const cz = tCz[i]!;
+          let bestJ = 0;
+          let bestD2 = Infinity;
+          for (let j = 0; j < clusterPlanes.length; j++) {
+            const pl = clusterPlanes[j]!;
+            const dx = cx - pl.px;
+            const dz = cz - pl.pz;
+            const d2 = dx * dx + dz * dz;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              bestJ = j;
             }
           }
+          const pl = clusterPlanes[bestJ]!;
+          const side = (cx - pl.px) * pl.tx + (cz - pl.pz) * pl.tz;
+          const bIdx = side < 0 ? bestJ : bestJ + 1;
+          triBucket[i] = bIdx;
+          bucketTriCounts[bIdx] = bucketTriCounts[bIdx]! + 1;
         }
-      }
 
-      if (valleys.length > 0) {
-        const newIds = new Int32Array(valleys.length + 1);
-        newIds[0] = cid;
-        for (let vi = 1; vi <= valleys.length; vi++) {
-          newIds[vi] = toothCount++;
+        const minBucketTris = alreadyIndividuallySegmented
+          ? Math.max(400, Math.floor(tris.length * (0.45 / bucketCount)))
+          : 120;
+        const bucketToToothId = new Int32Array(bucketCount).fill(-1);
+        let assignedFirst = false;
+        for (let b = 0; b < bucketCount; b++) {
+          if (bucketTriCounts[b]! < minBucketTris) continue;
+          if (!assignedFirst) {
+            bucketToToothId[b] = cid;
+            assignedFirst = true;
+          } else {
+            bucketToToothId[b] = toothCount++;
+          }
         }
+        // Merge any tiny fringe bucket (<40 tris) into its nearest valid neighbor bucket
+        for (let b = 0; b < bucketCount; b++) {
+          if (bucketToToothId[b]! >= 0) continue;
+          for (let d = 1; d < bucketCount; d++) {
+            if (b - d >= 0 && bucketToToothId[b - d]! >= 0) {
+              bucketToToothId[b] = bucketToToothId[b - d]!;
+              break;
+            }
+            if (b + d < bucketCount && bucketToToothId[b + d]! >= 0) {
+              bucketToToothId[b] = bucketToToothId[b + d]!;
+              break;
+            }
+          }
+          if (bucketToToothId[b]! < 0) bucketToToothId[b] = cid;
+        }
+
         for (let i = 0; i < tris.length; i++) {
-          const th = tTheta[i]!;
-          let segIdx = 0;
-          while (segIdx < valleys.length && th > valleys[segIdx]!) segIdx++;
-          triToothId[tris[i]!] = newIds[segIdx]!;
+          triToothId[tris[i]!] = bucketToToothId[triBucket[i]!]!;
         }
       }
     }
@@ -412,6 +497,7 @@ export function optimizePullOffAxis(
   geometry: BufferGeometry,
   segmentation: ArchSegmentation,
   isUpper: boolean,
+  options: { readonly lockLateralRoll?: boolean } = {},
 ): AxisOptimizationResult {
   const pos = geometry.getAttribute("position");
   const index = geometry.getIndex();
@@ -462,7 +548,7 @@ export function optimizePullOffAxis(
     nxArr.push(nx / area2);
     nyArr.push(ny / area2);
     nzArr.push(nz / area2);
-    wArr.push(area2 * (isAnterior ? 1.5 : 1.0));
+    wArr.push(area2 * (isAnterior ? 1.2 : 1.0));
   }
 
   const totalW = wArr.reduce((s, w) => s + w, 0) || 1;
@@ -471,9 +557,10 @@ export function optimizePullOffAxis(
     let ucW = 0;
     for (let i = 0; i < nxArr.length; i++) {
       const dot = nxArr[i]! * dx + nyArr[i]! * dy + nzArr[i]! * dz;
-      // odc_public rule: faces angled away from pullDir (dot < -0.02) are undercuts
-      if (dot < -0.02) {
-        ucW += wArr[i]! * Math.min(1.0, -dot * 1.8);
+      // Only score faces clearly beyond clinical 5 deg draft threshold (aligned with analyzeUndercuts)
+      if (dot < -0.09) {
+        const excess = -dot - 0.09;
+        ucW += wArr[i]! * Math.min(1.0, excess * 2.2);
       }
     }
     return ucW / totalW;
@@ -484,11 +571,16 @@ export function optimizePullOffAxis(
   let bestTiltX = 0;
   let bestTiltY = 0;
 
-  // Coarse sweep
-  for (let tx = -16; tx <= 16; tx += 4) {
-    for (let ty = -12; ty <= 12; ty += 4) {
+  const lockRoll = options.lockLateralRoll === true;
+  const maxTiltX = lockRoll ? 16 : 16;
+  const stepCoarseX = lockRoll ? 2 : 4;
+  const maxTiltY = lockRoll ? 0 : 12;
+
+  // Coarse sweep (pure A-P pitch when lockLateralRoll is enabled)
+  for (let tx = -maxTiltX; tx <= maxTiltX; tx += stepCoarseX) {
+    for (let ty = -maxTiltY; ty <= maxTiltY; ty += 4) {
       const cand = buildRotatedPullDir(isUpper, tx, ty);
-      const s = scoreAxis(cand) + (Math.abs(tx) + Math.abs(ty)) * 0.0008;
+      const s = scoreAxis(cand) + (Math.abs(tx) + Math.abs(ty)) * 0.0014;
       if (s < bestScore) {
         bestScore = s;
         bestTiltX = tx;
@@ -497,13 +589,16 @@ export function optimizePullOffAxis(
     }
   }
 
-  // Fine refinement (+/-3 deg around best coarse angle)
+  // Fine refinement (+/-2 deg around best coarse angle)
   const cX = bestTiltX;
   const cY = bestTiltY;
-  for (let tx = cX - 3; tx <= cX + 3; tx += 1.5) {
-    for (let ty = cY - 3; ty <= cY + 3; ty += 1.5) {
+  const fineStepX = lockRoll ? 1.0 : 1.5;
+  const fineRangeY = lockRoll ? 0 : 3;
+  for (let tx = cX - 2; tx <= cX + 2; tx += fineStepX) {
+    if (Math.abs(tx) > maxTiltX) continue;
+    for (let ty = cY - fineRangeY; ty <= cY + fineRangeY; ty += 1.5) {
       const cand = buildRotatedPullDir(isUpper, tx, ty);
-      const s = scoreAxis(cand) + (Math.abs(tx) + Math.abs(ty)) * 0.0008;
+      const s = scoreAxis(cand) + (Math.abs(tx) + Math.abs(ty)) * 0.0014;
       if (s < bestScore) {
         bestScore = s;
         bestTiltX = tx;
@@ -519,8 +614,8 @@ export function optimizePullOffAxis(
 
   return {
     pullDir: bestDir,
-    tiltXDeg: bestTiltX,
-    tiltYDeg: bestTiltY,
+    tiltXDeg: bestTiltX === 0 ? 0 : bestTiltX,
+    tiltYDeg: bestTiltY === 0 ? 0 : bestTiltY,
     baselineUndercutRatio: baselineScore,
     optimizedUndercutRatio: optRawScore,
     reductionPercent,
@@ -692,7 +787,7 @@ export function verifyWatertightBlockoutMesh(
   };
 }
 
-function extractWatertightSurfaceNets(
+export function extractWatertightSurfaceNets(
   phi: Float32Array,
   nu: number,
   nv: number,
@@ -849,15 +944,58 @@ function extractWatertightSurfaceNets(
       posArr[v * 3 + 2] = vz + factor * (sumZ[v]! * inv - vz);
     }
   };
-  for (let pass = 0; pass < 8; pass++) {
-    taubinPass(0.48);
-    taubinPass(-0.49);
+  // 18-pass optimal zero-shrinkage Taubin glaze (lambda=0.50, mu=-0.515) melts away grazing-angle
+  // voxel zig-zag seams and subtle vertical specular ripples while preserving watertightness & volume.
+  for (let pass = 0; pass < 18; pass++) {
+    taubinPass(0.50);
+    taubinPass(-0.515);
   }
 
   const geom = new BufferGeometry();
   geom.setAttribute("position", new BufferAttribute(posArr, 3));
   geom.setIndex(indices);
   geom.computeVertexNormals();
+
+  // 8-pass unit-length Laplacian vertex-normal smoothing on the indexed mesh:
+  // Eliminates residual micro-normal specular ripples at 300% macro zoom (giving silky
+  // 3Shape/Titan CAD shading) without moving a single vertex, triangle, or STL volume!
+  const normAttr = geom.getAttribute("normal") as BufferAttribute | undefined;
+  if (normAttr) {
+    const normArr = normAttr.array as Float32Array;
+    for (let pass = 0; pass < 8; pass++) {
+      sumX.fill(0);
+      sumY.fill(0);
+      sumZ.fill(0);
+      deg.fill(0);
+      for (let i = 0; i < indices.length; i += 3) {
+        const a = indices[i]!;
+        const b = indices[i + 1]!;
+        const c = indices[i + 2]!;
+        const ax = normArr[a * 3]!, ay = normArr[a * 3 + 1]!, az = normArr[a * 3 + 2]!;
+        const bx = normArr[b * 3]!, by = normArr[b * 3 + 1]!, bz = normArr[b * 3 + 2]!;
+        const cx = normArr[c * 3]!, cy = normArr[c * 3 + 1]!, cz = normArr[c * 3 + 2]!;
+        sumX[a] = sumX[a]! + bx + cx; sumY[a] = sumY[a]! + by + cy; sumZ[a] = sumZ[a]! + bz + cz; deg[a] = deg[a]! + 2;
+        sumX[b] = sumX[b]! + ax + cx; sumY[b] = sumY[b]! + ay + cy; sumZ[b] = sumZ[b]! + az + cz; deg[b] = deg[b]! + 2;
+        sumX[c] = sumX[c]! + ax + bx; sumY[c] = sumY[c]! + ay + by; sumZ[c] = sumZ[c]! + az + bz; deg[c] = deg[c]! + 2;
+      }
+      for (let v = 0; v < vCount; v++) {
+        const d = deg[v]!;
+        if (d === 0) continue;
+        const inv = 1 / d;
+        const nx = normArr[v * 3]! + 0.55 * (sumX[v]! * inv - normArr[v * 3]!);
+        const ny = normArr[v * 3 + 1]! + 0.55 * (sumY[v]! * inv - normArr[v * 3 + 1]!);
+        const nz = normArr[v * 3 + 2]! + 0.55 * (sumZ[v]! * inv - normArr[v * 3 + 2]!);
+        const len = Math.hypot(nx, ny, nz);
+        if (len > 1e-6) {
+          normArr[v * 3] = nx / len;
+          normArr[v * 3 + 1] = ny / len;
+          normArr[v * 3 + 2] = nz / len;
+        }
+      }
+    }
+    normAttr.needsUpdate = true;
+  }
+
   return geom.toNonIndexed();
 }
 
@@ -880,7 +1018,7 @@ export function runOdcRaycastBlockoutPilot(
   const tSeg0 = performance.now();
   const segmentation =
     options.cachedSegmentation ??
-    segmentDentalArch(geometry, options.preTaggedAttachmentMask, options.preTaggedToothIds);
+    segmentDentalArch(geometry, options.preTaggedAttachmentMask, options.preTaggedToothIds, isUpper);
   const tSeg1 = performance.now();
 
   // 2. Auto-optimized pull-off axis (or explicit caller pullDir)
@@ -913,11 +1051,14 @@ export function runOdcRaycastBlockoutPilot(
   const uAxis = new Vector3().crossVectors(refVec, pullDir).normalize();
   const vAxis = new Vector3().crossVectors(pullDir, uAxis).normalize();
 
-  // Compute arch bounds in (u, v, h) space
+  // Compute arch bounds in (u, v, h) and world (x, z) space
   const pos = geometry.getAttribute("position")!;
+  const triIndex = geometry.getIndex();
   let minU = Infinity, maxU = -Infinity;
   let minV = Infinity, maxV = -Infinity;
   let minH = Infinity, maxH = -Infinity;
+  let minX = Infinity, maxX = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
     const u = x * uAxis.x + y * uAxis.y + z * uAxis.z;
@@ -929,7 +1070,15 @@ export function runOdcRaycastBlockoutPilot(
     if (v > maxV) maxV = v;
     if (h < minH) minH = h;
     if (h > maxH) maxH = h;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
   }
+  const worldSpanX = maxX - minX;
+  const isFullArchWorld = worldSpanX > 28.0;
+  const archMidX = (minX + maxX) * 0.5;
+  const archFocalZ = minZ - 12.0;
 
   const pad = gridStepMm * 2;
   const u0 = minU - pad;
@@ -943,6 +1092,14 @@ export function runOdcRaycastBlockoutPilot(
   const topToothId = new Int32Array(totalCols).fill(-1);
   const botPocketH = new Float32Array(totalCols).fill(-Infinity);
   const topPocketH = new Float32Array(totalCols).fill(-Infinity);
+  const rawTopPocketH = new Float32Array(totalCols).fill(-Infinity);
+  const rawBotPocketH = new Float32Array(totalCols).fill(-Infinity);
+  const hasCavity = new Uint8Array(totalCols);
+  const openAirCavity = new Uint8Array(totalCols);
+  const exitNormX = new Float32Array(totalCols);
+  const exitNormZ = new Float32Array(totalCols);
+  const exitSinAbs = new Float32Array(totalCols);
+  const exitIsAttachment = new Uint8Array(totalCols);
   const rayStartH = maxH + 5.0;
   const rayDir = pullDir.clone().negate();
 
@@ -998,33 +1155,158 @@ export function runOdcRaycastBlockoutPilot(
       topClass[colIdx] = segmentation.triClass[t0]!;
       topToothId[colIdx] = segmentation.triToothId[t0]!;
 
-      // Detect true geometric overhang cavities directly under a crown/attachment (multi-hit shadow)
-      for (let hi = 0; hi + 1 < hitH.length; hi++) {
+      // Compute highest upward-facing gingival surface on this column so buried tooth roots
+      // extending inside the gingiva (multi-shell OBJ/GLBs) are NEVER mistaken for overhangs.
+      let gumSurfaceH = -Infinity;
+      for (let hi = 0; hi < hitH.length; hi++) {
+        if (segmentation.triClass[hitTri[hi]!] === SEG_GUM && hitDot[hi]! > 0.01) {
+          gumSurfaceH = hitH[hi]!;
+          break;
+        }
+      }
+
+      const topIsCrown =
+        topClass[colIdx] === SEG_ENAMEL ||
+        (topClass[colIdx] === SEG_ATTACHMENT && !preserveAttachments);
+
+      // Detect true geometric overhang cavities directly under a crown/attachment:
+      //  Case A: downward enamel/attachment exit (dExit < -sin(4.5 deg)) strictly ABOVE gingiva,
+      //          re-entering an upward-facing surface below (gingiva or lower tooth).
+      //  Case B: free-hanging crown overhang exiting into open tongue/buccal air past a steep
+      //          recessed alveolar wall (e.g. mandibular lingual molars 36-38/46-48 on Jewel & Devika!),
+      //          where hi is the final ray hit and crown thickness > 0.30 mm above base bottom.
+      const minExitSin = Math.sin((4.5 * Math.PI) / 180);
+      for (let hi = 1; hi < hitH.length; hi++) {
         const tExit = hitTri[hi]!;
         const cExit = segmentation.triClass[tExit]!;
         const dExit = hitDot[hi]!;
-        // Downward-facing enamel/attachment underside above a lower re-entry hit
-        if (dExit < -0.02 && (cExit === SEG_ENAMEL || (cExit === SEG_ATTACHMENT && !preserveAttachments))) {
-          const hUpper = hitH[hi]!;
-          const hLower = hitH[hi + 1]!;
-          if (hUpper - hLower > 0.08) {
-            if (hUpper > topPocketH[colIdx]!) {
-              topPocketH[colIdx] = hUpper;
-              botPocketH[colIdx] = Math.max(hLower, hUpper - maxUndercutDepthMm);
-            }
+        if (
+          dExit >= -minExitSin ||
+          !(cExit === SEG_ENAMEL || (cExit === SEG_ATTACHMENT && !preserveAttachments))
+        ) {
+          continue;
+        }
+        const hUpper = hitH[hi]!;
+        // Must lie above the gingival surface (never a closed tooth root buried inside pink gum!)
+        if (Number.isFinite(gumSurfaceH) && hUpper < gumSurfaceH - 0.05) continue;
+
+        let accepted = false;
+        let candBot = -Infinity;
+        let isFreeOpenAir = false;
+
+        // Search below hi for the first upward-facing surface re-entry (gingiva or lower crown)
+        let reEntryH = -Infinity;
+        let reEntryTri = -1;
+        for (let hj = hi + 1; hj < hitH.length; hj++) {
+          if (hitDot[hj]! > 0.01) {
+            reEntryH = hitH[hj]!;
+            reEntryTri = hitTri[hj]!;
+            break;
           }
+        }
+
+        if (Number.isFinite(reEntryH)) {
+          // Never block out intra-tooth carved aligner dimples / power-ridges / developmental pits
+          // (where the ray exits tooth T's enamel and re-enters the EXACT SAME tooth T's enamel,
+          // e.g. Aibel #21 circular labial attachment dimple)! True anatomical undercuts always
+          // re-enter gingiva (SEG_GUM), a different adjacent tooth, or open lingual air.
+          const exitTid = segmentation.triToothId[tExit]!;
+          const isIntraToothDimple =
+            preserveAttachments &&
+            cExit === SEG_ENAMEL &&
+            reEntryTri >= 0 &&
+            segmentation.triClass[reEntryTri] === SEG_ENAMEL &&
+            exitTid >= 0 &&
+            segmentation.triToothId[reEntryTri] === exitTid;
+          const vertSpan = hUpper - reEntryH;
+          if (!isIntraToothDimple && vertSpan > 0.14 && hUpper < hitH[0]! - 0.03) {
+            accepted = true;
+            candBot = Math.max(reEntryH, hUpper - maxUndercutDepthMm);
+          }
+        } else if (
+          topIsCrown &&
+          hitH[0]! - hUpper > 0.30 &&
+          hUpper > minH + 2.2
+        ) {
+          // Case B: unobstructed open-air crown overhang (e.g. lingual mandibular molar wall over
+          // recessed mylohyoid bone with no upward gum shelf below). Anchored to nearby gum margin below!
+          accepted = true;
+          isFreeOpenAir = true;
+          candBot = Math.max(minH + 2.0, hUpper - Math.min(maxUndercutDepthMm, 1.9));
+        }
+
+        if (accepted && hUpper > rawTopPocketH[colIdx]!) {
+          rawTopPocketH[colIdx] = hUpper;
+          rawBotPocketH[colIdx] = candBot;
+          hasCavity[colIdx] = 1;
+          openAirCavity[colIdx] = isFreeOpenAir ? 1 : 0;
+          exitSinAbs[colIdx] = Math.abs(dExit);
+          exitIsAttachment[colIdx] = cExit === SEG_ATTACHMENT ? 1 : 0;
+          // Record world horizontal exit normal (nx, nz) for labial vs lingual biomechanical gating
+          const i0 = triIndex ? triIndex.getX(tExit * 3) : tExit * 3;
+          const i1 = triIndex ? triIndex.getX(tExit * 3 + 1) : tExit * 3 + 1;
+          const i2 = triIndex ? triIndex.getX(tExit * 3 + 2) : tExit * 3 + 2;
+          const ax = pos.getX(i0), ay = pos.getY(i0), az = pos.getZ(i0);
+          const abx = pos.getX(i1) - ax, aby = pos.getY(i1) - ay, abz = pos.getZ(i1) - az;
+          const acx = pos.getX(i2) - ax, acy = pos.getY(i2) - ay, acz = pos.getZ(i2) - az;
+          const enx = aby * acz - abz * acy;
+          const eny = abz * acx - abx * acz;
+          const enz = abx * acy - aby * acx;
+          const eLen = Math.hypot(enx, eny, enz) || 1;
+          exitNormX[colIdx] = enx / eLen;
+          exitNormZ[colIdx] = enz / eLen;
         }
       }
     }
   }
 
-  // Map excluded FDI teeth (from Tooth-by-Tooth Exclusions chart) to segmented toothIds
+  // Anchor open-air crown overhang bottoms (Case B, e.g. mandibular lingual molars 36-38/46-48)
+  // to the nearest actual gingival margin height within 2.4 mm so they seat flush at the lingual
+  // sulcus without ever dangling into empty space below the gumline.
+  const searchRadCols = Math.max(4, Math.ceil(2.4 / gridStepMm));
+  for (let ui = 0; ui < nu; ui++) {
+    for (let vi = 0; vi < nv; vi++) {
+      const c = ui * nv + vi;
+      if (openAirCavity[c] !== 1) continue;
+      const hUp = rawTopPocketH[c]!;
+      let bestDistSq = Infinity;
+      let bestGumH = -Infinity;
+      const uMinS = Math.max(0, ui - searchRadCols);
+      const uMaxS = Math.min(nu - 1, ui + searchRadCols);
+      const vMinS = Math.max(0, vi - searchRadCols);
+      const vMaxS = Math.min(nv - 1, vi + searchRadCols);
+      for (let su = uMinS; su <= uMaxS; su++) {
+        for (let sv = vMinS; sv <= vMaxS; sv++) {
+          const sc = su * nv + sv;
+          if (topClass[sc] !== SEG_GUM) continue;
+          const gh = topH[sc]!;
+          if (!Number.isFinite(gh) || gh > hUp - 0.05) continue;
+          const d2 = (su - ui) * (su - ui) + (sv - vi) * (sv - vi);
+          if (d2 < bestDistSq) {
+            bestDistSq = d2;
+            bestGumH = gh;
+          }
+        }
+      }
+      if (Number.isFinite(bestGumH)) {
+        const anchoredBot = Math.max(hUp - Math.min(maxUndercutDepthMm, 2.0), bestGumH - 0.18);
+        rawBotPocketH[c] = Math.max(minH + 1.8, Math.min(hUp - 0.25, anchoredBot));
+      }
+    }
+  }
+
+  // Compute per-tooth centroids on full clinical arches (used both for FDI exclusions and for
+  // anterior labial enamel protection so carved labial attachment dimples/power-ridges on #11/#21
+  // are NEVER blocked out at any pull-off tilt angle!).
   const excludedToothIds = new Set<number>();
-  if (options.excludedFdiTeeth && options.excludedFdiTeeth.size > 0 && segmentation.toothCount > 0) {
-    const tSumX = new Float64Array(segmentation.toothCount);
+  const toothCx = new Float64Array(segmentation.toothCount);
+  const toothCz = new Float64Array(segmentation.toothCount);
+  const toothTriCnt = new Int32Array(segmentation.toothCount);
+  if (
+    segmentation.toothCount > 0 &&
+    (isFullArchWorld || (options.excludedFdiTeeth && options.excludedFdiTeeth.size > 0))
+  ) {
     const tSumY = new Float64Array(segmentation.toothCount);
-    const tSumZ = new Float64Array(segmentation.toothCount);
-    const tCnt = new Int32Array(segmentation.toothCount);
     const tIdx = geometry.getIndex();
     for (let t = 0; t < segmentation.triCount; t++) {
       if (segmentation.triClass[t] !== SEG_ENAMEL) continue;
@@ -1033,74 +1315,386 @@ export function runOdcRaycastBlockoutPilot(
       const i0 = tIdx ? tIdx.getX(t * 3) : t * 3;
       const i1 = tIdx ? tIdx.getX(t * 3 + 1) : t * 3 + 1;
       const i2 = tIdx ? tIdx.getX(t * 3 + 2) : t * 3 + 2;
-      tSumX[tid] = tSumX[tid]! + (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3;
+      toothCx[tid] = toothCx[tid]! + (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3;
       tSumY[tid] = tSumY[tid]! + (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3;
-      tSumZ[tid] = tSumZ[tid]! + (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3;
-      tCnt[tid] = tCnt[tid]! + 1;
+      toothCz[tid] = toothCz[tid]! + (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3;
+      toothTriCnt[tid] = toothTriCnt[tid]! + 1;
     }
     for (let tid = 0; tid < segmentation.toothCount; tid++) {
-      const c = tCnt[tid]!;
+      const c = toothTriCnt[tid]!;
       if (c === 0) continue;
-      const info = identifyToothAtPoint(
-        { x: tSumX[tid]! / c, y: tSumY[tid]! / c, z: tSumZ[tid]! / c },
-        isUpper,
-        options.archBounds,
-      );
-      if (info.fdi && options.excludedFdiTeeth.has(info.fdi)) {
-        excludedToothIds.add(tid);
+      toothCx[tid] = toothCx[tid]! / c;
+      toothCz[tid] = toothCz[tid]! / c;
+      if (options.excludedFdiTeeth && options.excludedFdiTeeth.size > 0) {
+        const info = identifyToothAtPoint(
+          { x: toothCx[tid]!, y: tSumY[tid]! / c, z: toothCz[tid]! },
+          isUpper,
+          options.archBounds,
+        );
+        if (info.fdi && options.excludedFdiTeeth.has(info.fdi)) {
+          excludedToothIds.add(tid);
+        }
       }
     }
   }
 
-  // ODC Downward Extrusion Silhouette Sweep with clinical draft angle
-  const envelopeH = new Float32Array(totalCols).fill(-Infinity);
-  const distToEnamelMm = new Float32Array(totalCols).fill(Infinity);
-  for (let i = 0; i < totalCols; i++) {
-    const isExcludedTooth = topToothId[i]! >= 0 && excludedToothIds.has(topToothId[i]!);
-    if (isExcludedTooth) {
-      topPocketH[i] = -Infinity;
-      botPocketH[i] = -Infinity;
-      continue;
-    }
-    if (topClass[i] === SEG_ENAMEL || (topClass[i] === SEG_ATTACHMENT && !preserveAttachments)) {
-      envelopeH[i] = topH[i]!;
-      distToEnamelMm[i] = 0;
+  // Per-column biomechanical pre-gating BEFORE chamfer/BFS on full clinical arches:
+  // Clear aligners seat along an anterior-first rotational arc and REQUIRE unobstructed labial
+  // enamel on incisors & canines (#13-#23, #33-#43) for root torque, retention, and carved
+  // attachment dimples/power-ridges (e.g. Aibel #11/#21 circular dimples). Suppressing anterior
+  // labial faces (both outward-facing walls AND carved labial craters sitting > 0.75 mm ahead
+  // of the tooth centroid) guarantees spotless anterior labial faces across ALL pitch angles,
+  // while preserving palatal/lingual undercuts, attachments, and posterior molar undercuts.
+  if (isFullArchWorld) {
+    for (let ui = 0; ui < nu; ui++) {
+      const uu = u0 + ui * gridStepMm;
+      for (let vi = 0; vi < nv; vi++) {
+        const c = ui * nv + vi;
+        if (hasCavity[c] !== 1 || exitIsAttachment[c] === 1) continue;
+        const vv = v0 + vi * gridStepMm;
+        const hh = rawTopPocketH[c]!;
+        const wx = uu * uAxis.x + vv * vAxis.x + hh * pullDir.x;
+        const wz = uu * uAxis.z + vv * vAxis.z + hh * pullDir.z;
+        const rx = wx - archMidX;
+        const rz = wz - archFocalZ;
+        const rLen = Math.hypot(rx, rz) || 1;
+        const absAng = Math.abs(Math.atan2(rx, rz));
+        const radDot = (exitNormX[c]! * rx + exitNormZ[c]! * rz) / rLen;
+        const tid = topToothId[c]!;
+        const labialOffsetMm =
+          tid >= 0 && tid < segmentation.toothCount && toothTriCnt[tid]! > 0
+            ? ((wx - toothCx[tid]!) * rx + (wz - toothCz[tid]!) * rz) / rLen
+            : -Infinity;
+        if (absAng < 0.72 && (radDot > 0.22 || labialOffsetMm > 0.75)) {
+          hasCavity[c] = 0;
+          rawTopPocketH[c] = -Infinity;
+          rawBotPocketH[c] = -Infinity;
+        }
+      }
     }
   }
 
-  // 2-pass chamfer distance transform from enamel columns so gum-margin skirt is strictly bounded (<=0.50mm)
-  // and can never spike onto rough alveolar mucosa!
+  // Mask out excluded teeth and measure exact 2D horizontal overhang depth across each
+  // connected overhang belt from the solid crown core outward to the height-of-contour silhouette.
+  const distFromCoreMm = new Float32Array(totalCols).fill(Infinity);
+  const distToQualifyingMm = new Float32Array(totalCols).fill(Infinity);
+  const envelopeH = new Float32Array(totalCols).fill(-Infinity);
+  const seedFloorH = new Float32Array(totalCols).fill(-Infinity);
+  for (let i = 0; i < totalCols; i++) {
+    const isExcludedTooth = topToothId[i]! >= 0 && excludedToothIds.has(topToothId[i]!);
+    if (isExcludedTooth) {
+      hasCavity[i] = 0;
+      rawTopPocketH[i] = -Infinity;
+      rawBotPocketH[i] = -Infinity;
+      continue;
+    }
+    const isCrownCol =
+      topClass[i] === SEG_ENAMEL || (topClass[i] === SEG_ATTACHMENT && !preserveAttachments);
+    if (isCrownCol && hasCavity[i] === 0) {
+      distFromCoreMm[i] = 0;
+    }
+  }
+
   const diagStepMm = gridStepMm * Math.SQRT2;
+  // 2-pass chamfer distance transform through hasCavity columns from solid crown core
   for (let ui = 1; ui < nu - 1; ui++) {
     for (let vi = 1; vi < nv - 1; vi++) {
       const c = ui * nv + vi;
-      let d = distToEnamelMm[c]!;
-      d = Math.min(d, distToEnamelMm[(ui - 1) * nv + vi]! + gridStepMm);
-      d = Math.min(d, distToEnamelMm[ui * nv + (vi - 1)]! + gridStepMm);
-      d = Math.min(d, distToEnamelMm[(ui - 1) * nv + (vi - 1)]! + diagStepMm);
-      d = Math.min(d, distToEnamelMm[(ui - 1) * nv + (vi + 1)]! + diagStepMm);
-      distToEnamelMm[c] = d;
+      if (hasCavity[c] === 0) continue;
+      let d = distFromCoreMm[c]!;
+      d = Math.min(d, distFromCoreMm[(ui - 1) * nv + vi]! + gridStepMm);
+      d = Math.min(d, distFromCoreMm[ui * nv + (vi - 1)]! + gridStepMm);
+      d = Math.min(d, distFromCoreMm[(ui - 1) * nv + (vi - 1)]! + diagStepMm);
+      d = Math.min(d, distFromCoreMm[(ui - 1) * nv + (vi + 1)]! + diagStepMm);
+      distFromCoreMm[c] = d;
     }
   }
   for (let ui = nu - 2; ui >= 1; ui--) {
     for (let vi = nv - 2; vi >= 1; vi--) {
       const c = ui * nv + vi;
-      let d = distToEnamelMm[c]!;
-      d = Math.min(d, distToEnamelMm[(ui + 1) * nv + vi]! + gridStepMm);
-      d = Math.min(d, distToEnamelMm[ui * nv + (vi + 1)]! + gridStepMm);
-      d = Math.min(d, distToEnamelMm[(ui + 1) * nv + (vi + 1)]! + diagStepMm);
-      d = Math.min(d, distToEnamelMm[(ui + 1) * nv + (vi - 1)]! + diagStepMm);
-      distToEnamelMm[c] = d;
+      if (hasCavity[c] === 0) continue;
+      let d = distFromCoreMm[c]!;
+      d = Math.min(d, distFromCoreMm[(ui + 1) * nv + vi]! + gridStepMm);
+      d = Math.min(d, distFromCoreMm[ui * nv + (vi + 1)]! + gridStepMm);
+      d = Math.min(d, distFromCoreMm[(ui + 1) * nv + (vi + 1)]! + diagStepMm);
+      d = Math.min(d, distFromCoreMm[(ui + 1) * nv + (vi - 1)]! + diagStepMm);
+      distFromCoreMm[c] = d;
     }
   }
 
-  const maxGumSkirtMm = 0.30;
-  const tanDraft = Math.tan((draftAngleDeg * Math.PI) / 180);
-  const dropStep = gridStepMm / Math.max(0.01, tanDraft);
-  const diagDropStep = (gridStepMm * Math.SQRT2) / Math.max(0.01, tanDraft);
+  // Group connected overhang belts via 2D BFS to compute each belt's true horizontal undercut depth
+  // (ignoring shallow < allowableDepthMm incisor labial tapers like #11/#21 at 0 deg pitch while
+  // reliably capturing lingual molar bellies 36-38/46-48, proclined cervicals, and tipped 3rd molars).
+  const allowMm = Math.max(0, options.allowableDepthMm ?? 0);
+  const qualThresholdMm = allowMm > 0 ? allowMm + 0.04 : 0.14;
+  const maxPocketColHeight = Math.min(maxUndercutDepthMm, Math.max(0.95, 2.5 - allowMm * 0.55));
+  const visCav = new Uint8Array(totalCols);
+  const cavQueue = new Int32Array(totalCols);
+  const compCols: number[] = [];
 
-  // Two-pass forward/backward 2D morphological sweep propagates exact draft-skirt shadows
-  // clamped strictly to enamel + <=0.28mm smooth cervical gum collar (zero vertical gum wisps!)
+  for (let ui = 1; ui < nu - 1; ui++) {
+    for (let vi = 1; vi < nv - 1; vi++) {
+      const start = ui * nv + vi;
+      if (hasCavity[start] === 0 || visCav[start] !== 0) continue;
+      visCav[start] = 1;
+      let qh = 0;
+      let qt = 0;
+      cavQueue[qt++] = start;
+      compCols.length = 0;
+      let maxHorizDepth = 0;
+      let maxVertSpan = 0;
+      let touchesOuterBoundary = false;
+
+      while (qh < qt) {
+        const cur = cavQueue[qh++]!;
+        compCols.push(cur);
+        const dc = distFromCoreMm[cur]!;
+        const vs = rawTopPocketH[cur]! - rawBotPocketH[cur]!;
+        // Estimate true sub-grid horizontal overhang depth from surface overhang slope so narrow
+        // 0.26-0.55 mm mandibular lingual molar bands (1-2 cols wide at 0.22 mm grid) are measured accurately!
+        const sAbs = exitSinAbs[cur]!;
+        const slopeTan = sAbs / Math.max(0.28, Math.sqrt(Math.max(0, 1 - sAbs * sAbs)));
+        const subGridHoriz = vs * Math.min(0.55, slopeTan);
+        const colDepth = Math.max(Number.isFinite(dc) ? dc : 0, subGridHoriz);
+        if (colDepth > maxHorizDepth) maxHorizDepth = colDepth;
+        if (vs > maxVertSpan) maxVertSpan = vs;
+
+        const cu = Math.floor(cur / nv);
+        const cv = cur - cu * nv;
+        for (let du = -1; du <= 1; du++) {
+          const nuI = cu + du;
+          if (nuI <= 0 || nuI >= nu - 1) continue;
+          for (let dv = -1; dv <= 1; dv++) {
+            if (du === 0 && dv === 0) continue;
+            const nvI = cv + dv;
+            if (nvI <= 0 || nvI >= nv - 1) continue;
+            const nb = nuI * nv + nvI;
+            if (topClass[nb] !== SEG_ENAMEL) {
+              touchesOuterBoundary = true;
+            }
+            if (hasCavity[nb] === 1 && visCav[nb] === 0) {
+              visCav[nb] = 1;
+              cavQueue[qt++] = nb;
+            }
+          }
+        }
+      }
+
+      // Skip tiny internal surface noise (< 3 cols) or shallow labial curvature <= allowableDepthMm
+      if (compCols.length < 3 || maxVertSpan < 0.28) continue;
+      // Fallback width estimate when an entire detached overhang touches outer edge on all sides
+      if (maxHorizDepth === 0 && touchesOuterBoundary) {
+        maxHorizDepth = Math.sqrt(compCols.length) * gridStepMm * 0.65;
+      }
+
+      // Biomechanical zone gating on full clinical arches (3Shape / Titan thermoforming standard):
+      // - Free anterior labial faces already excluded per-column above so #11/#21/#41/#31/#32 stay 100% spotless.
+      // - Posterior free buccal convexity (#14/#34): mild retention allowance (+0.22 mm) eliminates
+      //   shallow buccal collars while catching genuinely tipped molars/premolars.
+      // - Mandibular lingual molars (36-38/46-48), palatal overhangs & proximal pockets: full strict threshold.
+      let zoneThresholdMm = qualThresholdMm;
+      let isMandibularLingualPosterior = false;
+      if (isFullArchWorld) {
+        let sumAbsAng = 0;
+        let sumRadDot = 0;
+        for (let k = 0; k < compCols.length; k++) {
+          const c = compCols[k]!;
+          const cu = Math.floor(c / nv);
+          const cv = c - cu * nv;
+          const uu = u0 + cu * gridStepMm;
+          const vv = v0 + cv * gridStepMm;
+          const hh = rawTopPocketH[c]!;
+          const wx = uu * uAxis.x + vv * vAxis.x + hh * pullDir.x;
+          const wz = uu * uAxis.z + vv * vAxis.z + hh * pullDir.z;
+          const rx = wx - archMidX;
+          const rz = wz - archFocalZ;
+          const rLen = Math.hypot(rx, rz) || 1;
+          sumAbsAng += Math.abs(Math.atan2(rx, rz));
+          sumRadDot += (exitNormX[c]! * rx + exitNormZ[c]! * rz) / rLen;
+        }
+        const meanAbsAng = sumAbsAng / compCols.length;
+        const meanRadDot = sumRadDot / compCols.length;
+        if (meanAbsAng < 0.72 && meanRadDot > 0.22) {
+          zoneThresholdMm = Math.max(qualThresholdMm, allowMm + 1.85);
+        } else if (meanAbsAng >= 0.65 && meanRadDot > 0.38) {
+          zoneThresholdMm = Math.max(qualThresholdMm, allowMm + 0.22);
+        } else if (!isUpper && meanAbsAng >= 0.45 && meanRadDot < -0.15) {
+          isMandibularLingualPosterior = true;
+          zoneThresholdMm = allowMm > 0 ? Math.max(0.18, allowMm * 0.92) : 0.14;
+        }
+      }
+      if (maxHorizDepth < zoneThresholdMm) continue;
+
+      // Fill qualifying undercut pocket; when allowableDepthMm > 0, hold back slightly from the
+      // outermost silhouette edge so light clinical retention (<= allowableDepthMm) is preserved
+      // while all deep lock-in cavities (> allowableDepthMm) are cleanly blocked out.
+      // Preserve narrow mandibular lingual molar fillets (maxHorizDepth < 0.75 mm) at full width so
+      // 1-2 column lingual bands (#36/#37/#46/#47) survive smooth SDF extraction intact!
+      const outerKeepCap =
+        allowMm > 0 && !(isMandibularLingualPosterior && maxHorizDepth < 0.75)
+          ? Math.max(gridStepMm * 1.1, maxHorizDepth - allowMm * 0.55)
+          : Infinity;
+
+      for (let k = 0; k < compCols.length; k++) {
+        const c = compCols[k]!;
+        const dc = distFromCoreMm[c]!;
+        if (allowMm > 0 && Number.isFinite(dc) && dc > outerKeepCap && compCols.length > 6) {
+          continue;
+        }
+        const th = topH[c]!;
+        if (!Number.isFinite(th)) continue;
+        // Seat bottom -0.24 mm inside gingiva (zero floating cave!) and keep top strictly below topH
+        const tp = Math.min(th - 0.12, rawTopPocketH[c]! + 0.06);
+        const bp = Math.max(rawBotPocketH[c]! - 0.24, tp - maxPocketColHeight);
+        if (tp > bp + 0.10) {
+          topPocketH[c] = tp;
+          botPocketH[c] = bp;
+          envelopeH[c] = tp;
+          seedFloorH[c] = bp;
+          distToQualifyingMm[c] = 0;
+        }
+      }
+    }
+  }
+
+  // Smooth draft-angle gingival fillet apron seeded from qualifying undercut pockets
+  // (plus strict-draft vertical-wall cervical fillets ONLY when allowMm < 0.15, i.e., zero-undercut
+  // strict-draft mode, so clinical default allowMm = 0.25 keeps flat #11/#21 enamel 100% spotless!).
+  const distToAnyEnamelMm = allowMm < 0.15 ? new Float32Array(totalCols).fill(Infinity) : null;
+  const strictDraftEnvH = allowMm < 0.15 ? new Float32Array(totalCols).fill(-Infinity) : null;
+  if (distToAnyEnamelMm && strictDraftEnvH) {
+    for (let i = 0; i < totalCols; i++) {
+      const isExcluded = topToothId[i]! >= 0 && excludedToothIds.has(topToothId[i]!);
+      if (isExcluded) continue;
+      if (topClass[i] === SEG_ENAMEL || (topClass[i] === SEG_ATTACHMENT && !preserveAttachments)) {
+        distToAnyEnamelMm[i] = 0;
+        strictDraftEnvH[i] = topH[i]!;
+      }
+    }
+    for (let ui = 1; ui < nu - 1; ui++) {
+      for (let vi = 1; vi < nv - 1; vi++) {
+        const c = ui * nv + vi;
+        let d = distToAnyEnamelMm[c]!;
+        d = Math.min(d, distToAnyEnamelMm[(ui - 1) * nv + vi]! + gridStepMm);
+        d = Math.min(d, distToAnyEnamelMm[ui * nv + (vi - 1)]! + gridStepMm);
+        d = Math.min(d, distToAnyEnamelMm[(ui - 1) * nv + (vi - 1)]! + diagStepMm);
+        d = Math.min(d, distToAnyEnamelMm[(ui - 1) * nv + (vi + 1)]! + diagStepMm);
+        distToAnyEnamelMm[c] = d;
+      }
+    }
+    for (let ui = nu - 2; ui >= 1; ui--) {
+      for (let vi = nv - 2; vi >= 1; vi--) {
+        const c = ui * nv + vi;
+        let d = distToAnyEnamelMm[c]!;
+        d = Math.min(d, distToAnyEnamelMm[(ui + 1) * nv + vi]! + gridStepMm);
+        d = Math.min(d, distToAnyEnamelMm[ui * nv + (vi + 1)]! + gridStepMm);
+        d = Math.min(d, distToAnyEnamelMm[(ui + 1) * nv + (vi + 1)]! + diagStepMm);
+        d = Math.min(d, distToAnyEnamelMm[(ui + 1) * nv + (vi - 1)]! + diagStepMm);
+        distToAnyEnamelMm[c] = d;
+      }
+    }
+    const sDrop = gridStepMm * 2.4;
+    const sDiagDrop = diagStepMm * 2.4;
+    const strictMaxSkirt = 0.42;
+    for (let pass = 0; pass < 2; pass++) {
+      const uStart = pass === 0 ? 1 : nu - 2;
+      const uEnd = pass === 0 ? nu - 1 : 0;
+      const uStep = pass === 0 ? 1 : -1;
+      const vStart = pass === 0 ? 1 : nv - 2;
+      const vEnd = pass === 0 ? nv - 1 : 0;
+      const vStep = pass === 0 ? 1 : -1;
+      for (let ui = uStart; pass === 0 ? ui < uEnd : ui > uEnd; ui += uStep) {
+        for (let vi = vStart; pass === 0 ? vi < vEnd : vi > vEnd; vi += vStep) {
+          const c = ui * nv + vi;
+          if (topClass[c] !== SEG_GUM || distToAnyEnamelMm[c]! > strictMaxSkirt) continue;
+          let best = strictDraftEnvH[c]!;
+          const n1 = strictDraftEnvH[(ui - uStep) * nv + vi]! - sDrop;
+          const n2 = strictDraftEnvH[ui * nv + (vi - vStep)]! - sDrop;
+          const n3 = strictDraftEnvH[(ui - uStep) * nv + (vi - vStep)]! - sDiagDrop;
+          if (n1 > best) best = n1;
+          if (n2 > best) best = n2;
+          if (n3 > best) best = n3;
+          if (best > topH[c]!) strictDraftEnvH[c] = best;
+        }
+      }
+    }
+    const strictScale = (0.15 - allowMm) / 0.15;
+    for (let ui = 0; ui < nu; ui++) {
+      for (let vi = 0; vi < nv; vi++) {
+        const c = ui * nv + vi;
+        if (topClass[c] !== SEG_GUM) continue;
+        const dE = distToAnyEnamelMm[c]!;
+        if (dE <= 0 || dE > strictMaxSkirt) continue;
+        const th = topH[c]!;
+        const env = strictDraftEnvH[c]!;
+        // Reject steep alveolar ridge drops (env - th > 1.30 mm) so zero labial frenum / tuberosity plumes ever spawn!
+        if (!Number.isFinite(th) || !Number.isFinite(env) || env <= th + 0.08 || env - th > 1.30) continue;
+        const fade = 0.5 * (1 + Math.cos((Math.PI * dE) / (strictMaxSkirt + gridStepMm * 0.5)));
+        const drop = (env - th) * fade * strictScale;
+        if (drop > 0.12) {
+          const effTop = th + Math.min(drop, 0.72);
+          if (effTop > topPocketH[c]!) {
+            topPocketH[c] = effTop;
+            botPocketH[c] = th - 0.18;
+          }
+        }
+      }
+    }
+  }
+
+  // Compact cervical gingival fillet strictly bounded to <= 0.42 mm horizontally AND <= 0.55 mm
+  // apically below the tooth's cervical margin (ELIMINATES vertical frenum plumes & #17 rabbit-ears!).
+  const maxGumSkirtMm = Math.min(0.42, Math.max(0.22, 0.42 - allowMm * 0.25));
+  for (let ui = 1; ui < nu - 1; ui++) {
+    for (let vi = 1; vi < nv - 1; vi++) {
+      const c = ui * nv + vi;
+      let d = distToQualifyingMm[c]!;
+      let sf = seedFloorH[c]!;
+      const cands: Array<[number, number]> = [
+        [(ui - 1) * nv + vi, gridStepMm],
+        [ui * nv + (vi - 1), gridStepMm],
+        [(ui - 1) * nv + (vi - 1), diagStepMm],
+        [(ui - 1) * nv + (vi + 1), diagStepMm],
+      ];
+      for (let k = 0; k < cands.length; k++) {
+        const [nc, step] = cands[k]!;
+        const nd = distToQualifyingMm[nc]! + step;
+        if (nd < d) {
+          d = nd;
+          sf = seedFloorH[nc]!;
+        }
+      }
+      distToQualifyingMm[c] = d;
+      seedFloorH[c] = sf;
+    }
+  }
+  for (let ui = nu - 2; ui >= 1; ui--) {
+    for (let vi = nv - 2; vi >= 1; vi--) {
+      const c = ui * nv + vi;
+      let d = distToQualifyingMm[c]!;
+      let sf = seedFloorH[c]!;
+      const cands: Array<[number, number]> = [
+        [(ui + 1) * nv + vi, gridStepMm],
+        [ui * nv + (vi + 1), gridStepMm],
+        [(ui + 1) * nv + (vi + 1), diagStepMm],
+        [(ui + 1) * nv + (vi - 1), diagStepMm],
+      ];
+      for (let k = 0; k < cands.length; k++) {
+        const [nc, step] = cands[k]!;
+        const nd = distToQualifyingMm[nc]! + step;
+        if (nd < d) {
+          d = nd;
+          sf = seedFloorH[nc]!;
+        }
+      }
+      distToQualifyingMm[c] = d;
+      seedFloorH[c] = sf;
+    }
+  }
+
+  const tanDraft = Math.tan((Math.max(draftAngleDeg, 3.0) * Math.PI) / 180);
+  const dropStep = gridStepMm / Math.max(0.05, tanDraft * 3.5);
+  const diagDropStep = diagStepMm / Math.max(0.05, tanDraft * 3.5);
   for (let pass = 0; pass < 2; pass++) {
     const uStart = pass === 0 ? 1 : nu - 2;
     const uEnd = pass === 0 ? nu - 1 : 0;
@@ -1112,8 +1706,8 @@ export function runOdcRaycastBlockoutPilot(
     for (let ui = uStart; pass === 0 ? ui < uEnd : ui > uEnd; ui += uStep) {
       for (let vi = vStart; pass === 0 ? vi < vEnd : vi > vEnd; vi += vStep) {
         const c = ui * nv + vi;
-        if (distToEnamelMm[c]! > maxGumSkirtMm) continue;
-        if (topToothId[c]! >= 0 && excludedToothIds.has(topToothId[c]!)) continue;
+        if (topClass[c] !== SEG_GUM) continue;
+        if (distToQualifyingMm[c]! > maxGumSkirtMm) continue;
         let best = envelopeH[c]!;
         const n1 = envelopeH[(ui - uStep) * nv + vi]! - dropStep;
         const n2 = envelopeH[ui * nv + (vi - vStep)]! - dropStep;
@@ -1128,97 +1722,60 @@ export function runOdcRaycastBlockoutPilot(
     }
   }
 
-  // Combine silhouette shadow pockets + overhang multi-hit pockets, honoring allowableDepthMm
-  // (0.00 mm = block all undercuts; higher allowableDepthMm = leave shallow undercuts unblocked)
-  const allowMm = Math.max(0, options.allowableDepthMm ?? 0);
-  // Steep crown walls drop ~3.2x vertically per 1mm of horizontal undercut depth
-  const minRequiredDropMm = allowMm * 3.1 + 0.12;
-  const maxPocketColHeight = Math.min(maxUndercutDepthMm, Math.max(0.55, 2.2 - allowMm * 1.1));
-
   for (let ui = 0; ui < nu; ui++) {
     for (let vi = 0; vi < nv; vi++) {
       const c = ui * nv + vi;
+      if (topClass[c] !== SEG_GUM) continue;
+      const dQual = distToQualifyingMm[c]!;
+      if (dQual <= 0 || dQual > maxGumSkirtMm) continue;
       const th = topH[c]!;
-      if (!Number.isFinite(th)) continue;
-      if (topToothId[c]! >= 0 && excludedToothIds.has(topToothId[c]!)) {
-        topPocketH[c] = -Infinity;
-        botPocketH[c] = -Infinity;
-        continue;
-      }
-
-      const dEnam = distToEnamelMm[c]!;
-      // Strictly mask overhang pockets to enamel + <= maxGumSkirtMm collar so steep palatal vaults
-      // or buccal alveolar walls can NEVER explode with jagged undercut wax!
-      if (dEnam > maxGumSkirtMm) {
-        topPocketH[c] = -Infinity;
-        botPocketH[c] = -Infinity;
-        continue;
-      }
       const env = envelopeH[c]!;
-      if (Number.isFinite(env) && dEnam <= maxGumSkirtMm && env > th + 0.08) {
-        // Smooth cosine collar taper down to 0 at maxGumSkirtMm
-        const collarFade = dEnam > 0 ? 0.5 * (1 + Math.cos((Math.PI * dEnam) / maxGumSkirtMm)) : 1;
-        const rawDrop = (env - th) * collarFade;
-        // On pure enamel face columns (dEnam === 0), require a genuinely deep drop (> +0.95 mm)
-        // so shallow cervical curvature on uprighted central incisors (Stages 14-17) or flat
-        // posterior flanks never paints stray cyan blotches onto smooth mid-facial enamel.
-        const colMinDrop = dEnam === 0 ? minRequiredDropMm + 0.95 : minRequiredDropMm;
-        const effTop = th + rawDrop - allowMm * 1.45;
-        if (effTop > th + 0.06 && rawDrop > colMinDrop) {
-          const clampedBot = Math.max(th - 0.04, effTop - maxPocketColHeight);
-          if (effTop > topPocketH[c]!) {
-            topPocketH[c] = effTop;
-            botPocketH[c] = clampedBot;
-          }
-        }
-      } else if (Number.isFinite(topPocketH[c]!) && allowMm > 0) {
-        const rawSpan = topPocketH[c]! - botPocketH[c]!;
-        if (rawSpan <= minRequiredDropMm) {
-          topPocketH[c] = -Infinity;
-          botPocketH[c] = -Infinity;
-        } else {
-          topPocketH[c] = topPocketH[c]! - allowMm * 1.15;
-          if (topPocketH[c]! <= botPocketH[c]! + 0.06) {
-            topPocketH[c] = -Infinity;
-            botPocketH[c] = -Infinity;
-          }
-        }
+      const sf = seedFloorH[c]!;
+      if (!Number.isFinite(th) || !Number.isFinite(env) || env <= th + 0.08) continue;
+      // Reject steep alveolar mucosa / labial frenum / distal #17 tuberosity drop-offs (th plunges below CEJ sf),
+      // while allowing true 1.4-2.4 mm tall lingual molar pockets seated right at the gingival margin (th ~ sf)!
+      if (Number.isFinite(sf) && th < sf - 0.50) continue;
+      if (env - th > 2.65) continue;
+      // Smooth cosine feather onto gingiva so the undercut blockout apron seats flush without jagged steps
+      const fade = 0.5 * (1 + Math.cos((Math.PI * dQual) / (maxGumSkirtMm + gridStepMm * 0.5)));
+      const drop = (env - th) * fade;
+      if (drop > 0.14) {
+        const effTop = th + Math.min(drop, 1.35);
+        topPocketH[c] = effTop;
+        botPocketH[c] = th - 0.22;
       }
     }
   }
 
-  // Prune isolated spikes & narrow wisps (2 passes) + 3-pass smooth 2D Gaussian blur for velvety, non-scalloped collars
+  // Light 1-pass isolated-pixel despeckle (nbValid < 2 preserves narrow 0.35-0.80 mm lingual bands!)
+  // + 2-pass smooth 2D Gaussian blur for glossy, non-scalloped undercut aprons
   {
     const smTop = new Float32Array(topPocketH);
     const smBot = new Float32Array(botPocketH);
-    for (let prunePass = 0; prunePass < 2; prunePass++) {
-      smTop.set(topPocketH);
-      smBot.set(botPocketH);
-      for (let ui = 1; ui < nu - 1; ui++) {
-        for (let vi = 1; vi < nv - 1; vi++) {
-          const c = ui * nv + vi;
-          if (!Number.isFinite(topPocketH[c]!) || topPocketH[c]! <= botPocketH[c]! + 0.05) continue;
-          let nbValid = 0;
-          for (let du = -1; du <= 1; du++) {
-            for (let dv = -1; dv <= 1; dv++) {
-              if (du === 0 && dv === 0) continue;
-              const nc = (ui + du) * nv + (vi + dv);
-              if (Number.isFinite(topPocketH[nc]!) && topPocketH[nc]! > botPocketH[nc]! + 0.05) {
-                nbValid++;
-              }
+    for (let ui = 1; ui < nu - 1; ui++) {
+      for (let vi = 1; vi < nv - 1; vi++) {
+        const c = ui * nv + vi;
+        if (!Number.isFinite(topPocketH[c]!) || topPocketH[c]! <= botPocketH[c]! + 0.05) continue;
+        let nbValid = 0;
+        for (let du = -1; du <= 1; du++) {
+          for (let dv = -1; dv <= 1; dv++) {
+            if (du === 0 && dv === 0) continue;
+            const nc = (ui + du) * nv + (vi + dv);
+            if (Number.isFinite(topPocketH[nc]!) && topPocketH[nc]! > botPocketH[nc]! + 0.05) {
+              nbValid++;
             }
           }
-          if (nbValid < (distToEnamelMm[c]! > 0 ? 5 : 4)) {
-            smTop[c] = -Infinity;
-            smBot[c] = -Infinity;
-          }
+        }
+        if (nbValid < 2) {
+          smTop[c] = -Infinity;
+          smBot[c] = -Infinity;
         }
       }
-      topPocketH.set(smTop);
-      botPocketH.set(smBot);
     }
+    topPocketH.set(smTop);
+    botPocketH.set(smBot);
 
-    for (let pass = 0; pass < 3; pass++) {
+    for (let pass = 0; pass < 2; pass++) {
       smTop.set(topPocketH);
       smBot.set(botPocketH);
       for (let ui = 1; ui < nu - 1; ui++) {
@@ -1236,20 +1793,17 @@ export function runOdcRaycastBlockoutPilot(
               if (Number.isFinite(topPocketH[nc]!) && topPocketH[nc]! > botPocketH[nc]! + 0.04) {
                 sumT += topPocketH[nc]! * w;
                 sumB += botPocketH[nc]! * w;
-              } else if (Number.isFinite(topH[nc]!)) {
-                // Blend smoothly toward surrounding surface height at boundary to eliminate scalloped fringes
-                sumT += topH[nc]! * w;
-                sumB += topH[nc]! * w;
-              } else {
-                continue;
+                wSum += w;
               }
-              wSum += w;
             }
           }
           const avgT = sumT / wSum;
           const avgB = sumB / wSum;
-          if (avgT > avgB + 0.04) {
-            smTop[c] = avgT;
+          const thC = topH[c]!;
+          const clampedT =
+            topClass[c] === SEG_ENAMEL && Number.isFinite(thC) ? Math.min(avgT, thC - 0.12) : avgT;
+          if (clampedT > avgB + 0.05) {
+            smTop[c] = clampedT;
             smBot[c] = avgB;
           } else {
             smTop[c] = -Infinity;
@@ -1277,7 +1831,7 @@ export function runOdcRaycastBlockoutPilot(
       const c = ui * nv + vi;
       const th = topH[c]!;
       if (!Number.isFinite(th)) continue;
-      if (topClass[c] === SEG_ENAMEL && Number.isFinite(envelopeH[c]!) && envelopeH[c]! < th) {
+      if (topClass[c] === SEG_ENAMEL && Number.isFinite(topPocketH[c]!) && topPocketH[c]! > th) {
         labialOverspillColumns++;
       }
       if (Number.isFinite(topPocketH[c]!) && topPocketH[c]! > botPocketH[c]! + 0.05) {
@@ -1322,9 +1876,10 @@ export function runOdcRaycastBlockoutPilot(
       }
     }
 
-    // 3 passes of smooth 3D scalar relaxation for glossy, non-staircase SDF surface
+    // 2 passes of gentle 3D scalar relaxation (preserves narrow 0.30-0.55 mm lingual molar fillets
+    // instead of blurring 1-2 column bands below phi=0; Taubin pass after Surface-Nets provides glossy finish!)
     const tmp = new Float32Array(phi.length);
-    for (let pass = 0; pass < 3; pass++) {
+    for (let pass = 0; pass < 2; pass++) {
       tmp.set(phi);
       for (let ui = 1; ui < nu - 1; ui++) {
         for (let vi = 1; vi < nv - 1; vi++) {
@@ -1338,13 +1893,69 @@ export function runOdcRaycastBlockoutPilot(
                 tmp[idx - 1]! +
                 tmp[idx + 1]!) /
               6;
-            phi[idx] = tmp[idx]! * 0.45 + avg * 0.55;
+            phi[idx] = tmp[idx]! * 0.58 + avg * 0.42;
           }
         }
       }
     }
 
-    // Prune tiny isolated positive-phi blobs (<12 voxels) before Surface-Nets extraction
+    // Re-enforce zero wax above height of contour (topH) on enamel columns after SDF relaxation.
+    // Scale vertical clearance by local enamel surface slope sqrt(1 + |grad(topH)|^2) so steep
+    // 75-85 deg labial incisor faces (e.g. #11/#21 on Stages 15-17) receive a true ~0.16 mm
+    // perpendicular setback instead of letting relaxed voxels bleed through mid-facial enamel.
+    for (let ui = 1; ui < nu - 1; ui++) {
+      for (let vi = 1; vi < nv - 1; vi++) {
+        const c = ui * nv + vi;
+        if (topClass[c] !== SEG_ENAMEL) continue;
+        const th = topH[c]!;
+        if (!Number.isFinite(th)) continue;
+        const thL = topH[(ui - 1) * nv + vi]!;
+        const thR = topH[(ui + 1) * nv + vi]!;
+        const thD = topH[ui * nv + (vi - 1)]!;
+        const thU = topH[ui * nv + (vi + 1)]!;
+        const gu =
+          Number.isFinite(thL) && Number.isFinite(thR)
+            ? (thR - thL) / (2 * gridStepMm)
+            : Number.isFinite(thR)
+              ? (thR - th) / gridStepMm
+              : Number.isFinite(thL)
+                ? (th - thL) / gridStepMm
+                : 0;
+        const gv =
+          Number.isFinite(thD) && Number.isFinite(thU)
+            ? (thU - thD) / (2 * gridStepMm)
+            : Number.isFinite(thU)
+              ? (thU - th) / gridStepMm
+              : Number.isFinite(thD)
+                ? (th - thD) / gridStepMm
+                : 0;
+        const slopeSq = Math.min(25, gu * gu + gv * gv);
+        const normalClearH = Math.min(0.72, 0.20 * Math.sqrt(1 + slopeSq));
+        const hasOwnPocket =
+          Number.isFinite(topPocketH[c]!) && topPocketH[c]! > botPocketH[c]! + 0.08;
+        // On non-pocket enamel columns (e.g. spotless #11/#21 labial faces), apply full slope-scaled
+        // clearance so SDF relaxation never bleeds out through steep mid-facial enamel.
+        // On genuine undercut pocket columns, clamp tightly below topH and topPocketH so the
+        // undercut apron remains full-bodied without ever crossing the height-of-contour.
+        const maxHAllowed = hasOwnPocket
+          ? Math.min(th - 0.10, topPocketH[c]! + 0.06)
+          : th - normalClearH;
+        const base = ui * strideU + vi * strideV;
+        for (let hi = 1; hi < nh - 1; hi++) {
+          const h = h0 + hi * stepH;
+          if (h > maxHAllowed) {
+            const clamped = hasOwnPocket
+              ? maxHAllowed - h
+              : Math.min(maxHAllowed - h, -stepH * 0.5);
+            if (phi[base + hi]! > clamped) {
+              phi[base + hi] = clamped;
+            }
+          }
+        }
+      }
+    }
+
+    // Prune tiny isolated positive-phi blobs/flakes before Surface-Nets extraction
     {
       const vis = new Uint8Array(phi.length);
       const comps: number[][] = [];
@@ -1376,7 +1987,7 @@ export function runOdcRaycastBlockoutPilot(
           }
         }
       }
-      const minCompVoxels = Math.max(32, Math.floor(maxComp * 0.03));
+      const minCompVoxels = Math.max(24, Math.floor(maxComp * 0.025));
       for (let ci = 0; ci < comps.length; ci++) {
         const comp = comps[ci]!;
         if (comp.length >= minCompVoxels) continue;
@@ -1467,6 +2078,9 @@ export interface ArchRaycastField {
   readonly enamelCellNv: number;
   readonly enamelCellOffsets: Int32Array;
   readonly enamelCellTris: Int32Array;
+  /** Gingival triangle spatial hash over (u, v) for tilt-free local papilla lookups. */
+  readonly gumCellOffsets: Int32Array;
+  readonly gumCellTris: Int32Array;
 }
 
 export interface SegmentedGapInfo {
@@ -1501,7 +2115,7 @@ export function buildArchRaycastField(
   const gridStepMm = options.gridStepMm ?? 0.18;
   const segmentation =
     options.cachedSegmentation ??
-    segmentDentalArch(geometry, options.preTaggedAttachmentMask, options.preTaggedToothIds);
+    segmentDentalArch(geometry, options.preTaggedAttachmentMask, options.preTaggedToothIds, isUpper);
 
   const axis = options.cachedAxis
     ? options.cachedAxis
@@ -1698,9 +2312,9 @@ export function buildArchRaycastField(
 
   const isClinicalScan = segmentation.enamelTriCount > 3000;
   const minToothTris = isClinicalScan
-    ? Math.max(140, Math.floor(segmentation.enamelTriCount * 0.012))
+    ? Math.max(85, Math.floor(segmentation.enamelTriCount * 0.0065))
     : 8;
-  const minToothSpanH = isClinicalScan ? 1.8 : 0.8;
+  const minToothSpanH = isClinicalScan ? 1.35 : 0.8;
 
   for (let tid = 0; tid < toothCount; tid++) {
     const n = counts[tid]!;
@@ -1748,14 +2362,18 @@ export function buildArchRaycastField(
     toothMap.set(teeth[i]!.toothId, teeth[i]!);
   }
 
-  // Enamel spatial hash (1.0 mm cells in u,v) independent of connected-component tooth IDs
+  // Enamel & Gingival spatial hashes (1.0 mm cells in u,v) independent of connected-component IDs
   const enamelCellSize = 1.0;
   const enamelCellNu = Math.max(1, Math.ceil((maxU - u0 + pad) / enamelCellSize) + 1);
   const enamelCellNv = Math.max(1, Math.ceil((maxV - v0 + pad) / enamelCellSize) + 1);
-  const cellCountArr = new Int32Array(enamelCellNu * enamelCellNv);
+  const totalSpatialCells = enamelCellNu * enamelCellNv;
+  const cellCountArr = new Int32Array(totalSpatialCells);
+  const gumCellCountArr = new Int32Array(totalSpatialCells);
   const triCell = new Int32Array(triCount).fill(-1);
+  const gumTriCell = new Int32Array(triCount).fill(-1);
   for (let t = 0; t < triCount; t++) {
-    if (segmentation.triClass[t] !== SEG_ENAMEL) continue;
+    const cls = segmentation.triClass[t]!;
+    if (cls !== SEG_ENAMEL && cls !== SEG_GUM) continue;
     const i0 = index ? index.getX(t * 3) : t * 3;
     const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
     const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
@@ -1767,20 +2385,35 @@ export function buildArchRaycastField(
     const ci = Math.max(0, Math.min(enamelCellNu - 1, Math.floor((cu - u0) / enamelCellSize)));
     const cj = Math.max(0, Math.min(enamelCellNv - 1, Math.floor((cv - v0) / enamelCellSize)));
     const cell = ci * enamelCellNv + cj;
-    triCell[t] = cell;
-    cellCountArr[cell] = cellCountArr[cell]! + 1;
+    if (cls === SEG_ENAMEL) {
+      triCell[t] = cell;
+      cellCountArr[cell] = cellCountArr[cell]! + 1;
+    } else {
+      gumTriCell[t] = cell;
+      gumCellCountArr[cell] = gumCellCountArr[cell]! + 1;
+    }
   }
-  const enamelCellOffsets = new Int32Array(enamelCellNu * enamelCellNv + 1);
-  for (let c = 0; c < cellCountArr.length; c++) {
+  const enamelCellOffsets = new Int32Array(totalSpatialCells + 1);
+  const gumCellOffsets = new Int32Array(totalSpatialCells + 1);
+  for (let c = 0; c < totalSpatialCells; c++) {
     enamelCellOffsets[c + 1] = enamelCellOffsets[c]! + cellCountArr[c]!;
+    gumCellOffsets[c + 1] = gumCellOffsets[c]! + gumCellCountArr[c]!;
   }
-  const enamelCellTris = new Int32Array(enamelCellOffsets[cellCountArr.length]!);
-  const cellCursor = new Int32Array(enamelCellOffsets.subarray(0, cellCountArr.length));
+  const enamelCellTris = new Int32Array(enamelCellOffsets[totalSpatialCells]!);
+  const gumCellTris = new Int32Array(gumCellOffsets[totalSpatialCells]!);
+  const cellCursor = new Int32Array(enamelCellOffsets.subarray(0, totalSpatialCells));
+  const gumCursor = new Int32Array(gumCellOffsets.subarray(0, totalSpatialCells));
   for (let t = 0; t < triCount; t++) {
     const cell = triCell[t]!;
-    if (cell < 0) continue;
-    enamelCellTris[cellCursor[cell]!] = t;
-    cellCursor[cell] = cellCursor[cell]! + 1;
+    if (cell >= 0) {
+      enamelCellTris[cellCursor[cell]!] = t;
+      cellCursor[cell] = cellCursor[cell]! + 1;
+    }
+    const gCell = gumTriCell[t]!;
+    if (gCell >= 0) {
+      gumCellTris[gumCursor[gCell]!] = t;
+      gumCursor[gCell] = gumCursor[gCell]! + 1;
+    }
   }
 
   return {
@@ -1813,6 +2446,8 @@ export function buildArchRaycastField(
     enamelCellNv,
     enamelCellOffsets,
     enamelCellTris,
+    gumCellOffsets,
+    gumCellTris,
   };
 }
 
@@ -1853,29 +2488,6 @@ function sampleGumFloorH(
   if (gumCount === 0) return fallbackH;
   // Blend mean and peak slightly upward so interdental col papilla sits firmly met
   return (sumGum / gumCount) * 0.45 + maxGum * 0.55;
-}
-
-/** Peak gum (papilla) height within radius of (u, v), or fallback when no gum is hit. */
-function samplePapillaPeakH(rayField: ArchRaycastField, u: number, v: number, fallbackH: number, radiusMm: number): number {
-  const { u0, v0, gridStepMm, nu, nv, gumTopH, topClass, topH } = rayField;
-  const uiC = Math.round((u - u0) / gridStepMm);
-  const viC = Math.round((v - v0) / gridStepMm);
-  const rad = Math.max(1, Math.ceil(radiusMm / gridStepMm));
-  let peak = -Infinity;
-  for (let du = -rad; du <= rad; du++) {
-    const ui = uiC + du;
-    if (ui < 0 || ui >= nu) continue;
-    for (let dv = -rad; dv <= rad; dv++) {
-      if (du * du + dv * dv > rad * rad) continue;
-      const vi = viC + dv;
-      if (vi < 0 || vi >= nv) continue;
-      const col = ui * nv + vi;
-      let gh = gumTopH[col]!;
-      if (!Number.isFinite(gh) && topClass[col] === SEG_GUM) gh = topH[col]!;
-      if (gh > peak) peak = gh;
-    }
-  }
-  return Number.isFinite(peak) ? peak : fallbackH;
 }
 
 /** Own-column gum top: NaN when the column misses the model entirely (air). */
@@ -2012,9 +2624,101 @@ export function detectSegmentedAdjacentGaps(
     const gapDistMm = Math.sqrt(bestDistSq);
     if (gapDistMm > maxAllowedGapMm) continue;
 
-    const midX = (bestAx + bestBx) * 0.5;
-    const midY = (bestAy + bestBy) * 0.5;
-    const midZ = (bestAz + bestBz) * 0.5;
+    // Deterministic trimmed multi-pair seam center: average all near-contact pairs within
+    // gapDistMm + 0.45 mm (inverse-distance weighted) so minor STL triangle-order shifts
+    // between aligner stages never jitter (midX, midY, midZ) like a single min-pair pick.
+    let midX = (bestAx + bestBx) * 0.5;
+    let midY = (bestAy + bestBy) * 0.5;
+    let midZ = (bestAz + bestBz) * 0.5;
+    {
+      const seamBandSq = Math.pow(gapDistMm + 0.45, 2);
+      let sumMx = 0, sumMy = 0, sumMz = 0, sumMw = 0;
+      for (let ia = 0; ia < ptsA.length; ia += 3) {
+        const ax = ptsA[ia]!, ay = ptsA[ia + 1]!, az = ptsA[ia + 2]!;
+        const ha = ax * pullDir.x + ay * pullDir.y + az * pullDir.z;
+        if (ha < minCrownHA || ha > maxCrownHA) continue;
+        const maX = ax - midX, maY = ay - midY, maZ = az - midZ;
+        if (maX * maX + maY * maY + maZ * maZ > 9.0) continue;
+        for (let ib = 0; ib < ptsB.length; ib += 3) {
+          const bx = ptsB[ib]!, by = ptsB[ib + 1]!, bz = ptsB[ib + 2]!;
+          const hb = bx * pullDir.x + by * pullDir.y + bz * pullDir.z;
+          if (hb < minCrownHB || hb > maxCrownHB) continue;
+          const ddx = ax - bx, ddy = ay - by, ddz = az - bz;
+          const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+          if (d2 > seamBandSq) continue;
+          const w = 1 / (0.08 + d2);
+          sumMx += (ax + bx) * 0.5 * w;
+          sumMy += (ay + by) * 0.5 * w;
+          sumMz += (az + bz) * 0.5 * w;
+          sumMw += w;
+        }
+      }
+      if (sumMw > 0) {
+        midX = sumMx / sumMw;
+        midY = sumMy / sumMw;
+        midZ = sumMz / sumMw;
+      }
+    }
+
+    // Auto-align contact plane orientation to the true local interproximal seam corridor
+    // between Tooth A and Tooth B (fixes rotated premolars/incisors whose contact plane
+    // differs from the coarse centroid-to-centroid arch chord).
+    {
+      const nearThreshSq = Math.pow(gapDistMm + 0.65, 2);
+      let sdx = 0, sdy = 0, sdz = 0, sW = 0;
+      for (let ia = 0; ia < ptsA.length; ia += 3) {
+        const ax = ptsA[ia]!, ay = ptsA[ia + 1]!, az = ptsA[ia + 2]!;
+        const ha = ax * pullDir.x + ay * pullDir.y + az * pullDir.z;
+        if (ha < minCrownHA || ha > maxCrownHA) continue;
+        // Quick spatial reject far from contact midpoint
+        const maX = ax - midX, maY = ay - midY, maZ = az - midZ;
+        if (maX * maX + maY * maY + maZ * maZ > 9.0) continue;
+        for (let ib = 0; ib < ptsB.length; ib += 3) {
+          const bx = ptsB[ib]!, by = ptsB[ib + 1]!, bz = ptsB[ib + 2]!;
+          const hb = bx * pullDir.x + by * pullDir.y + bz * pullDir.z;
+          if (hb < minCrownHB || hb > maxCrownHB) continue;
+          const ddx = bx - ax, ddy = by - ay, ddz = bz - az;
+          const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+          if (d2 > nearThreshSq || d2 < 0.04) continue;
+          const dLen = Math.sqrt(d2);
+          const invD = 1 / dLen;
+          const fwdDot = (ddx * tx + ddy * ty + ddz * tz) * invD;
+          // Ignore perpendicular/backwards interpenetrating vertex pairs on tight contacts
+          if (fwdDot < 0.35) continue;
+          const w = fwdDot / (0.25 + d2);
+          sdx += ddx * invD * w;
+          sdy += ddy * invD * w;
+          sdz += ddz * invD * w;
+          sW += w;
+        }
+      }
+      if (sW > 0) {
+        const dpS = sdx * pullDir.x + sdy * pullDir.y + sdz * pullDir.z;
+        let lx = sdx - dpS * pullDir.x;
+        let ly = sdy - dpS * pullDir.y;
+        let lz = sdz - dpS * pullDir.z;
+        const lLen = Math.hypot(lx, ly, lz);
+        if (lLen > 1e-4) {
+          lx /= lLen;
+          ly /= lLen;
+          lz /= lLen;
+          const alignCos = lx * tx + ly * ty + lz * tz;
+          // Accept seam-aligned tangent when consistent with A->B direction (within ~38 deg)
+          if (alignCos > 0.78) {
+            const blend = 0.78;
+            let bxT = tx * (1 - blend) + lx * blend;
+            let byT = ty * (1 - blend) + ly * blend;
+            let bzT = tz * (1 - blend) + lz * blend;
+            const bTLen = Math.hypot(bxT, byT, bzT);
+            if (bTLen > 1e-4) {
+              tx = bxT / bTLen;
+              ty = byT / bTLen;
+              tz = bzT / bTLen;
+            }
+          }
+        }
+      }
+    }
 
     // Outward buccal normal = cross(pullDir, tangent), flipped away from archFocus
     let bxN = pullDir.y * tz - pullDir.z * ty;
@@ -2182,6 +2886,94 @@ export function hasEnamelOnBothSides(
   return true;
 }
 
+/**
+ * Recovers distinct segmented tooth IDs (toothIdA, toothIdB) on both sides of a tracked
+ * or carried-over contact when watershed/gap detection did not match it directly on Stage N.
+ * Prevents stage-to-stage sawtooth area flips caused by falling back to unsegmented `cs < 0`.
+ */
+export function resolveToothPairMetaForContact(
+  geometry: BufferGeometry,
+  rayField: ArchRaycastField,
+  c: DetectedContact,
+): SegmentedContactMeta | null {
+  const pos = geometry.getAttribute("position") as BufferAttribute | undefined;
+  if (!pos || rayField.teeth.length < 2) return null;
+  const index = geometry.getIndex();
+  const [px, py, pz] = c.position;
+  const eH = rayField.pullDir;
+  const tan = new Vector3(c.normal[0], c.normal[1], c.normal[2]);
+  tan.addScaledVector(eH, -tan.dot(eH));
+  if (tan.lengthSq() < 1e-5) return null;
+  tan.normalize();
+
+  const u = px * rayField.uAxis.x + py * rayField.uAxis.y + pz * rayField.uAxis.z;
+  const v = px * rayField.vAxis.x + py * rayField.vAxis.y + pz * rayField.vAxis.z;
+  const { enamelCellSize, enamelCellNu, enamelCellNv, enamelCellOffsets, enamelCellTris, u0, v0 } = rayField;
+  const R = 3.6;
+  const ciMin = Math.max(0, Math.floor((u - R - u0) / enamelCellSize));
+  const ciMax = Math.min(enamelCellNu - 1, Math.floor((u + R - u0) / enamelCellSize));
+  const cjMin = Math.max(0, Math.floor((v - R - v0) / enamelCellSize));
+  const cjMax = Math.min(enamelCellNv - 1, Math.floor((v + R - v0) / enamelCellSize));
+
+  const leftCounts = new Map<number, number>();
+  const rightCounts = new Map<number, number>();
+  const triToothId = rayField.segmentation.triToothId;
+  for (let ci = ciMin; ci <= ciMax; ci++) {
+    for (let cj = cjMin; cj <= cjMax; cj++) {
+      const cell = ci * enamelCellNv + cj;
+      const start = enamelCellOffsets[cell]!;
+      const end = enamelCellOffsets[cell + 1]!;
+      for (let idx = start; idx < end; idx++) {
+        const t = enamelCellTris[idx]!;
+        const tid = triToothId[t] ?? -1;
+        if (tid < 0) continue;
+        const i0 = index ? index.getX(t * 3) : t * 3;
+        const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+        const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+        const cx = (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3 - px;
+        const cy = (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3 - py;
+        const cz = (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3 - pz;
+        const s = cx * tan.x + cy * tan.y + cz * tan.z;
+        if (Math.abs(s) > 3.0) continue;
+        if (s < -0.18) {
+          leftCounts.set(tid, (leftCounts.get(tid) ?? 0) + 1);
+        } else if (s > 0.18) {
+          rightCounts.set(tid, (rightCounts.get(tid) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  let bestA = -1, bestACnt = 0;
+  leftCounts.forEach((cnt, tid) => {
+    if (cnt > bestACnt) { bestACnt = cnt; bestA = tid; }
+  });
+  let bestB = -1, bestBCnt = 0;
+  rightCounts.forEach((cnt, tid) => {
+    if (cnt > bestBCnt) { bestBCnt = cnt; bestB = tid; }
+  });
+  if (bestA < 0 || bestB < 0 || bestA === bestB || bestACnt < 8 || bestBCnt < 8) {
+    return null;
+  }
+
+  let bxN = eH.y * tan.z - eH.z * tan.y;
+  let byN = eH.z * tan.x - eH.x * tan.z;
+  let bzN = eH.x * tan.y - eH.y * tan.x;
+  const bLen = Math.hypot(bxN, byN, bzN) || 1;
+  bxN /= bLen; byN /= bLen; bzN /= bLen;
+  const nU = bxN * rayField.uAxis.x + byN * rayField.uAxis.y + bzN * rayField.uAxis.z;
+  const nV = bxN * rayField.vAxis.x + byN * rayField.vAxis.y + bzN * rayField.vAxis.z;
+  if ((u - rayField.archFocusU) * nU + (v - rayField.archFocusV) * nV < 0) {
+    bxN = -bxN; byN = -byN; bzN = -bzN;
+  }
+  return {
+    toothIdA: bestA,
+    toothIdB: bestB,
+    tangent: [tan.x, tan.y, tan.z],
+    buccalNormal: [bxN, byN, bzN],
+  };
+}
+
 export function reconcileSegmentedContacts(
   existingContacts: DetectedContact[],
   segmentedGaps: SegmentedGapInfo[],
@@ -2189,13 +2981,14 @@ export function reconcileSegmentedContacts(
   archBounds?: { minX: number; maxX: number; minZ: number; maxZ: number },
   geometry?: BufferGeometry,
   rayField?: ArchRaycastField,
+  lockCanonicalTopology = false,
 ): {
   contacts: DetectedContact[];
   metaByKey: Map<string, SegmentedContactMeta>;
 } {
   // Prune phantom legacy markers located over empty extraction sockets (one side has no enamel)
   const validExisting =
-    geometry && rayField && rayField.segmentation.enamelTriCount > 100
+    !lockCanonicalTopology && geometry && rayField && rayField.segmentation.enamelTriCount > 100
       ? existingContacts.filter((c) => hasEnamelOnBothSides(geometry, rayField, c))
       : existingContacts;
   const merged: DetectedContact[] = validExisting.map((c, idx) => ({ ...c, index: idx }));
@@ -2232,11 +3025,51 @@ export function reconcileSegmentedContacts(
       matchedExisting.add(bestIdx);
       seenSegPairs.add(pKey);
       const c = merged[bestIdx]!;
+      let finalPos: [number, number, number] = c.position;
+      let finalTan: [number, number, number] = c.normal;
+
       if (trustSegPositions) {
+        if (lockCanonicalTopology) {
+          // Smoothly blend segmented gap position & tangent with the temporally-tracked contact
+          // (clamped to <=0.55 mm shift and <=8 deg swing) so posterior molars like 26-27 never
+          // flip palatal/buccal angles between adjacent aligner stages!
+          const dxG = gap.position[0] - c.position[0];
+          const dyG = gap.position[1] - c.position[1];
+          const dzG = gap.position[2] - c.position[2];
+          const dG = Math.hypot(dxG, dyG, dzG);
+          const posAlpha = 0.35;
+          const posScale = dG > 0.55 ? (0.55 / dG) * posAlpha : posAlpha;
+          finalPos = [
+            c.position[0] + dxG * posScale,
+            c.position[1] + dyG * posScale,
+            c.position[2] + dzG * posScale,
+          ];
+
+          let gTx = gap.tangent[0], gTy = gap.tangent[1], gTz = gap.tangent[2];
+          let cTx = c.normal[0], cTy = c.normal[1], cTz = c.normal[2];
+          const gLen = Math.hypot(gTx, gTy, gTz) || 1;
+          const cLen = Math.hypot(cTx, cTy, cTz) || 1;
+          gTx /= gLen; gTy /= gLen; gTz /= gLen;
+          cTx /= cLen; cTy /= cLen; cTz /= cLen;
+          if (gTx * cTx + gTy * cTy + gTz * cTz < 0) {
+            gTx = -gTx; gTy = -gTy; gTz = -gTz;
+          }
+          // Blend 35% toward segmented tangent while strictly respecting tracked stability
+          let bTx = cTx * 0.65 + gTx * 0.35;
+          let bTy = cTy * 0.65 + gTy * 0.35;
+          let bTz = cTz * 0.65 + gTz * 0.35;
+          const bLen = Math.hypot(bTx, bTy, bTz) || 1;
+          bTx /= bLen; bTy /= bLen; bTz /= bLen;
+          finalTan = [bTx, bTy, bTz];
+        } else {
+          finalPos = gap.position;
+          finalTan = gap.tangent;
+        }
         merged[bestIdx] = {
           ...c,
-          position: gap.position,
-          normal: gap.tangent,
+          position: finalPos,
+          normal: finalTan,
+          clearanceMm: gap.clearanceMm,
           apexY: gap.apexY,
           baseY: gap.baseY,
         };
@@ -2244,10 +3077,11 @@ export function reconcileSegmentedContacts(
       metaByKey.set(c.contactKey, {
         toothIdA: gap.toothIdA,
         toothIdB: gap.toothIdB,
-        tangent: gap.tangent,
+        tangent: finalTan,
         buccalNormal: gap.buccalNormal,
       });
     } else {
+      if (lockCanonicalTopology) continue;
       if (seenSegPairs.has(pKey)) continue;
       seenSegPairs.add(pKey);
 
@@ -2283,13 +3117,20 @@ export function reconcileSegmentedContacts(
       }
 
       // Check spatial proximity against all already-merged contacts before synthesizing,
-      // so we never duplicate an existing contact AND never drop a genuinely distinct embrasure on FDI key collision.
+      // and never spawn a duplicate `-2` contact when the exact same tooth pair already exists within 5.2 mm
+      // (fixes Muhsina U 11-12-2 / Muhsina L 32-33-2 Stage-1 duplicates).
       let nearExisting = false;
+      let nearestAnyDistSq = Infinity;
+      const candPairFwd = `${toothA}-${toothB}`;
+      const candPairRev = `${toothB}-${toothA}`;
       for (let mi = 0; mi < merged.length; mi++) {
         const mc = merged[mi]!;
         const mdx = mc.position[0] - gap.position[0];
         const mdz = mc.position[2] - gap.position[2];
-        if (mdx * mdx + mdz * mdz < 3.2 * 3.2) {
+        const d2 = mdx * mdx + mdz * mdz;
+        if (d2 < nearestAnyDistSq) nearestAnyDistSq = d2;
+        const samePair = mc.contactKey === candPairFwd || mc.contactKey === candPairRev;
+        if (d2 < 3.2 * 3.2 || (samePair && d2 < 5.2 * 5.2)) {
           nearExisting = true;
           break;
         }
@@ -2298,17 +3139,36 @@ export function reconcileSegmentedContacts(
 
       let baseKey = `${toothA}-${toothB}`;
       if (usedKeys.has(baseKey) || usedKeys.has(`${toothB}-${toothA}`)) {
-        // Try next distal FDI number in the same quadrant before falling back to an indexed suffix
+        // Try adjacent free FDI neighbor keys (mesial first, then midline, then distal)
+        // so real anterior contacts like Aibel Upper 12-11 never get dropped when 12-13 is taken!
         const quad = Math.floor(toothA / 10);
+        const minDig = Math.min(toothA % 10, toothB % 10);
         const maxDig = Math.max(toothA % 10, toothB % 10);
-        const candA = quad * 10 + maxDig;
-        const candB = quad * 10 + Math.min(8, maxDig + 1);
-        const candKey = candA !== candB ? `${candA}-${candB}` : "";
-        if (candKey && !usedKeys.has(candKey) && !usedKeys.has(`${candB}-${candA}`)) {
-          toothA = candA;
-          toothB = candB;
-          baseKey = candKey;
-        } else {
+        const altPairs: Array<[number, number]> = [];
+        if (minDig >= 2) {
+          altPairs.push([quad * 10 + minDig - 1, quad * 10 + minDig]);
+        } else if (minDig === 1) {
+          altPairs.push(isUpper ? [11, 21] : [31, 41]);
+        }
+        if (maxDig < 8) {
+          altPairs.push([quad * 10 + maxDig, quad * 10 + maxDig + 1]);
+        }
+        let assigned = false;
+        for (let ai = 0; ai < altPairs.length; ai++) {
+          const [candA, candB] = altPairs[ai]!;
+          const candKey = `${candA}-${candB}`;
+          if (!usedKeys.has(candKey) && !usedKeys.has(`${candB}-${candA}`)) {
+            toothA = candA;
+            toothB = candB;
+            baseKey = candKey;
+            assigned = true;
+            break;
+          }
+        }
+        if (!assigned) {
+          // Only skip a duplicate anterior `-2` fallback if it sits within 4.0 mm of an existing
+          // contact; a genuine segmented tooth gap >= 4.0 mm away must NEVER be dropped!
+          if (toothA % 10 <= 3 && toothB % 10 <= 3 && nearestAnyDistSq < 4.0 * 4.0) continue;
           let suffix = 2;
           while (usedKeys.has(`${baseKey}-${suffix}`)) suffix++;
           baseKey = `${baseKey}-${suffix}`;
@@ -2343,6 +3203,20 @@ export function reconcileSegmentedContacts(
     }
   }
 
+  // Recover segmented toothIdA/toothIdB for unmatched legacy contacts BEFORE ordering so we know
+  // which ones genuinely bridge two distinct un-covered teeth vs phantom retromolar gum contacts!
+  if (geometry && rayField && rayField.teeth.length >= 2) {
+    for (let i = 0; i < origExistingCount; i++) {
+      if (matchedExisting.has(i)) continue;
+      const c = merged[i]!;
+      if (metaByKey.has(c.contactKey)) continue;
+      const recovered = resolveToothPairMetaForContact(geometry, rayField, c);
+      if (recovered) {
+        metaByKey.set(c.contactKey, recovered);
+      }
+    }
+  }
+
   // Prioritize segmented tooth-pair contacts ahead of unmatched legacy contacts so deduplication
   // always keeps the exact segmented gap (with toothIdA/toothIdB & tangent) and drops stacked
   // legacy duplicates on crowded lower incisors.
@@ -2354,18 +3228,35 @@ export function reconcileSegmentedContacts(
   }
   const segCount = ordered.length;
   for (let i = 0; i < origExistingCount; i++) {
-    if (!matchedExisting.has(i)) {
-      ordered.push(merged[i]!);
+    if (matchedExisting.has(i)) continue;
+    const c = merged[i]!;
+    // On cleanly segmented Stage-1 arches (`segCount >= 8`), never let an unmatched legacy
+    // contact without two distinct un-covered segmented teeth spawn phantom wax behind the
+    // terminal molar (e.g. Aibel Upper 26-27 retromolar pad / Niya 17-18-2).
+    if (!lockCanonicalTopology && segCount >= 8 && rayField && rayField.teeth.length >= 8) {
+      const rec = metaByKey.get(c.contactKey);
+      if (!rec || rec.toothIdA === rec.toothIdB) continue;
+      const recPairKey = `${Math.min(rec.toothIdA, rec.toothIdB)}-${Math.max(rec.toothIdA, rec.toothIdB)}`;
+      if (seenSegPairs.has(recPairKey)) continue;
+      seenSegPairs.add(recPairKey);
     }
+    ordered.push(c);
   }
 
   // Deduplicate spatially overlapping contacts (< 3.4 mm for unmatched legacy vs segmented,
-  // < 2.8 mm otherwise) so crowded lower incisors never stack duplicate wedges on one embrasure.
+  // < 1.75 mm on crowded lower segmented gaps / < 2.1 mm upper so tight crowded lower incisors
+  // like 31-32, 32-33, 41-31 never drop!).
   const deduped: DetectedContact[] = [];
   for (let i = 0; i < ordered.length; i++) {
     const c = ordered[i]!;
     const isUnmatchedLegacy = i >= segCount;
-    const minDist = isUnmatchedLegacy && segCount >= 8 ? 3.8 : 2.8;
+    const minDist = lockCanonicalTopology
+      ? 1.6
+      : isUnmatchedLegacy && segCount >= 8
+        ? 3.4
+        : !isUpper
+          ? 1.75
+          : 2.1;
     const minDistSq = minDist * minDist;
     let dup = false;
     for (let j = 0; j < deduped.length; j++) {
@@ -2406,29 +3297,11 @@ export interface FlushInterproximalMeshResult {
   readonly validation: BlockoutValidationReport | null;
 }
 
-function interpolateSmallProfileGaps(arr: Float32Array, isMin: boolean): void {
-  const n = arr.length;
-  for (let i = 1; i < n - 1; i++) {
-    if (!Number.isFinite(arr[i]!)) {
-      let left = i - 1;
-      while (left >= 0 && !Number.isFinite(arr[left]!)) left--;
-      let right = i + 1;
-      while (right < n && !Number.isFinite(arr[right]!)) right++;
-      if (left >= 0 && right < n && right - left <= 3) {
-        const t = (i - left) / (right - left);
-        const lv = arr[left]!;
-        const rv = arr[right]!;
-        arr[i] = isMin ? Math.min(lv, rv) * (1 - t) + rv * t : lv * (1 - t) + rv * t;
-      }
-    }
-  }
-}
-
 /**
- * Generates a smooth, watertight 3D SDF blockout wedge for one interproximal gap
- * using true per-tooth boundaries (Tooth A vs Tooth B), gumline seating, occlusal
- * clearance capping, attachment preservation, and a flush supporting-tangent bridge
- * across both buccal and lingual embrasures (0.00 mm middle dip at default >= 0.60 mm).
+ * Generates a smooth, watertight parametric CAD blockout wedge for one interproximal gap
+ * using exact horizontal triangle-slice Tooth A vs Tooth B proximal wall envelopes,
+ * smooth C2 occlusal capping strictly below physical contacts, stepped-incisor non-plastering
+ * clamping, deep papilla seating, and attachment exclusion.
  */
 export function generateFlushInterproximalGapMesh(
   geometry: BufferGeometry,
@@ -2436,1304 +3309,20 @@ export function generateFlushInterproximalGapMesh(
   contact: DetectedContact,
   options: FlushInterproximalMeshOptions = {},
 ): FlushInterproximalMeshResult | null {
-  const thicknessMm = Math.max(0.10, Math.min(1.50, options.thicknessMm ?? 0.60));
-  const voxelStep = Math.max(0.11, Math.min(0.24, options.voxelStepMm ?? 0.16));
-  const { pullDir, teeth, toothMap, toothTriOffsets, toothTriIds, attachmentTris } = rayField;
-
-  let px = contact.position[0];
-  let py = contact.position[1];
-  let pz = contact.position[2];
-
-  // Local frame: eH = pullDir, eS = A->B arch tangent (contact.normal carries tangent in DetectedContact),
-  // eB = outward buccal normal perpendicular to eS and eH, pointing away from arch interior focus.
-  const eH = pullDir.clone().normalize();
-  const tanSrc = options.tangent ?? contact.normal;
-  const eS = new Vector3(tanSrc[0], tanSrc[1], tanSrc[2]);
-  eS.addScaledVector(eH, -eS.dot(eH));
-  if (eS.lengthSq() < 1e-5) {
-    // Fallback tangent perpendicular to radial direction from arch focus
-    const rad = new Vector3(px, py, pz).sub(
-      rayField.uAxis.clone().multiplyScalar(rayField.archFocusU).addScaledVector(rayField.vAxis, rayField.archFocusV),
-    );
-    rad.addScaledVector(eH, -rad.dot(eH));
-    eS.crossVectors(eH, rad);
-  }
-  eS.normalize();
-
-  const eB = new Vector3().crossVectors(eH, eS).normalize();
-  const cU = px * rayField.uAxis.x + py * rayField.uAxis.y + pz * rayField.uAxis.z;
-  const cV = px * rayField.vAxis.x + py * rayField.vAxis.y + pz * rayField.vAxis.z;
-  const bU = eB.x * rayField.uAxis.x + eB.y * rayField.uAxis.y + eB.z * rayField.uAxis.z;
-  const bV = eB.x * rayField.vAxis.x + eB.y * rayField.vAxis.y + eB.z * rayField.vAxis.z;
-  if ((cU - rayField.archFocusU) * bU + (cV - rayField.archFocusV) * bV < 0) {
-    eB.negate();
-  }
-
-  // Segmentation-independent local Tooth A (s < 0) / Tooth B (s > 0) split around the contact
-  // plane. Connected-component tooth IDs merge touching crowns on single-mesh scans, so the
-  // flush chord is built from all enamel within a local window split by the contact plane.
-  const pos = geometry.getAttribute("position") as BufferAttribute;
-  const index = geometry.getIndex();
-  void teeth; void toothMap; void toothTriOffsets; void toothTriIds;
-
-  let cS = px * eS.x + py * eS.y + pz * eS.z;
-  const cB = px * eB.x + py * eB.y + pz * eB.z;
-
-  const isAnt = options.isAnterior ??
-    (Math.abs(contact.toothA % 10) <= 3 && Math.abs(contact.toothB % 10) <= 3);
-
-  const sHalfSpan = 3.0;
-  const ds = 0.14;
-  const nS = Math.round((2 * sHalfSpan) / ds) + 1;
-  const sProfMin = -sHalfSpan;
-  const bWindow = isAnt ? 5.8 : 9.5;
-
-  let midU = px * rayField.uAxis.x + py * rayField.uAxis.y + pz * rayField.uAxis.z;
-  let midV = px * rayField.vAxis.x + py * rayField.vAxis.y + pz * rayField.vAxis.z;
-
-  // Pass 1: collect deduplicated local enamel triangles and 7 sample points per triangle
-  const triVerts: number[] = [];
-  const smpS: number[] = [];
-  const smpB: number[] = [];
-  const smpH: number[] = [];
-  const smpOwner: number[] = [];
-  {
-    const { enamelCellSize, enamelCellNu, enamelCellNv, enamelCellOffsets, enamelCellTris, u0, v0 } = rayField;
-    const triToothId = rayField.segmentation.triToothId;
-    const seenTris = new Set<number>();
-    const R = Math.hypot(sHalfSpan + 1.5, bWindow + 0.5);
-    const ciMin = Math.max(0, Math.floor((midU - R - u0) / enamelCellSize));
-    const ciMax = Math.min(enamelCellNu - 1, Math.floor((midU + R - u0) / enamelCellSize));
-    const cjMin = Math.max(0, Math.floor((midV - R - v0) / enamelCellSize));
-    const cjMax = Math.min(enamelCellNv - 1, Math.floor((midV + R - v0) / enamelCellSize));
-    for (let ci = ciMin; ci <= ciMax; ci++) {
-      for (let cj = cjMin; cj <= cjMax; cj++) {
-        const cell = ci * enamelCellNv + cj;
-        const start = enamelCellOffsets[cell]!;
-        const end = enamelCellOffsets[cell + 1]!;
-        for (let idx = start; idx < end; idx++) {
-          const t = enamelCellTris[idx]!;
-          if (seenTris.has(t)) continue;
-          seenTris.add(t);
-          const tId = triToothId[t]!;
-          const i0 = index ? index.getX(t * 3) : t * 3;
-          const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
-          const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
-          const x0 = pos.getX(i0), y0 = pos.getY(i0), z0 = pos.getZ(i0);
-          const x1 = pos.getX(i1), y1 = pos.getY(i1), z1 = pos.getZ(i1);
-          const x2 = pos.getX(i2), y2 = pos.getY(i2), z2 = pos.getZ(i2);
-          const gx = (x0 + x1 + x2) / 3 - px;
-          const gy = (y0 + y1 + y2) / 3 - py;
-          const gz = (z0 + z1 + z2) / 3 - pz;
-          const gs = gx * eS.x + gy * eS.y + gz * eS.z;
-          if (Math.abs(gs) > sHalfSpan + 1.5) continue;
-          const gb = gx * eB.x + gy * eB.y + gz * eB.z;
-          if (Math.abs(gb) > bWindow) continue;
-          const r0x = x0 - px, r0y = y0 - py, r0z = z0 - pz;
-          const r1x = x1 - px, r1y = y1 - py, r1z = z1 - pz;
-          const r2x = x2 - px, r2y = y2 - py, r2z = z2 - pz;
-          const s0v = r0x * eS.x + r0y * eS.y + r0z * eS.z;
-          const b0v = r0x * eB.x + r0y * eB.y + r0z * eB.z;
-          const h0v = x0 * eH.x + y0 * eH.y + z0 * eH.z;
-          const s1v = r1x * eS.x + r1y * eS.y + r1z * eS.z;
-          const b1v = r1x * eB.x + r1y * eB.y + r1z * eB.z;
-          const h1v = x1 * eH.x + y1 * eH.y + z1 * eH.z;
-          const s2v = r2x * eS.x + r2y * eS.y + r2z * eS.z;
-          const b2v = r2x * eB.x + r2y * eB.y + r2z * eB.z;
-          const h2v = x2 * eH.x + y2 * eH.y + z2 * eH.z;
-          triVerts.push(s0v, b0v, h0v, s1v, b1v, h1v, s2v, b2v, h2v);
-          const sPts = [s0v, s1v, s2v, (s0v + s1v) * 0.5, (s1v + s2v) * 0.5, (s2v + s0v) * 0.5, gs];
-          const bPts = [b0v, b1v, b2v, (b0v + b1v) * 0.5, (b1v + b2v) * 0.5, (b2v + b0v) * 0.5, gb];
-          const hPts = [h0v, h1v, h2v, (h0v + h1v) * 0.5, (h1v + h2v) * 0.5, (h2v + h0v) * 0.5, (h0v + h1v + h2v) / 3];
-          for (let k = 0; k < 7; k++) {
-            const sv = sPts[k]!;
-            if (sv < sProfMin - 1.2 || sv > sHalfSpan + 1.2) continue;
-            smpS.push(sv);
-            smpB.push(bPts[k]!);
-            smpH.push(hPts[k]!);
-            smpOwner.push(tId);
-          }
-        }
-      }
-    }
-  }
-  if (smpS.length < 40) { flushGapFailReason = "few-samples"; return null; }
-
-  let locMinH = Infinity, locMaxH = -Infinity;
-  let proxMinH = Infinity;
-  for (let i = 0; i < smpH.length; i++) {
-    const hv = smpH[i]!;
-    if (hv < locMinH) locMinH = hv;
-    if (hv > locMaxH) locMaxH = hv;
-    if (Math.abs(smpS[i]!) <= 1.25 && hv < proxMinH) {
-      proxMinH = hv;
-    }
-  }
-  if (!Number.isFinite(proxMinH)) proxMinH = locMinH;
-
-  // Determine if distinct per-tooth IDs cleanly separate overlapping crowns (e.g. Muhsina U 12-11)
-  let useExplicitIds = false;
-  let expIdA = -1;
-  let expIdB = -1;
-  if (
-    options.toothIdA !== undefined &&
-    options.toothIdB !== undefined &&
-    options.toothIdA >= 0 &&
-    options.toothIdB >= 0 &&
-    options.toothIdA !== options.toothIdB
-  ) {
-    let sumSA = 0, cntA = 0, sumSB = 0, cntB = 0;
-    for (let i = 0; i < smpS.length; i++) {
-      const sv = smpS[i]!;
-      if (Math.abs(sv) > 2.6) continue;
-      if (smpOwner[i] === options.toothIdA) { sumSA += sv; cntA++; }
-      else if (smpOwner[i] === options.toothIdB) { sumSB += sv; cntB++; }
-    }
-    if (cntA >= 15 && cntB >= 15) {
-      useExplicitIds = true;
-      const meanA = sumSA / cntA;
-      const meanB = sumSB / cntB;
-      if (meanA <= meanB) {
-        expIdA = options.toothIdA;
-        expIdB = options.toothIdB;
-      } else {
-        expIdA = options.toothIdB;
-        expIdB = options.toothIdA;
-      }
-      // Re-center mesiodistal origin (s = 0) onto the true seam between Tooth A & Tooth B
-      // while preserving the user's buccal-lingual (b) placement so dragging a marker slightly
-      // onto one crown never kills the wax by drifting off-seam.
-      let maxSA = -Infinity;
-      let minSB = Infinity;
-      for (let i = 0; i < smpS.length; i++) {
-        const sv = smpS[i]!;
-        if (Math.abs(sv) > 2.6) continue;
-        if (smpOwner[i] === expIdA && sv > maxSA) maxSA = sv;
-        else if (smpOwner[i] === expIdB && sv < minSB) minSB = sv;
-      }
-      if (Number.isFinite(maxSA) && Number.isFinite(minSB)) {
-        const seamShift = (maxSA + minSB) * 0.5;
-        if (Math.abs(seamShift) > 0.25 && Math.abs(seamShift) <= 2.2) {
-          px += seamShift * eS.x;
-          py += seamShift * eS.y;
-          pz += seamShift * eS.z;
-          cS += seamShift;
-          for (let i = 0; i < smpS.length; i++) smpS[i] = smpS[i]! - seamShift;
-          for (let i = 0; i < triVerts.length; i += 3) triVerts[i] = triVerts[i]! - seamShift;
-          midU = px * rayField.uAxis.x + py * rayField.uAxis.y + pz * rayField.uAxis.z;
-          midV = px * rayField.vAxis.x + py * rayField.vAxis.y + pz * rayField.vAxis.z;
-        }
-      }
-    }
-  }
-
-  // For unsegmented arches, refine longitudinal origin onto deepest local V-embrasure waist
-  if (!useExplicitIds) {
-    const nW = 29; // s in [-2.8, +2.8] at 0.20mm
-    const wMinB = new Float32Array(nW).fill(Infinity);
-    const wMaxB = new Float32Array(nW).fill(-Infinity);
-    const hGate = locMinH + (locMaxH - locMinH) * 0.25;
-    for (let i = 0; i < smpS.length; i++) {
-      if (smpH[i]! < hGate) continue;
-      const wi = Math.round((smpS[i]! + 2.8) / 0.20);
-      if (wi < 0 || wi >= nW) continue;
-      const bv = smpB[i]!;
-      if (bv < wMinB[wi]!) wMinB[wi] = bv;
-      if (bv > wMaxB[wi]!) wMaxB[wi] = bv;
-    }
-    const wArr = new Float32Array(nW).fill(NaN);
-    let firstValidW = -1, lastValidW = -1;
-    for (let wi = 0; wi < nW; wi++) {
-      if (wMaxB[wi]! > wMinB[wi]!) {
-        wArr[wi] = wMaxB[wi]! - wMinB[wi]!;
-        if (firstValidW < 0) firstValidW = wi;
-        lastValidW = wi;
-      }
-    }
-    const centerWi = Math.floor(nW / 2);
-    const centerW = Number.isFinite(wArr[centerWi]!) ? wArr[centerWi]! : 99;
-    let bestWi = centerWi;
-    let bestW = centerW;
-    if (firstValidW >= 0 && lastValidW > firstValidW + 4) {
-      const lo = Math.max(firstValidW + 2, 4);
-      const hi = Math.min(lastValidW - 2, nW - 5);
-      for (let wi = lo; wi <= hi; wi++) {
-        const wv = Number.isFinite(wArr[wi]!) ? wArr[wi]! : 0;
-        if (wv < bestW - 0.35 && wv < centerW - 0.45) {
-          bestW = wv;
-          bestWi = wi;
-        }
-      }
-    }
-    const sShift = (bestWi - centerWi) * 0.20;
-    if (Math.abs(sShift) > 0.25) {
-      px += sShift * eS.x;
-      py += sShift * eS.y;
-      pz += sShift * eS.z;
-      cS += sShift;
-      for (let i = 0; i < smpS.length; i++) smpS[i] = smpS[i]! - sShift;
-      for (let i = 0; i < triVerts.length; i += 3) triVerts[i] = triVerts[i]! - sShift;
-      midU = px * rayField.uAxis.x + py * rayField.uAxis.y + pz * rayField.uAxis.z;
-      midV = px * rayField.vAxis.x + py * rayField.vAxis.y + pz * rayField.vAxis.z;
-    }
-  }
-
-  const gumAtCenter = Math.max(
-    samplePapillaPeakH(rayField, midU, midV, locMinH, 1.1),
-    locMinH - 0.45,
-  );
-  // Gate marginal ridge height sampling strictly above cervical root bulges so tilted teeth don't collapse the ceiling
-  const ridgeMinHGate = gumAtCenter + Math.max(0.6, (locMaxH - gumAtCenter) * 0.35);
-
-  const hBandMin = Math.min(gumAtCenter, locMinH) - 0.6;
-  const hBandMax = locMaxH + 0.5;
-  const dh = 0.20;
-  const nH = Math.max(8, Math.ceil((hBandMax - hBandMin) / dh) + 1);
-
-  const profLen = nS * nH;
-  const bMaxA = new Float32Array(profLen).fill(-Infinity);
-  const bMinA = new Float32Array(profLen).fill(Infinity);
-  const bMaxB = new Float32Array(profLen).fill(-Infinity);
-  const bMinB = new Float32Array(profLen).fill(Infinity);
-
-  // Per-(b) occlusal profile strictly along proximal marginal ridges (|s| <= ridgeSReach, above cervical bulge)
-  const dbCeil = 0.25;
-  const ceilBMin = -bWindow;
-  const nCeilB = Math.round((2 * bWindow) / dbCeil) + 1;
-  const ceilProfHA = new Float32Array(nCeilB).fill(-Infinity);
-  const ceilProfHB = new Float32Array(nCeilB).fill(-Infinity);
-
-  let shoulderMaxHA = -Infinity;
-  let shoulderMaxHB = -Infinity;
-  let ridgeMaxBucA = -Infinity;
-  let ridgeMaxBucB = -Infinity;
-  let globalMinB = Infinity;
-  let globalMaxB = -Infinity;
-  const thickExtra = Math.max(0, thicknessMm - 0.65);
-  const shReach = (isAnt ? 1.24 : 1.54) + thickExtra * 0.30;
-  const ridgeSReach = isAnt ? 0.85 : 0.92;
-
-  for (let i = 0; i < smpS.length; i++) {
-    const s = smpS[i]!, b = smpB[i]!, h = smpH[i]!;
-    if (s < sProfMin - 0.1 || s > sHalfSpan + 0.1) continue;
-    const ownId = smpOwner[i]!;
-    if (useExplicitIds && ownId !== expIdA && ownId !== expIdB) continue;
-    const isLeftA = useExplicitIds ? ownId === expIdA : s < 0;
-    const outMax = isLeftA ? bMaxA : bMaxB;
-    const outMin = isLeftA ? bMinA : bMinB;
-    const isBin = Math.max(0, Math.min(nS - 1, Math.round((s - sProfMin) / ds)));
-    const ihBin = Math.max(0, Math.min(nH - 1, Math.round((h - hBandMin) / dh)));
-    const pIdx = isBin * nH + ihBin;
-    if (b > outMax[pIdx]!) outMax[pIdx] = b;
-    if (b < outMin[pIdx]!) outMin[pIdx] = b;
-    if (Math.abs(s) <= shReach + 0.3) {
-      if (b > globalMaxB) globalMaxB = b;
-      if (b < globalMinB) globalMinB = b;
-    }
-    if (isLeftA && s >= -1.6 && s <= 0.45 && h > shoulderMaxHA) shoulderMaxHA = h;
-    if (!isLeftA && s >= -0.45 && s <= 1.6 && h > shoulderMaxHB) shoulderMaxHB = h;
-
-    if (
-      h >= ridgeMinHGate &&
-      ((isLeftA && s >= -ridgeSReach && s <= 0.30) || (!isLeftA && s <= ridgeSReach && s >= -0.30))
-    ) {
-      const ibCeil = Math.max(0, Math.min(nCeilB - 1, Math.round((b - ceilBMin) / dbCeil)));
-      if (isLeftA) {
-        if (h > ceilProfHA[ibCeil]!) ceilProfHA[ibCeil] = h;
-        if (b > ridgeMaxBucA) ridgeMaxBucA = b;
-      } else {
-        if (h > ceilProfHB[ibCeil]!) ceilProfHB[ibCeil] = h;
-        if (b > ridgeMaxBucB) ridgeMaxBucB = b;
-      }
-    }
-  }
-
-  if (!Number.isFinite(shoulderMaxHA) || !Number.isFinite(shoulderMaxHB)) {
-    flushGapFailReason = "no-shoulder";
-    return null;
-  }
-
-  const fillAndSmoothCeilProf = (arr: Float32Array, ridgePeak: number) => {
-    interpolateSmallProfileGaps(arr, false);
-    // Reject outlier cervical bulge hits far below the tooth's proximal marginal crest
-    const minValidRidge = ridgePeak - (isAnt ? 1.55 : 1.75);
-    for (let i = 0; i < arr.length; i++) {
-      if (Number.isFinite(arr[i]!) && arr[i]! < minValidRidge) arr[i] = minValidRidge;
-    }
-    // Gently extrapolate outside a stepped/narrow tooth's b-extent without plunging into cervical regions
-    for (let i = 1; i < arr.length; i++) {
-      if (!Number.isFinite(arr[i]!) && Number.isFinite(arr[i - 1]!)) {
-        arr[i] = Math.max(minValidRidge, arr[i - 1]! - 0.08);
-      }
-    }
-    for (let i = arr.length - 2; i >= 0; i--) {
-      if (!Number.isFinite(arr[i]!) && Number.isFinite(arr[i + 1]!)) {
-        arr[i] = Math.max(minValidRidge, arr[i + 1]! - 0.08);
-      }
-    }
-    for (let i = 0; i < arr.length; i++) {
-      if (!Number.isFinite(arr[i]!)) arr[i] = ridgePeak;
-    }
-    const tmp = new Float32Array(arr);
-    for (let pass = 0; pass < 3; pass++) {
-      tmp.set(arr);
-      for (let i = 1; i < arr.length - 1; i++) {
-        arr[i] = tmp[i - 1]! * 0.25 + tmp[i]! * 0.5 + tmp[i + 1]! * 0.25;
-      }
-    }
-  };
-  fillAndSmoothCeilProf(ceilProfHA, shoulderMaxHA);
-  fillAndSmoothCeilProf(ceilProfHB, shoulderMaxHB);
-
-  const occlusalClearanceMm = isAnt ? 0.54 : 0.68;
-  const maxCeilSkew = isAnt ? 0.18 : 0.34;
-  let globalCeilMax = -Infinity;
-  for (let i = 0; i < nCeilB; i++) {
-    const aRaw = ceilProfHA[i]! - occlusalClearanceMm;
-    const bRaw = ceilProfHB[i]! - occlusalClearanceMm;
-    const aClamp = Math.min(aRaw, bRaw + maxCeilSkew);
-    const bClamp = Math.min(bRaw, aRaw + maxCeilSkew);
-    ceilProfHA[i] = aClamp;
-    ceilProfHB[i] = bClamp;
-    globalCeilMax = Math.max(globalCeilMax, aClamp, bClamp);
-  }
-
-  // Anchor bottom of voxel grid deep enough to reach the curved buccal/palatal gingival scallop
-  // (Math.min ensures we always reach at least 2.2-2.4 mm below gumAtCenter instead of getting
-  // clamped at gumAtCenter - 0.85 into a flat horizontal shelf floating short of high gums!).
-  const hFloorBase = Math.min(
-    gumAtCenter - (isAnt ? 2.20 : 2.40),
-    locMinH - 0.85,
-  );
-  if (globalCeilMax <= hFloorBase + 0.40 || globalMaxB <= globalMinB + 0.4) {
-    flushGapFailReason = "ceil-or-width";
-    return null;
-  }
-
-  // Filter nearby attachment triangles so wax stays clear of attachments
-  const nearAttCenters: number[] = [];
-  for (let ai = 0; ai < attachmentTris.length; ai++) {
-    const t = attachmentTris[ai]!;
-    const i0 = index ? index.getX(t * 3) : t * 3;
-    const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
-    const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
-    const ax = (pos.getX(i0) + pos.getX(i1) + pos.getX(i2)) / 3;
-    const ay = (pos.getY(i0) + pos.getY(i1) + pos.getY(i2)) / 3;
-    const az = (pos.getZ(i0) + pos.getZ(i1) + pos.getZ(i2)) / 3;
-    const rx = ax - px, ry = ay - py, rz = az - pz;
-    const s = rx * eS.x + ry * eS.y + rz * eS.z;
-    if (Math.abs(s) > 4.2) continue;
-    const b = rx * eB.x + ry * eB.y + rz * eB.z;
-    const h = ax * eH.x + ay * eH.y + az * eH.z;
-    nearAttCenters.push(s, b, h);
-  }
-
-  // Pass 2: Build smooth, concave-free 2D Upper (Buccal) & Lower (Lingual) Convex Hulls per height slice
-  const reachBins = Math.max(3, Math.round(shReach / ds));
-  const cBin = Math.round((0 - sProfMin) / ds);
-  const sBinLo = Math.max(0, cBin - reachBins);
-  const sBinHi = Math.min(nS - 1, cBin + reachBins);
-  const nHullS = sBinHi - sBinLo + 1;
-
-  const hullBuc = new Float32Array(nH * nHullS).fill(-Infinity);
-  const hullLing = new Float32Array(nH * nHullS).fill(Infinity);
-  const sliceMinS = new Float32Array(nH).fill(-shReach);
-  const sliceMaxS = new Float32Array(nH).fill(shReach);
-  const sliceValid = new Uint8Array(nH);
-
-  const profBucA = new Float32Array(nS);
-  const profBucB = new Float32Array(nS);
-  const profLingA = new Float32Array(nS);
-  const profLingB = new Float32Array(nS);
-  const cross2D = (ox: number, oy: number, ax: number, ay: number, bx: number, by: number) =>
-    (ax - ox) * (by - oy) - (ay - oy) * (bx - ox);
-
-  for (let ih = 0; ih < nH; ih++) {
-    profBucA.fill(-Infinity);
-    profBucB.fill(-Infinity);
-    profLingA.fill(Infinity);
-    profLingB.fill(Infinity);
-    for (let is = sBinLo; is <= sBinHi; is++) {
-      let ba = bMaxA[is * nH + ih]!;
-      let bb = bMaxB[is * nH + ih]!;
-      let la = bMinA[is * nH + ih]!;
-      let lb = bMinB[is * nH + ih]!;
-      if (!Number.isFinite(ba) || !Number.isFinite(bb) || !Number.isFinite(la) || !Number.isFinite(lb)) {
-        const hLo = Math.max(0, ih - 1);
-        const hHi = Math.min(nH - 1, ih + 1);
-        for (let k = hLo; k <= hHi; k++) {
-          const idx = is * nH + k;
-          if (!Number.isFinite(ba) && bMaxA[idx]! > ba) ba = bMaxA[idx]!;
-          if (!Number.isFinite(bb) && bMaxB[idx]! > bb) bb = bMaxB[idx]!;
-          if (!Number.isFinite(la) && bMinA[idx]! < la) la = bMinA[idx]!;
-          if (!Number.isFinite(lb) && bMinB[idx]! < lb) lb = bMinB[idx]!;
-        }
-      }
-      profBucA[is] = ba;
-      profBucB[is] = bb;
-      profLingA[is] = la;
-      profLingB[is] = lb;
-    }
-
-    const ptsUpS: number[] = [];
-    const ptsUpB: number[] = [];
-    const ptsLoS: number[] = [];
-    const ptsLoB: number[] = [];
-    let hasLeft = false;
-    let hasRight = false;
-    let minSv = Infinity;
-    let maxSv = -Infinity;
-
-    for (let is = sBinLo; is <= sBinHi; is++) {
-      const sv = sProfMin + is * ds;
-      const mx = Math.max(profBucA[is]!, profBucB[is]!);
-      const mn = Math.min(profLingA[is]!, profLingB[is]!);
-      if (!Number.isFinite(mx) || !Number.isFinite(mn)) continue;
-      if (Number.isFinite(profBucA[is]!) && (useExplicitIds || sv <= -0.10)) hasLeft = true;
-      if (Number.isFinite(profBucB[is]!) && (useExplicitIds || sv >= 0.10)) hasRight = true;
-      if (sv < minSv) minSv = sv;
-      if (sv > maxSv) maxSv = sv;
-      ptsUpS.push(sv);
-      ptsUpB.push(mx);
-      ptsLoS.push(sv);
-      ptsLoB.push(mn);
-    }
-
-    if (!hasLeft || !hasRight || ptsUpS.length < 3 || maxSv - minSv < (isAnt ? 0.50 : 0.75)) continue;
-
-    const upChainIdx: number[] = [];
-    for (let i = 0; i < ptsUpS.length; i++) {
-      while (
-        upChainIdx.length >= 2 &&
-        cross2D(
-          ptsUpS[upChainIdx[upChainIdx.length - 2]!]!,
-          ptsUpB[upChainIdx[upChainIdx.length - 2]!]!,
-          ptsUpS[upChainIdx[upChainIdx.length - 1]!]!,
-          ptsUpB[upChainIdx[upChainIdx.length - 1]!]!,
-          ptsUpS[i]!,
-          ptsUpB[i]!,
-        ) >= 0
-      ) {
-        upChainIdx.pop();
-      }
-      upChainIdx.push(i);
-    }
-
-    const loChainIdx: number[] = [];
-    for (let i = 0; i < ptsLoS.length; i++) {
-      while (
-        loChainIdx.length >= 2 &&
-        cross2D(
-          ptsLoS[loChainIdx[loChainIdx.length - 2]!]!,
-          ptsLoB[loChainIdx[loChainIdx.length - 2]!]!,
-          ptsLoS[loChainIdx[loChainIdx.length - 1]!]!,
-          ptsLoB[loChainIdx[loChainIdx.length - 1]!]!,
-          ptsLoS[i]!,
-          ptsLoB[i]!,
-        ) <= 0
-      ) {
-        loChainIdx.pop();
-      }
-      loChainIdx.push(i);
-    }
-
-    const rowBase = ih * nHullS;
-    let cu = 0;
-    let cl = 0;
-    for (let j = 0; j < nHullS; j++) {
-      const sv = sProfMin + (sBinLo + j) * ds;
-      if (sv < minSv - ds * 0.5 || sv > maxSv + ds * 0.5) continue;
-      const sc = Math.max(minSv, Math.min(maxSv, sv));
-      while (cu + 2 < upChainIdx.length && ptsUpS[upChainIdx[cu + 1]!]! < sc) cu++;
-      while (cl + 2 < loChainIdx.length && ptsLoS[loChainIdx[cl + 1]!]! < sc) cl++;
-      const u0i = upChainIdx[cu]!, u1i = upChainIdx[Math.min(upChainIdx.length - 1, cu + 1)]!;
-      const du = ptsUpS[u1i]! - ptsUpS[u0i]!;
-      const uVal = du > 1e-4 ? ptsUpB[u0i]! + ((sc - ptsUpS[u0i]!) / du) * (ptsUpB[u1i]! - ptsUpB[u0i]!) : ptsUpB[u0i]!;
-
-      const l0i = loChainIdx[cl]!, l1i = loChainIdx[Math.min(loChainIdx.length - 1, cl + 1)]!;
-      const dl = ptsLoS[l1i]! - ptsLoS[l0i]!;
-      const lVal = dl > 1e-4 ? ptsLoB[l0i]! + ((sc - ptsLoS[l0i]!) / dl) * (ptsLoB[l1i]! - ptsLoB[l0i]!) : ptsLoB[l0i]!;
-
-      hullBuc[rowBase + j] = uVal;
-      hullLing[rowBase + j] = lVal;
-    }
-    sliceMinS[ih] = minSv;
-    sliceMaxS[ih] = maxSv;
-    sliceValid[ih] = 1;
-  }
-
-  let firstValid = -1;
-  for (let ih = 0; ih < nH; ih++) {
-    if (sliceValid[ih] === 1) { firstValid = ih; break; }
-  }
-  if (firstValid < 0) { flushGapFailReason = "no-valid-slice"; return null; }
-
-  const copyHullSlice = (dstIh: number, srcIh: number) => {
-    const dst = dstIh * nHullS;
-    const src = srcIh * nHullS;
-    for (let j = 0; j < nHullS; j++) {
-      hullBuc[dst + j] = hullBuc[src + j]!;
-      hullLing[dst + j] = hullLing[src + j]!;
-    }
-    sliceMinS[dstIh] = sliceMinS[srcIh]!;
-    sliceMaxS[dstIh] = sliceMaxS[srcIh]!;
-  };
-  for (let ih = firstValid - 1; ih >= 0; ih--) copyHullSlice(ih, ih + 1);
-  for (let ih = firstValid + 1; ih < nH; ih++) {
-    if (sliceValid[ih] === 0) copyHullSlice(ih, ih - 1);
-  }
-
-  const tmpBucH = new Float32Array(hullBuc);
-  const tmpLingH = new Float32Array(hullLing);
-  for (let ih = 1; ih < nH - 1; ih++) {
-    for (let j = 0; j < nHullS; j++) {
-      const idx = ih * nHullS + j;
-      const bM = tmpBucH[idx - nHullS]!, bC = tmpBucH[idx]!, bP = tmpBucH[idx + nHullS]!;
-      if (Number.isFinite(bM) && Number.isFinite(bC) && Number.isFinite(bP)) {
-        hullBuc[idx] = bM * 0.25 + bC * 0.5 + bP * 0.25;
-      }
-      const lM = tmpLingH[idx - nHullS]!, lC = tmpLingH[idx]!, lP = tmpLingH[idx + nHullS]!;
-      if (Number.isFinite(lM) && Number.isFinite(lC) && Number.isFinite(lP)) {
-        hullLing[idx] = lM * 0.25 + lC * 0.5 + lP * 0.25;
-      }
-    }
-  }
-  // 2 gentle horizontal passes along tooth-to-tooth width (s) remove single-bin silhouette kinks
-  for (let hPass = 0; hPass < 2; hPass++) {
-    tmpBucH.set(hullBuc);
-    tmpLingH.set(hullLing);
-    for (let ih = 0; ih < nH; ih++) {
-      const row = ih * nHullS;
-      for (let j = 1; j < nHullS - 1; j++) {
-        const idx = row + j;
-        const bL = tmpBucH[idx - 1]!, bC = tmpBucH[idx]!, bR = tmpBucH[idx + 1]!;
-        if (Number.isFinite(bL) && Number.isFinite(bC) && Number.isFinite(bR)) {
-          hullBuc[idx] = bL * 0.25 + bC * 0.5 + bR * 0.25;
-        }
-        const lL = tmpLingH[idx - 1]!, lC = tmpLingH[idx]!, lR = tmpLingH[idx + 1]!;
-        if (Number.isFinite(lL) && Number.isFinite(lC) && Number.isFinite(lR)) {
-          hullLing[idx] = lL * 0.25 + lC * 0.5 + lR * 0.25;
-        }
-      }
-    }
-  }
-
-  const minSB = -shReach;
-  const maxSB = shReach;
-  let localMinB = Infinity, localMaxB = -Infinity;
-  for (let ih = 0; ih < nH; ih++) {
-    const h = hBandMin + ih * dh;
-    if (h < hFloorBase - 0.3 || h > globalCeilMax + 0.3) continue;
-    const base = ih * nHullS;
-    for (let j = 0; j < nHullS; j++) {
-      const u = hullBuc[base + j]!, l = hullLing[base + j]!;
-      if (Number.isFinite(u) && u > localMaxB) localMaxB = u;
-      if (Number.isFinite(l) && l < localMinB) localMinB = l;
-    }
-  }
-  if (!Number.isFinite(localMinB) || !Number.isFinite(localMaxB)) {
-    localMinB = globalMinB;
-    localMaxB = globalMaxB;
-  } else {
-    localMinB = Math.max(globalMinB, localMinB - 0.20);
-    localMaxB = Math.min(globalMaxB, localMaxB + 0.20);
-  }
-  if (localMaxB <= localMinB + 0.35) {
-    flushGapFailReason = "ceil-or-width";
-    return null;
-  }
-
-  const vPad = voxelStep * 2;
-  const s0 = minSB - vPad;
-  const b0 = localMinB - vPad;
-  const h0 = hFloorBase - vPad * 2;
-  const nVs = Math.max(8, Math.ceil((maxSB - minSB + 2 * vPad) / voxelStep) + 1);
-  const nVb = Math.max(10, Math.ceil((localMaxB - localMinB + 2 * vPad) / voxelStep) + 1);
-  const nVh = Math.max(10, Math.ceil((globalCeilMax - hFloorBase + 4 * vPad) / voxelStep) + 1);
-
-  const phi = new Float32Array(nVs * nVb * nVh).fill(-voxelStep * 2);
-  const strideS = nVb * nVh;
-  const strideB = nVh;
-
-  // Rasterize exact local enamel triangle columns (roof + floor per (isV, ibV))
-  const colEnamelTopH = new Float32Array(nVs * nVb).fill(-Infinity);
-  const colEnamelBotH = new Float32Array(nVs * nVb).fill(Infinity);
-  for (let ti = 0; ti < triVerts.length; ti += 9) {
-    const as = triVerts[ti]!, ab = triVerts[ti + 1]!, ah = triVerts[ti + 2]!;
-    const bs = triVerts[ti + 3]!, bb = triVerts[ti + 4]!, bh = triVerts[ti + 5]!;
-    const cs = triVerts[ti + 6]!, cb = triVerts[ti + 7]!, ch = triVerts[ti + 8]!;
-    const sLo = Math.max(0, Math.floor((Math.min(as, bs, cs) - s0) / voxelStep));
-    const sHi = Math.min(nVs - 1, Math.ceil((Math.max(as, bs, cs) - s0) / voxelStep));
-    const bLo = Math.max(0, Math.floor((Math.min(ab, bb, cb) - b0) / voxelStep));
-    const bHi = Math.min(nVb - 1, Math.ceil((Math.max(ab, bb, cb) - b0) / voxelStep));
-    if (sHi < sLo || bHi < bLo) continue;
-    const denom = (bb - cb) * (as - cs) + (cs - bs) * (ab - cb);
-    if (Math.abs(denom) < 1e-7) continue;
-    const invDenom = 1 / denom;
-    for (let isV = sLo; isV <= sHi; isV++) {
-      const sv = s0 + isV * voxelStep;
-      for (let ibV = bLo; ibV <= bHi; ibV++) {
-        const bv = b0 + ibV * voxelStep;
-        const w0 = ((bb - cb) * (sv - cs) + (cs - bs) * (bv - cb)) * invDenom;
-        const w1 = ((cb - ab) * (sv - cs) + (as - cs) * (bv - cb)) * invDenom;
-        const w2 = 1 - w0 - w1;
-        if (w0 < -0.04 || w1 < -0.04 || w2 < -0.04) continue;
-        const hHit = w0 * ah + w1 * bh + w2 * ch;
-        const cIdx = isV * nVb + ibV;
-        if (hHit > colEnamelTopH[cIdx]!) colEnamelTopH[cIdx] = hHit;
-        if (hHit < colEnamelBotH[cIdx]!) colEnamelBotH[cIdx] = hHit;
-      }
-    }
-  }
-
-  void ridgeMaxBucA;
-  void ridgeMaxBucB;
-
-  // Query exact global rayField enamel roof + local triangle rasterization per (isV, ibV) column
-  // so 0 occlusal pit/fossa/marginal-ridge wax can poke through white teeth.
-  const colFloor = new Float32Array(nVs * nVb);
-  const colIsPureGum = new Uint8Array(nVs * nVb);
-  const colHasArchSupport = new Uint8Array(nVs * nVb);
-  const { uAxis, vAxis, u0, v0, gridStepMm, nu, nv, gumTopH, topClass, topH } = rayField;
-  for (let isV = 0; isV < nVs; isV++) {
-    const s = s0 + isV * voxelStep;
-    for (let ibV = 0; ibV < nVb; ibV++) {
-      const b = b0 + ibV * voxelStep;
-      const wx = px + s * eS.x + b * eB.x;
-      const wy = py + s * eS.y + b * eB.y;
-      const wz = pz + s * eS.z + b * eB.z;
-      const wu = wx * uAxis.x + wy * uAxis.y + wz * uAxis.z;
-      const wv = wx * vAxis.x + wy * vAxis.y + wz * vAxis.z;
-      const cIdx = isV * nVb + ibV;
-
-      const uiF = (wu - u0) / gridStepMm;
-      const viF = (wv - v0) / gridStepMm;
-      const uiC = Math.round(uiF);
-      const viC = Math.round(viF);
-      let anyEnamelCorner = false;
-      // Use exact center-column lookup (NOT 2x2 min-dilation) so steep palatal/buccal embrasure
-      // walls never inherit low cervical hits from adjacent cells and carve a pink moat around crowns.
-      if (uiC >= 0 && uiC < nu && viC >= 0 && viC < nv) {
-        const centerCol = uiC * nv + viC;
-        if (Number.isFinite(topH[centerCol]!)) {
-          colHasArchSupport[cIdx] = 1;
-        }
-        if (topClass[centerCol] === SEG_ENAMEL) {
-          anyEnamelCorner = true;
-          const rfTop = topH[centerCol]!;
-          if (Number.isFinite(rfTop) && !Number.isFinite(colEnamelTopH[cIdx]!)) {
-            colEnamelTopH[cIdx] = rfTop;
-          }
-        }
-      }
-      if (Number.isFinite(colEnamelTopH[cIdx]!)) {
-        colHasArchSupport[cIdx] = 1;
-      }
-      if (!anyEnamelCorner && uiC >= 0 && uiC < nu && viC >= 0 && viC < nv) {
-        const centerCol = uiC * nv + viC;
-        if (topClass[centerCol] === SEG_GUM && !Number.isFinite(colEnamelTopH[cIdx]!)) {
-          colIsPureGum[cIdx] = 1;
-        }
-      }
-
-      let own = columnGumTopH(rayField, wu, wv);
-      const botE = colEnamelBotH[cIdx]!;
-      if (!Number.isFinite(own)) {
-        // Search up to 6 ray-grid cells (~1.4mm) when local enamel exists above this column so
-        // proclined/stepped incisors follow the ACTUAL curved pink labial gingiva instead of
-        // getting chopped by a flat horizontal fallback plane floating short of the gum!
-        const maxGumSearchRad = Number.isFinite(botE) ? 6 : 2;
-        let bestD2 = Infinity;
-        for (let du = -maxGumSearchRad; du <= maxGumSearchRad; du++) {
-          const ui = uiC + du;
-          if (ui < 0 || ui >= nu) continue;
-          for (let dv = -maxGumSearchRad; dv <= maxGumSearchRad; dv++) {
-            const vi = viC + dv;
-            if (vi < 0 || vi >= nv) continue;
-            const d2 = du * du + dv * dv;
-            if (d2 === 0 || d2 >= bestD2 || d2 > maxGumSearchRad * maxGumSearchRad + 1) continue;
-            const col = ui * nv + vi;
-            let gh = gumTopH[col]!;
-            if (!Number.isFinite(gh) && topClass[col] === SEG_GUM) gh = topH[col]!;
-            if (Number.isFinite(gh)) {
-              own = gh;
-              bestD2 = d2;
-            }
-          }
-        }
-      }
-      // Only reject anterior overhang columns when there is no nearby gingiva AND enamel bottom sits
-      // high in free air (proclined incisal air overhang), NOT over normal crowded cervical embrasures.
-      if (isAnt && !Number.isFinite(own) && (!Number.isFinite(botE) || botE > gumAtCenter + 0.55)) {
-        colHasArchSupport[cIdx] = 0;
-      }
-      // Seat anterior & posterior wax solidly INTO the actual curved gingival margin (-0.28 mm):
-      // Anchor floorBandMin to `proxMinH - 0.25` (enamel strictly within |s| <= 1.25 mm of the
-      // interproximal gap, NOT the mid-facial gingival zenith at |s| = 3 mm) so labial wax reaches
-      // the full interdental papilla on proclined arches (Devika U) without climbing up onto the
-      // pink gingiva above the papilla (Muhsina U Stage 33).
-      const floorBandMin = Math.min(
-        gumAtCenter - (isAnt ? 2.15 : 2.35),
-        proxMinH - 0.25,
-      );
-      let floorRef = Number.isFinite(own)
-        ? Math.max(own - 0.28, floorBandMin)
-        : Number.isFinite(botE)
-          ? Math.max(botE - 0.35, floorBandMin)
-          : floorBandMin;
-      if (colIsPureGum[cIdx] === 1 && Math.abs(s) > (isAnt ? 0.95 : 1.20)) {
-        floorRef = Math.max(floorRef, Number.isFinite(own) ? own - 0.05 : gumAtCenter - 0.50);
-      }
-      colFloor[cIdx] = floorRef;
-    }
-  }
-
-  // Bridge isolated empty-air V-valley columns strictly between Tooth A & Tooth B along each b-row
-  // so tilted proclined incisors never carve a vertical center groove down the embrasure.
-  {
-    for (let ibV = 0; ibV < nVb; ibV++) {
-      let leftS = -1;
-      let rightS = -1;
-      for (let isV = 0; isV < nVs; isV++) {
-        if (colHasArchSupport[isV * nVb + ibV] === 1) {
-          if (leftS < 0) leftS = isV;
-          rightS = isV;
-        }
-      }
-      if (leftS >= 0 && rightS > leftS + 1) {
-        const floorL = colFloor[leftS * nVb + ibV]!;
-        const floorR = colFloor[rightS * nVb + ibV]!;
-        for (let isV = leftS + 1; isV < rightS; isV++) {
-          const c = isV * nVb + ibV;
-          if (colHasArchSupport[c] === 0) {
-            colHasArchSupport[c] = 1;
-            const t = (isV - leftS) / (rightS - leftS);
-            colFloor[c] = floorL * (1 - t) + floorR * t;
-          }
-        }
-      }
-    }
-    // Keep support strictly inside the real interproximal arch envelope — never expand
-    // outward into free air past the convex-hull tangent line at high thickness values.
-    const plumpSteps = 0;
-    for (let step = 0; step < plumpSteps; step++) {
-      const prevSup = new Uint8Array(colHasArchSupport);
-      for (let isV = 1; isV < nVs - 1; isV++) {
-        const s = s0 + isV * voxelStep;
-        if (Math.abs(s) > shReach * 0.80) continue;
-        for (let ibV = 1; ibV < nVb - 1; ibV++) {
-          const c = isV * nVb + ibV;
-          if (prevSup[c] === 1) continue;
-          const nbM = prevSup[isV * nVb + (ibV - 1)] === 1;
-          const nbP = prevSup[isV * nVb + (ibV + 1)] === 1;
-          if (nbM || nbP) {
-            // Require lateral neighbors at the supported row so stepped teeth never grow air fins
-            const refB = nbM ? ibV - 1 : ibV + 1;
-            if (prevSup[(isV - 1) * nVb + refB] === 1 && prevSup[(isV + 1) * nVb + refB] === 1) {
-              colHasArchSupport[c] = 1;
-              colFloor[c] = colFloor[isV * nVb + refB]!;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Smooth colFloor 3x3 across columns to eliminate vertical voxel striations in front view
-  {
-    const smFloor = new Float32Array(colFloor);
-    for (let isV = 1; isV < nVs - 1; isV++) {
-      for (let ibV = 1; ibV < nVb - 1; ibV++) {
-        const c = isV * nVb + ibV;
-        let sum = colFloor[c]! * 2;
-        let w = 2;
-        for (let ds2 = -1; ds2 <= 1; ds2++) {
-          for (let db2 = -1; db2 <= 1; db2++) {
-            if (ds2 === 0 && db2 === 0) continue;
-            const nc = (isV + ds2) * nVb + (ibV + db2);
-            sum += colFloor[nc]!;
-            w += 1;
-          }
-        }
-        smFloor[c] = sum / w;
-      }
-    }
-    colFloor.set(smFloor);
-  }
-
-  // Titan-standard thickness mapping (0.10 mm -> 1.50 mm):
-  //   - At 1.50 mm: 100% flush right up to the 2D convex-hull tangent line (ZERO outward bulge).
-  //   - At 0.60 mm (default): smooth, slight concave meniscus inside the embrasure valley.
-  //   - At 0.10 mm: conservative recessed fill strictly in the open center, still seated flush
-  //     against both adjacent tooth walls with ZERO air gap.
-  const fillFrac = Math.max(0, Math.min(1, (thicknessMm - 0.10) / 1.40));
-  const dipMm = (1 - fillFrac) * 0.34;
-  const flushInsetMm = 0.0;
-  const centerPlumpMm = 0.0;
-  const hullBaseS = sProfMin + sBinLo * ds;
-
-  const evalHullAt = (s: number, ih0: number, ih1: number, fH: number) => {
-    const jf = (s - hullBaseS) / ds;
-    const j0 = Math.max(0, Math.min(nHullS - 2, Math.floor(jf)));
-    const j1 = j0 + 1;
-    const fS = Math.max(0, Math.min(1, jf - j0));
-
-    const bilerp = (arr: Float32Array, defVal: number) => {
-      const v00 = arr[ih0 * nHullS + j0]!, v01 = arr[ih0 * nHullS + j1]!;
-      const v10 = arr[ih1 * nHullS + j0]!, v11 = arr[ih1 * nHullS + j1]!;
-      const v0 = Number.isFinite(v00) && Number.isFinite(v01) ? v00 * (1 - fS) + v01 * fS : Number.isFinite(v00) ? v00 : v01;
-      const v1 = Number.isFinite(v10) && Number.isFinite(v11) ? v10 * (1 - fS) + v11 * fS : Number.isFinite(v10) ? v10 : v11;
-      if (Number.isFinite(v0) && Number.isFinite(v1)) return v0 * (1 - fH) + v1 * fH;
-      return Number.isFinite(v0) ? v0 : Number.isFinite(v1) ? v1 : defVal;
-    };
-
-    const uVal = bilerp(hullBuc, -Infinity);
-    const lVal = bilerp(hullLing, Infinity);
-    const sMinH = sliceMinS[ih0]! * (1 - fH) + sliceMinS[ih1]! * fH;
-    const sMaxH = sliceMaxS[ih0]! * (1 - fH) + sliceMaxS[ih1]! * fH;
-    return { uVal, lVal, sMinH, sMaxH };
-  };
-
-  // Precompute shared curved ceiling & occlusal roof bounds so Pass 3 and Pass 6 stay 100% consistent
-  const colLocalCeil = new Float32Array(nVs * nVb);
-  const colRoofGuard = new Float32Array(nVs * nVb).fill(Infinity);
-  for (let isV = 0; isV < nVs; isV++) {
-    const s = s0 + isV * voxelStep;
-    const tCeilS = Math.max(0, Math.min(1, (s + ridgeSReach) / (2 * ridgeSReach)));
-    for (let ibV = 0; ibV < nVb; ibV++) {
-      const b = b0 + ibV * voxelStep;
-      const cIdx = isV * nVb + ibV;
-      const bcf = (b - ceilBMin) / dbCeil;
-      const ibc0 = Math.max(0, Math.min(nCeilB - 2, Math.floor(bcf)));
-      const ibc1 = ibc0 + 1;
-      const fb = Math.max(0, Math.min(1, bcf - ibc0));
-      const cA = ceilProfHA[ibc0]! * (1 - fb) + ceilProfHA[ibc1]! * fb;
-      const cB = ceilProfHB[ibc0]! * (1 - fb) + ceilProfHB[ibc1]! * fb;
-      const flareB = Math.max(0, Math.abs(b) - (isAnt ? 0.90 : 1.45));
-      const flareS = Math.max(0, Math.abs(s) - 0.45);
-      // Palatal/lingual posterior embrasures have shorter vertical crown height than buccal,
-      // so apply gentler dome drop on inner side (b < 0) and enforce a posterior floor-guard
-      // above colFloor (still strictly capped below colRoofGuard so 0 occlusal bleed occurs).
-      const innerDropScale = !isAnt && b < 0 ? 0.50 : 1.0;
-      const embrasureDomeDrop =
-        (Math.min(isAnt ? 0.24 : 0.34, flareB * (isAnt ? 0.10 : 0.09)) +
-          Math.min(0.24, flareS * 0.18)) *
-        innerDropScale;
-      const rawCeil = cA + tCeilS * (cB - cA) - embrasureDomeDrop;
-      const localCeil = isAnt
-        ? Math.max(rawCeil, gumAtCenter + 0.72)
-        : Math.max(rawCeil, colFloor[cIdx]! + 0.85);
-      colLocalCeil[cIdx] = localCeil;
-
-      const eTop = colEnamelTopH[cIdx]!;
-      if (Number.isFinite(eTop)) {
-        const isInteriorEnamel =
-          isV > 0 &&
-          isV < nVs - 1 &&
-          ibV > 0 &&
-          ibV < nVb - 1 &&
-          Number.isFinite(colEnamelTopH[(isV - 1) * nVb + ibV]!) &&
-          Number.isFinite(colEnamelTopH[(isV + 1) * nVb + ibV]!) &&
-          Number.isFinite(colEnamelTopH[isV * nVb + (ibV - 1)]!) &&
-          Number.isFinite(colEnamelTopH[isV * nVb + (ibV + 1)]!);
-        if (!isAnt) {
-          // Guard interior posterior occlusal surfaces (cusps, ridges, deep central pits like 16)
-          // strictly below eTop (-0.22 mm), while embedding the outer 1-voxel tooth-wall border
-          // +0.08 mm into the opaque white enamel so curved proximal walls have zero hairline gap
-          // and zero jagged binary step.
-          colRoofGuard[cIdx] = isInteriorEnamel ? eTop - 0.22 : eTop + 0.08;
-        } else if (eTop >= localCeil - 0.12) {
-          colRoofGuard[cIdx] = eTop - 0.16;
-        }
-      }
-    }
-  }
-
-  // Pass 3: Fill 3D embrasure SDF using convex hull + tangent-pocket feathering + solid tooth subtraction
-  for (let isV = 1; isV < nVs - 1; isV++) {
-    const s = s0 + isV * voxelStep;
-    const sProfF = Math.max(0, Math.min(nS - 1, (s - sProfMin) / ds));
-    const isP0 = Math.min(nS - 2, Math.floor(sProfF));
-    const isP1 = isP0 + 1;
-    const fProfS = Math.max(0, Math.min(1, sProfF - isP0));
-
-    for (let ibV = 1; ibV < nVb - 1; ibV++) {
-      const b = b0 + ibV * voxelStep;
-      const cIdx = isV * nVb + ibV;
-      // Never generate floating wax fins in empty air outside the dental arch (fixes stepped anterior labial fins!)
-      if (colHasArchSupport[cIdx] === 0) continue;
-      const gFloor = colFloor[cIdx]!;
-      const eTop = colEnamelTopH[cIdx]!;
-      const eBot = colEnamelBotH[cIdx]!;
-      const pureGum = colIsPureGum[cIdx] === 1;
-      const colTopBound = Math.min(colLocalCeil[cIdx]!, colRoofGuard[cIdx]!);
-
-      for (let ihV = 1; ihV < nVh - 1; ihV++) {
-        const h = h0 + ihV * voxelStep;
-        const dTop = colTopBound - h;
-        if (dTop < -voxelStep * 2) continue;
-        const dFloor = h - gFloor;
-        if (dFloor < -voxelStep * 2) continue;
-
-        const hf = (h - hBandMin) / dh;
-        const ih0 = Math.max(0, Math.min(nH - 2, Math.floor(hf)));
-        const ih1 = ih0 + 1;
-        const fH = Math.max(0, Math.min(1, hf - ih0));
-
-        const { uVal, lVal, sMinH, sMaxH } = evalHullAt(s, ih0, ih1, fH);
-        if (!Number.isFinite(uVal) || !Number.isFinite(lVal)) continue;
-
-        const pIdx0 = isP0 * nH;
-        const pIdx1 = isP1 * nH;
-        const maxAt = (pOff: number) => {
-          const m0 = Math.max(bMaxA[pOff + ih0]!, bMaxB[pOff + ih0]!);
-          const m1 = Math.max(bMaxA[pOff + ih1]!, bMaxB[pOff + ih1]!);
-          if (Number.isFinite(m0) && Number.isFinite(m1)) return m0 * (1 - fH) + m1 * fH;
-          return Number.isFinite(m0) ? m0 : m1;
-        };
-        const minAt = (pOff: number) => {
-          const m0 = Math.min(bMinA[pOff + ih0]!, bMinB[pOff + ih0]!);
-          const m1 = Math.min(bMinA[pOff + ih1]!, bMinB[pOff + ih1]!);
-          if (Number.isFinite(m0) && Number.isFinite(m1)) return m0 * (1 - fH) + m1 * fH;
-          return Number.isFinite(m0) ? m0 : m1;
-        };
-        const exB0 = maxAt(pIdx0), exB1 = maxAt(pIdx1);
-        const exBuc = Number.isFinite(exB0) && Number.isFinite(exB1) ? exB0 * (1 - fProfS) + exB1 * fProfS : Number.isFinite(exB0) ? exB0 : exB1;
-        const exL0 = minAt(pIdx0), exL1 = minAt(pIdx1);
-        const exLing = Number.isFinite(exL0) && Number.isFinite(exL1) ? exL0 * (1 - fProfS) + exL1 * fProfS : Number.isFinite(exL0) ? exL0 : exL1;
-        const gapBuc = Number.isFinite(exBuc) ? Math.max(0, uVal - exBuc) : 1.0;
-        const gapLing = Number.isFinite(exLing) ? Math.max(0, exLing - lVal) : 1.0;
-
-        // Keep outer labial/buccal enamel bleed-free and tighten anterior palatal gate so wax
-        // stays strictly in the embrasure instead of smudging onto concave incisor palatal fossae.
-        const openFracB = Math.max(0, Math.min(1, (gapBuc - 0.05) / 0.14));
-        const openFracL = isAnt
-          ? Math.max(0, Math.min(1, (gapLing - 0.08) / 0.16))
-          : Math.max(0, Math.min(1, (gapLing - 0.025) / 0.11));
-
-        const absS = Math.abs(s);
-        // Never seed stray wax blobs on smooth convex tooth flanks far outside the embrasure valley
-        if (openFracB < 0.06 && openFracL < 0.06 && absS > 0.72) continue;
-
-        const sFade = Math.min(1, Math.max(0, absS - 0.45) / 0.45);
-        // Zero inset inside the central contact crease (|s| <= 0.45 mm) so wax hugs the tooth
-        // contact seamlessly with zero pink V-slit; gentle inset only on outer convex crown flanks.
-        const sideTrimB = (1 - openFracB) * sFade * 0.08;
-        const sideTrimL = (1 - openFracL) * sFade * (isAnt ? 0.12 : 0.05);
-
-        const spanTot = Math.max(0.4, sMaxH - sMinH);
-        const tS = Math.max(0, Math.min(1, (s - sMinH) / spanTot));
-        const archSin = Math.sin(Math.PI * tS);
-        // Organic molten-wax meniscus: feathered upper taper below the contact while staying
-        // strictly <= the 2D convex-hull tangent line at every thickness (0.10 - 1.50 mm).
-        const colSpanH = Math.max(0.6, colTopBound - gFloor);
-        const hFrac = Math.max(0, Math.min(1, (h - gFloor) / colSpanH));
-        const topTaper =
-          hFrac > 0.58
-            ? Math.pow((hFrac - 0.58) / 0.42, 1.55) * (isAnt ? 0.22 : 0.18) * (1 - fillFrac * 0.65)
-            : 0;
-        const meniscusRecess = (1 - fillFrac) * 0.07 * hFrac * archSin;
-        // Cap the COMBINED inward recess (dip + topTaper + meniscus) to <= 35% of local pocket
-        // depth so shallow premolar embrasures (e.g. 24-25, ~0.45mm deep) never get recessed
-        // below 1 voxel (< 0.16mm) and vanish at default 0.65mm thickness.
-        const rawRecessB =
-          dipMm * openFracB * openFracB * archSin + openFracB * (topTaper + meniscusRecess);
-        const rawRecessL =
-          dipMm * openFracL * openFracL * archSin + openFracL * (topTaper + meniscusRecess);
-        const totalRecessB = Math.min(rawRecessB, gapBuc * 0.35);
-        const totalRecessL = Math.min(rawRecessL, gapLing * 0.35);
-        void centerPlumpMm;
-        const effU = uVal - totalRecessB - sideTrimB - flushInsetMm;
-        const effL = lVal + totalRecessL + sideTrimL + flushInsetMm;
-
-        const dBuccal = effU - b;
-        const dLing = b - effL;
-        const gumTrimReach = isAnt ? 0.90 : 1.05;
-        const gumTrim =
-          pureGum && absS > gumTrimReach ? -0.35 * Math.min(1, (absS - gumTrimReach) / 0.35) : 0;
-        const dLon = Math.min(s - sMinH, sMaxH - s) + gumTrim;
-        let d = Math.min(dBuccal, dLing, dLon, dTop, dFloor);
-        if (d < -voxelStep * 2) continue;
-
-        // Note: We intentionally do NOT carve out [eBot, eTop] laterally so wax embeds ~0.15mm
-        // into the proximal enamel walls for a zero-gap watertight seam, while colRoofGuard
-        // strictly prevents any occlusal or marginal-ridge bleed above eTop - 0.24mm.
-        void eTop; void eBot;
-
-        if (nearAttCenters.length > 0 && d > -voxelStep * 2) {
-          let minAttSq = Infinity;
-          for (let a = 0; a < nearAttCenters.length; a += 3) {
-            const dsA = s - nearAttCenters[a]!;
-            const dbA = b - nearAttCenters[a + 1]!;
-            const dhA = h - nearAttCenters[a + 2]!;
-            const dSq = dsA * dsA + dbA * dbA + dhA * dhA;
-            if (dSq < minAttSq) minAttSq = dSq;
-          }
-          const dAtt = Math.sqrt(minAttSq) - 0.42;
-          if (dAtt < d) d = dAtt;
-        }
-
-        phi[isV * strideS + ibV * strideB + ihV] = d;
-      }
-    }
-  }
-
-  // Pass 4: Vertical pull-axis draft sweep down toward gingiva (0 undercuts)
-  // Restricted from draping outer skirts over open pure-gum columns outside the interdental col.
-  for (let isV = 1; isV < nVs - 1; isV++) {
-    const s = s0 + isV * voxelStep;
-    const absS = Math.abs(s);
-    for (let ibV = 1; ibV < nVb - 1; ibV++) {
-      const cIdx = isV * nVb + ibV;
-      if (colHasArchSupport[cIdx] === 0) continue;
-      if (colIsPureGum[cIdx] === 1 && absS > (isAnt ? 0.90 : 1.05)) continue;
-      const gFloor = colFloor[cIdx]!;
-      const roofMax = colRoofGuard[cIdx]!;
-      const baseOff = isV * strideS + ibV * strideB;
-      for (let ihV = nVh - 2; ihV >= 1; ihV--) {
-        const h = h0 + ihV * voxelStep;
-        if (h < gFloor) continue;
-        if (Number.isFinite(roofMax) && h > roofMax) continue;
-        if (nearAttCenters.length > 0) {
-          const b = b0 + ibV * voxelStep;
-          let nearA = false;
-          for (let a = 0; a < nearAttCenters.length; a += 3) {
-            const dsA = s - nearAttCenters[a]!;
-            const dbA = b - nearAttCenters[a + 1]!;
-            const dhA = h - nearAttCenters[a + 2]!;
-            if (dsA * dsA + dbA * dbA + dhA * dhA < 0.45 * 0.45) { nearA = true; break; }
-          }
-          if (nearA) continue;
-        }
-        const aboveVal = phi[baseOff + ihV + 1]!;
-        if (aboveVal > 0.01) {
-          // Keep vertical pull-axis extrusion strictly inside the local height-slice convex hull
-          // (lVal <= b <= uVal) so proclined/tilted incisors NEVER extrude a protruding cyan ledge
-          // out in front of the labial tooth surface or pink gingival margin.
-          const b = b0 + ibV * voxelStep;
-          const hf = (h - hBandMin) / dh;
-          const ih0 = Math.max(0, Math.min(nH - 2, Math.floor(hf)));
-          const ih1 = ih0 + 1;
-          const fH = Math.max(0, Math.min(1, hf - ih0));
-          const { uVal, lVal } = evalHullAt(s, ih0, ih1, fH);
-          if (!Number.isFinite(uVal) || !Number.isFinite(lVal)) continue;
-          const dHull = Math.min(uVal - b, b - lVal);
-          if (dHull <= 0) continue;
-          const extruded = Math.min(aboveVal, h - gFloor, dHull);
-          if (extruded > phi[baseOff + ihV]!) {
-            phi[baseOff + ihV] = extruded;
-          }
-        }
-      }
-    }
-  }
-
-  // Pass 5: 3 passes of fast active-voxel 3D scalar relaxation (skips empty air for speed)
-  const tmp = new Float32Array(phi.length);
-  const emptyCutoff = -voxelStep * 1.98;
-  for (let pass = 0; pass < 3; pass++) {
-    tmp.set(phi);
-    for (let isV = 1; isV < nVs - 1; isV++) {
-      const sOff = isV * strideS;
-      for (let ibV = 1; ibV < nVb - 1; ibV++) {
-        const bOff = sOff + ibV * strideB;
-        for (let ihV = 1; ihV < nVh - 1; ihV++) {
-          const idx = bOff + ihV;
-          const vC = tmp[idx]!;
-          const vSM = tmp[idx - strideS]!, vSP = tmp[idx + strideS]!;
-          const vBM = tmp[idx - strideB]!, vBP = tmp[idx + strideB]!;
-          const vHM = tmp[idx - 1]!, vHP = tmp[idx + 1]!;
-          if (
-            vC <= emptyCutoff &&
-            vSM <= emptyCutoff && vSP <= emptyCutoff &&
-            vBM <= emptyCutoff && vBP <= emptyCutoff &&
-            vHM <= emptyCutoff && vHP <= emptyCutoff
-          ) {
-            continue;
-          }
-          const avg = (vSM + vSP + vBM + vBP + vHM + vHP) / 6;
-          phi[idx] = vC * 0.50 + avg * 0.50;
-        }
-      }
-    }
-  }
-
-  // Pass 6: Final anatomical guard strictly against curved tooth occlusal roofs,
-  // white crown cores, and pink gingiva floor, followed by 1 light relaxation pass
-  // strictly capped below enamel occlusal roofs so vertical grid ridges disappear cleanly.
-  for (let isV = 0; isV < nVs; isV++) {
-    for (let ibV = 0; ibV < nVb; ibV++) {
-      const cIdx = isV * nVb + ibV;
-      const gFloor = colFloor[cIdx]!;
-      const roofMax = colRoofGuard[cIdx]!;
-      const baseOff = isV * strideS + ibV * strideB;
-      for (let ihV = 0; ihV < nVh; ihV++) {
-        const h = h0 + ihV * voxelStep;
-        let cur = phi[baseOff + ihV]!;
-        if (Number.isFinite(roofMax) && h > roofMax) {
-          const roofVal = (roofMax - h) * 1.6;
-          if (roofVal < cur) cur = roofVal;
-        }
-        if (h < gFloor) {
-          const flrVal = (h - gFloor) * 1.6;
-          if (flrVal < cur) cur = flrVal;
-        }
-        phi[baseOff + ihV] = cur;
-      }
-    }
-  }
-  for (let postPass = 0; postPass < 2; postPass++) {
-    tmp.set(phi);
-    for (let isV = 1; isV < nVs - 1; isV++) {
-      const sOff = isV * strideS;
-      for (let ibV = 1; ibV < nVb - 1; ibV++) {
-        const cIdx = isV * nVb + ibV;
-        const bOff = sOff + ibV * strideB;
-        const eTop = colEnamelTopH[cIdx]!;
-        const localCeil = colLocalCeil[cIdx]!;
-        const isInteriorEnamel =
-          Number.isFinite(eTop) &&
-          Number.isFinite(colEnamelTopH[(isV - 1) * nVb + ibV]!) &&
-          Number.isFinite(colEnamelTopH[(isV + 1) * nVb + ibV]!) &&
-          Number.isFinite(colEnamelTopH[isV * nVb + (ibV - 1)]!) &&
-          Number.isFinite(colEnamelTopH[isV * nVb + (ibV + 1)]!);
-        const hardEnamelRoof = !Number.isFinite(eTop)
-          ? Infinity
-          : !isAnt
-            ? (isInteriorEnamel ? eTop - 0.18 : eTop + 0.08)
-            : eTop >= localCeil - 0.12
-              ? eTop - 0.14
-              : Infinity;
-        for (let ihV = 1; ihV < nVh - 1; ihV++) {
-          const idx = bOff + ihV;
-          const vC = tmp[idx]!;
-          const vSM = tmp[idx - strideS]!, vSP = tmp[idx + strideS]!;
-          const vBM = tmp[idx - strideB]!, vBP = tmp[idx + strideB]!;
-          const vHM = tmp[idx - 1]!, vHP = tmp[idx + 1]!;
-          if (
-            vC <= emptyCutoff &&
-            vSM <= emptyCutoff && vSP <= emptyCutoff &&
-            vBM <= emptyCutoff && vBP <= emptyCutoff &&
-            vHM <= emptyCutoff && vHP <= emptyCutoff
-          ) {
-            continue;
-          }
-          const h = h0 + ihV * voxelStep;
-          const avg = (vSM + vSP + vBM + vBP + vHM + vHP) / 6;
-          let smoothed = vC * 0.65 + avg * 0.35;
-          if (Number.isFinite(hardEnamelRoof) && h > hardEnamelRoof) {
-            smoothed = Math.min(smoothed, (hardEnamelRoof - h) * 1.6);
-          }
-          phi[idx] = smoothed;
-        }
-      }
-    }
-  }
-
-  // Pass 6b: Prune tiny disconnected positive-phi blebs/crumbs before SurfaceNets (~0.3ms/gap, zero JS Maps)
-  {
-    const vis = new Uint8Array(phi.length);
-    const comps: number[][] = [];
-    let maxComp = 0;
-    const bfsQueue: number[] = [];
-    const dirs = [-strideS, strideS, -strideB, strideB, -1, 1];
-    for (let isV = 1; isV < nVs - 1; isV++) {
-      for (let ibV = 1; ibV < nVb - 1; ibV++) {
-        const base = isV * strideS + ibV * strideB;
-        for (let ihV = 1; ihV < nVh - 1; ihV++) {
-          const start = base + ihV;
-          if (vis[start] !== 0 || phi[start]! <= 0) continue;
-          vis[start] = 1;
-          bfsQueue.length = 0;
-          bfsQueue.push(start);
-          let head = 0;
-          while (head < bfsQueue.length) {
-            const cur = bfsQueue[head++]!;
-            for (let k = 0; k < 6; k++) {
-              const nb = cur + dirs[k]!;
-              if (nb >= 0 && nb < phi.length && vis[nb] === 0 && phi[nb]! > 0) {
-                vis[nb] = 1;
-                bfsQueue.push(nb);
-              }
-            }
-          }
-          if (bfsQueue.length > maxComp) maxComp = bfsQueue.length;
-          comps.push(bfsQueue.slice());
-        }
-      }
-    }
-    // Preserve genuine palatal/lingual cervical embrasure triangles inside the interdental col
-    // (|s| <= 0.85 mm) even on tight intermediate stages, while aggressively pruning detached stray blobs
-    // sitting on smooth tooth flanks (|s| > 0.85 mm).
-    const voxelVol = voxelStep * voxelStep * voxelStep;
-    const minCorridorVoxels = Math.max(12, Math.round(0.10 / voxelVol));
-    const minExteriorVoxels = Math.max(48, Math.floor(maxComp * 0.35));
-    for (let ci = 0; ci < comps.length; ci++) {
-      const comp = comps[ci]!;
-      let sumS = 0;
-      for (let k = 0; k < comp.length; k++) {
-        const isV = Math.floor(comp[k]! / strideS);
-        sumS += s0 + isV * voxelStep;
-      }
-      const meanAbsS = Math.abs(sumS / Math.max(1, comp.length));
-      const threshold = meanAbsS <= 0.85 ? minCorridorVoxels : minExteriorVoxels;
-      if (comp.length >= threshold) continue;
-      for (let k = 0; k < comp.length; k++) {
-        phi[comp[k]!] = -voxelStep;
-      }
-    }
-  }
-
-  const surfGeom = extractWatertightSurfaceNets(
-    phi,
-    nVs,
-    nVb,
-    nVh,
-    cS + s0,
-    cB + b0,
-    h0,
-    voxelStep,
-    voxelStep,
-    eS,
-    eB,
-    eH,
-  );
-  if (!surfGeom) { flushGapFailReason = "no-surface"; return null; }
-
-  const validation: BlockoutValidationReport | null = options.validate
-    ? verifyWatertightBlockoutMesh(surfGeom, pullDir)
-    : null;
-
-  // Surface-Nets output is non-indexed with smooth (pre-unindex) averaged vertex normals
-  const sPos = surfGeom.getAttribute("position") as BufferAttribute | undefined;
-  const sNorm = surfGeom.getAttribute("normal") as BufferAttribute | undefined;
-  if (!sPos || !sNorm || sPos.count < 12) {
-    surfGeom.dispose();
-    { flushGapFailReason = "tiny-surface"; return null; }
-  }
-  const outPos = new Float32Array(sPos.array as Float32Array);
-  const outNorm = new Float32Array(sNorm.array as Float32Array);
-  surfGeom.dispose();
-
-  // Fast divergence-theorem signed volume (live path skips full manifold validation)
-  let vol6 = 0;
-  for (let k = 0; k + 8 < outPos.length; k += 9) {
-    const ax = outPos[k]!, ay = outPos[k + 1]!, az = outPos[k + 2]!;
-    const bx = outPos[k + 3]!, by = outPos[k + 4]!, bz = outPos[k + 5]!;
-    const cx = outPos[k + 6]!, cy = outPos[k + 7]!, cz = outPos[k + 8]!;
-    vol6 += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
-  }
-
-  const finalVol = Math.abs(vol6) / 6;
-  if (outPos.length < 36 || finalVol < 0.35) {
-    flushGapFailReason = "tiny-volume";
-    return null;
-  }
+  const outcome = buildRollingBallInterproximalWedge(geometry, rayField, contact, options);
+  flushGapFailReason = outcome.failReason;
+  const res = outcome.result;
+  if (!res) return null;
+  if (!options.validate) return res;
+
+  const tmpGeom = new BufferGeometry();
+  tmpGeom.setAttribute("position", new BufferAttribute(res.positions, 3));
+  tmpGeom.setAttribute("normal", new BufferAttribute(res.normals, 3));
+  const validation = verifyWatertightBlockoutMesh(tmpGeom, rayField.pullDir);
+  tmpGeom.dispose();
 
   return {
-    positions: outPos,
-    normals: outNorm,
-    volume: finalVol,
+    ...res,
     validation,
   };
 }
@@ -3791,7 +3380,10 @@ export function generateEdentulousAndTerminalBlockoutMesh(
     return v.normalize();
   };
 
-  // 1. Detect edentulous spans between consecutive teeth around the arch
+  // 1. Detect open diastemas (> 1.75 mm when Gap Filler OFF) & edentulous spans (> 3.6 mm)
+  //    between consecutive teeth around the arch.
+  const openGapMinMm = bridgeSpaces ? 3.6 : 1.75;
+  const openCentDistMinMm = bridgeSpaces ? 8.2 : 6.2;
   for (let i = 0; i < teeth.length - 1; i++) {
     const tA = teeth[i]!;
     const tB = teeth[i + 1]!;
@@ -3800,12 +3392,9 @@ export function generateEdentulousAndTerminalBlockoutMesh(
     const dz = tB.cz - tA.cz;
     const centDist = Math.hypot(dx, dy, dz);
     const angleDiff = Math.abs(tB.angleRad - tA.angleRad);
-    // Support 1- and 2-tooth edentulous spans (centDist 8.2..38mm, angleDiff <= 1.50 rad)
-    // already gated by surface-to-surface minD > 3.6mm so wide missing-tooth gaps (e.g. 45-46)
-    // always get abutment undercut blockout (Gap Filler OFF) or full saddle bridge (Gap Filler ON).
-    if (centDist < 8.2 || centDist > 38.0 || angleDiff > 1.50) continue;
+    if (centDist < openCentDistMinMm || centDist > 38.0 || angleDiff > 1.50) continue;
 
-    // Confirm true surface-to-surface gap > 3.6mm (skipped by interproximal detector)
+    // Confirm true surface-to-surface gap > openGapMinMm (open diastema or edentulous space)
     const ptsA = sampleToothCentroids(geometry, rayField, tA.toothId, 120);
     const ptsB = sampleToothCentroids(geometry, rayField, tB.toothId, 120);
     let minD2 = Infinity;
@@ -3817,7 +3406,7 @@ export function generateEdentulousAndTerminalBlockoutMesh(
         if (d2 < minD2) minD2 = d2;
       }
     }
-    if (!Number.isFinite(minD2) || Math.sqrt(minD2) <= 3.6) continue;
+    if (!Number.isFinite(minD2) || Math.sqrt(minD2) <= openGapMinMm) continue;
 
     const dirAB = projectPerpPull(dx, dy, dz);
     if (!dirAB) continue;
@@ -4398,5 +3987,498 @@ export function generateEdentulousAndTerminalBlockoutMesh(
     validation: null,
   };
 }
+
+// ============================================================================
+// STEP 3 PRINT PREP: THERMOFORMING PULL-OFF LOCK-IN ANALYZER
+// ============================================================================
+
+export interface ThermoformingLockTrap {
+  readonly id: string;
+  readonly position: [number, number, number];
+  readonly fdi: number;
+  readonly zone: "Interproximal" | "Lingual/Palatal" | "Buccal";
+  readonly depthMm: number;
+  readonly areaMm2: number;
+  readonly severity: "high" | "moderate";
+}
+
+export interface ThermoformingPullOffReport {
+  readonly passed: boolean;
+  readonly trapCount: number;
+  readonly highSeverityCount: number;
+  readonly maxTrapDepthMm: number;
+  readonly traps: readonly ThermoformingLockTrap[];
+  readonly summary: string;
+  readonly elapsedMs: number;
+}
+
+/**
+ * Simulates vertical thermoforming aligner pull-off along the locked `pullDir` on the
+ * ACTUAL combined printable geometry (`base scan + all active blockout wax layers`) to
+ * detect any remaining deep overhang pockets (> 0.38 mm) where vacuum-formed plastic could
+ * still lock or catch during demolding.
+ *
+ * Excludes intentional anterior labial alignment/torque enamel & carved labial attachment
+ * dimples (#13-#23, #33-#43) and shallow physiological retention (< 0.38 mm).
+ */
+export function analyzeThermoformingPullOffTraps(
+  baseGeometry: BufferGeometry,
+  waxGeometries: ReadonlyArray<BufferGeometry | null | undefined>,
+  pullDir: Vector3,
+  isUpper: boolean,
+  options: {
+    readonly gridStepMm?: number;
+    readonly minTrapDepthMm?: number;
+    readonly archBounds?: { minX: number; maxX: number; minZ: number; maxZ: number };
+    readonly contactPositions?: ReadonlyArray<readonly [number, number, number]>;
+  } = {},
+): ThermoformingPullOffReport {
+  const t0 = performance.now();
+  const gridStepMm = options.gridStepMm ?? 0.38;
+  const minTrapDepthMm = options.minTrapDepthMm ?? 0.38;
+  const dir = pullDir.clone().normalize();
+
+  const bPos = baseGeometry.getAttribute("position") as BufferAttribute | undefined;
+  if (!bPos || bPos.count < 9) {
+    return {
+      passed: true,
+      trapCount: 0,
+      highSeverityCount: 0,
+      maxTrapDepthMm: 0,
+      traps: [],
+      summary: "Pull-Off Clear — 0 plastic lock traps detected",
+      elapsedMs: performance.now() - t0,
+    };
+  }
+
+  // Assemble non-indexed combined triangle buffer: [base scan triangles | active wax triangles]
+  const bIdx = baseGeometry.getIndex();
+  const bCol = baseGeometry.getAttribute("color") as BufferAttribute | undefined;
+  const baseTriCount = bIdx ? Math.floor(bIdx.count / 3) : Math.floor(bPos.count / 3);
+  let waxTriTotal = 0;
+  const validWax: BufferGeometry[] = [];
+  for (let i = 0; i < waxGeometries.length; i++) {
+    const wg = waxGeometries[i];
+    if (!wg) continue;
+    const wp = wg.getAttribute("position");
+    if (!wp || wp.count < 9) continue;
+    const wi = wg.getIndex();
+    const tc = wi ? Math.floor(wi.count / 3) : Math.floor(wp.count / 3);
+    if (tc > 0) {
+      waxTriTotal += tc;
+      validWax.push(wg);
+    }
+  }
+
+  const totalTris = baseTriCount + waxTriTotal;
+  const combPos = new Float32Array(totalTris * 9);
+  const triKind = new Uint8Array(totalTris); // 0 = gum, 1 = enamel, 2 = wax
+
+  // Normalize vertex-color scale if uint8-style (0..255)
+  let maxColVal = 0;
+  if (bCol) {
+    const stepC = Math.max(1, Math.floor(bCol.count / 500));
+    for (let i = 0; i < bCol.count; i += stepC) {
+      const m = Math.max(bCol.getX(i), bCol.getY(i), bCol.getZ(i));
+      if (m > maxColVal) maxColVal = m;
+    }
+  }
+  const colScale = maxColVal > 2 ? 1 / 255 : 1;
+
+  for (let t = 0; t < baseTriCount; t++) {
+    const i0 = bIdx ? bIdx.getX(t * 3) : t * 3;
+    const i1 = bIdx ? bIdx.getX(t * 3 + 1) : t * 3 + 1;
+    const i2 = bIdx ? bIdx.getX(t * 3 + 2) : t * 3 + 2;
+    const off = t * 9;
+    combPos[off] = bPos.getX(i0); combPos[off + 1] = bPos.getY(i0); combPos[off + 2] = bPos.getZ(i0);
+    combPos[off + 3] = bPos.getX(i1); combPos[off + 4] = bPos.getY(i1); combPos[off + 5] = bPos.getZ(i1);
+    combPos[off + 6] = bPos.getX(i2); combPos[off + 7] = bPos.getY(i2); combPos[off + 8] = bPos.getZ(i2);
+    if (bCol) {
+      const r = ((bCol.getX(i0) + bCol.getX(i1) + bCol.getX(i2)) / 3) * colScale;
+      const g = ((bCol.getY(i0) + bCol.getY(i1) + bCol.getY(i2)) / 3) * colScale;
+      const b = ((bCol.getZ(i0) + bCol.getZ(i1) + bCol.getZ(i2)) / 3) * colScale;
+      triKind[t] = isGumVertexColor(r, g, b) ? 0 : 1;
+    } else {
+      triKind[t] = 1;
+    }
+  }
+
+  let writeT = baseTriCount;
+  for (let wi = 0; wi < validWax.length; wi++) {
+    const wg = validWax[wi]!;
+    const wp = wg.getAttribute("position") as BufferAttribute;
+    const wIdx = wg.getIndex();
+    const tc = wIdx ? Math.floor(wIdx.count / 3) : Math.floor(wp.count / 3);
+    for (let t = 0; t < tc; t++) {
+      const i0 = wIdx ? wIdx.getX(t * 3) : t * 3;
+      const i1 = wIdx ? wIdx.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = wIdx ? wIdx.getX(t * 3 + 2) : t * 3 + 2;
+      const off = writeT * 9;
+      combPos[off] = wp.getX(i0); combPos[off + 1] = wp.getY(i0); combPos[off + 2] = wp.getZ(i0);
+      combPos[off + 3] = wp.getX(i1); combPos[off + 4] = wp.getY(i1); combPos[off + 5] = wp.getZ(i1);
+      combPos[off + 6] = wp.getX(i2); combPos[off + 7] = wp.getY(i2); combPos[off + 8] = wp.getZ(i2);
+      triKind[writeT] = 2;
+      writeT++;
+    }
+  }
+
+  const combGeom = new BufferGeometry();
+  combGeom.setAttribute("position", new BufferAttribute(combPos, 3));
+
+  // Build orthonormal frame (uAxis, vAxis, dir)
+  const refVec = Math.abs(dir.z) < 0.9 ? new Vector3(0, 0, 1) : new Vector3(1, 0, 0);
+  const uAxis = new Vector3().crossVectors(refVec, dir).normalize();
+  const vAxis = new Vector3().crossVectors(dir, uAxis).normalize();
+
+  let minU = Infinity, maxU = -Infinity;
+  let minV = Infinity, maxV = -Infinity;
+  let minH = Infinity, maxH = -Infinity;
+  let minX = Infinity, maxX = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < bPos.count; i++) {
+    const x = bPos.getX(i), y = bPos.getY(i), z = bPos.getZ(i);
+    const u = x * uAxis.x + y * uAxis.y + z * uAxis.z;
+    const v = x * vAxis.x + y * vAxis.y + z * vAxis.z;
+    const h = x * dir.x + y * dir.y + z * dir.z;
+    if (u < minU) minU = u; if (u > maxU) maxU = u;
+    if (v < minV) minV = v; if (v > maxV) maxV = v;
+    if (h < minH) minH = h; if (h > maxH) maxH = h;
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+
+  const archBounds = options.archBounds ?? { minX, maxX, minZ, maxZ };
+  const isFullArch = maxX - minX > 28.0;
+  const archMidX = (minX + maxX) * 0.5;
+  const archFocalZ = minZ - 12.0;
+
+  // Per-tooth enamel segmentation (for intra-tooth dimple & anterior labial face gating)
+  const seg = segmentDentalArch(baseGeometry, undefined, undefined, isUpper);
+  const toothCx = new Float64Array(seg.toothCount);
+  const toothCz = new Float64Array(seg.toothCount);
+  const toothCnt = new Int32Array(seg.toothCount);
+  for (let t = 0; t < baseTriCount; t++) {
+    if (seg.triClass[t] !== SEG_ENAMEL) continue;
+    const tid = seg.triToothId[t]!;
+    if (tid < 0 || tid >= seg.toothCount) continue;
+    const off = t * 9;
+    toothCx[tid] = toothCx[tid]! + (combPos[off]! + combPos[off + 3]! + combPos[off + 6]!) / 3;
+    toothCz[tid] = toothCz[tid]! + (combPos[off + 2]! + combPos[off + 5]! + combPos[off + 8]!) / 3;
+    toothCnt[tid] = toothCnt[tid]! + 1;
+  }
+  for (let tid = 0; tid < seg.toothCount; tid++) {
+    if (toothCnt[tid]! > 0) {
+      toothCx[tid] = toothCx[tid]! / toothCnt[tid]!;
+      toothCz[tid] = toothCz[tid]! / toothCnt[tid]!;
+    }
+  }
+
+  const pad = gridStepMm * 2;
+  const u0 = minU - pad;
+  const v0 = minV - pad;
+  const nu = Math.max(12, Math.ceil((maxU - minU + 2 * pad) / gridStepMm) + 1);
+  const nv = Math.max(12, Math.ceil((maxV - minV + 2 * pad) / gridStepMm) + 1);
+  const totalCols = nu * nv;
+
+  const hasTrapCol = new Uint8Array(totalCols);
+  const trapTopH = new Float32Array(totalCols).fill(-Infinity);
+  const trapBotH = new Float32Array(totalCols).fill(-Infinity);
+  const trapSin = new Float32Array(totalCols);
+  const trapNx = new Float32Array(totalCols);
+  const trapNz = new Float32Array(totalCols);
+  const isSolidCol = new Uint8Array(totalCols);
+
+  const rayStartH = maxH + 5.0;
+  const rayDir = dir.clone().negate();
+  const minExitSin = Math.sin((6.0 * Math.PI) / 180);
+  const hitH: number[] = [];
+  const hitTri: number[] = [];
+  const hitDot: number[] = [];
+
+  for (let ui = 0; ui < nu; ui++) {
+    const u = u0 + ui * gridStepMm;
+    for (let vi = 0; vi < nv; vi++) {
+      const v = v0 + vi * gridStepMm;
+      const colIdx = ui * nv + vi;
+      const ox = u * uAxis.x + v * vAxis.x + rayStartH * dir.x;
+      const oy = u * uAxis.y + v * vAxis.y + rayStartH * dir.y;
+      const oz = u * uAxis.z + v * vAxis.z + rayStartH * dir.z;
+
+      hitH.length = 0;
+      hitTri.length = 0;
+      hitDot.length = 0;
+      intersectRayGeometryBvh(
+        combGeom,
+        ox, oy, oz,
+        rayDir.x, rayDir.y, rayDir.z,
+        (dist, triIdx, dotNegPull) => {
+          hitH.push(rayStartH - dist);
+          hitTri.push(triIdx);
+          hitDot.push(-dotNegPull);
+        },
+      );
+      if (hitH.length === 0) continue;
+
+      // Sort descending by h
+      for (let i = 1; i < hitH.length; i++) {
+        const kh = hitH[i]!, kt = hitTri[i]!, kd = hitDot[i]!;
+        let j = i - 1;
+        while (j >= 0 && hitH[j]! < kh) {
+          hitH[j + 1] = hitH[j]!; hitTri[j + 1] = hitTri[j]!; hitDot[j + 1] = hitDot[j]!;
+          j--;
+        }
+        hitH[j + 1] = kh; hitTri[j + 1] = kt; hitDot[j + 1] = kd;
+      }
+
+      const topKind = triKind[hitTri[0]!]!;
+      if (topKind === 1 || topKind === 2) isSolidCol[colIdx] = 1;
+
+      // Highest upward-facing pink gum surface and wax coverage on this ray
+      let gumSurfaceH = -Infinity;
+      let maxWaxH = -Infinity;
+      let minWaxH = Infinity;
+      for (let hi = 0; hi < hitH.length; hi++) {
+        const k = triKind[hitTri[hi]!]!;
+        if (k === 0 && hitDot[hi]! > 0.01 && !Number.isFinite(gumSurfaceH)) {
+          gumSurfaceH = hitH[hi]!;
+        } else if (k === 2) {
+          if (hitH[hi]! > maxWaxH) maxWaxH = hitH[hi]!;
+          if (hitH[hi]! < minWaxH) minWaxH = hitH[hi]!;
+        }
+      }
+
+      // Check for unblocked enamel overhang pockets along the combined pull-off ray
+      for (let hi = 1; hi < hitH.length; hi++) {
+        const tExit = hitTri[hi]!;
+        if (triKind[tExit] !== 1) continue; // Only base enamel overhangs can trap plastic
+        const dExit = hitDot[hi]!;
+        if (dExit >= -minExitSin) continue;
+        const hUpper = hitH[hi]!;
+        if (Number.isFinite(gumSurfaceH) && hUpper < gumSurfaceH - 0.05) continue;
+
+        // If blockout wax spans across this cavity ([minWaxH .. maxWaxH] covers hUpper), it's blocked!
+        if (Number.isFinite(maxWaxH) && maxWaxH >= hUpper - 0.25 && minWaxH <= hUpper + 0.15) {
+          continue;
+        }
+
+        let reEntryH = -Infinity;
+        let reEntryTri = -1;
+        for (let hj = hi + 1; hj < hitH.length; hj++) {
+          if (hitDot[hj]! > 0.01) {
+            reEntryH = hitH[hj]!;
+            reEntryTri = hitTri[hj]!;
+            break;
+          }
+        }
+
+        let candBot = -Infinity;
+        if (Number.isFinite(reEntryH)) {
+          // If re-entry is wax, or wax sits inside the gap, cavity is already blocked out!
+          if (reEntryTri >= 0 && triKind[reEntryTri] === 2) continue;
+          const exitTid = tExit < baseTriCount ? seg.triToothId[tExit]! : -1;
+          const reTid = reEntryTri >= 0 && reEntryTri < baseTriCount ? seg.triToothId[reEntryTri]! : -1;
+          // Skip intra-tooth carved attachment dimples / occlusal pits
+          if (exitTid >= 0 && reTid === exitTid && triKind[reEntryTri] === 1) continue;
+          if (hUpper - reEntryH >= 0.35 && hUpper < hitH[0]! - 0.08) {
+            candBot = Math.max(reEntryH, hUpper - 2.5);
+          }
+        } else if (topKind === 1 && hitH[0]! - hUpper > 0.40 && hUpper > minH + 2.4) {
+          candBot = Math.max(minH + 2.0, hUpper - 2.0);
+        }
+
+        if (!Number.isFinite(candBot)) continue;
+
+        // Compute exit normal for anterior labial gating
+        const off = tExit * 9;
+        const ax = combPos[off]!, ay = combPos[off + 1]!, az = combPos[off + 2]!;
+        const abx = combPos[off + 3]! - ax, aby = combPos[off + 4]! - ay, abz = combPos[off + 5]! - az;
+        const acx = combPos[off + 6]! - ax, acy = combPos[off + 7]! - ay, acz = combPos[off + 8]! - az;
+        const enx = aby * acz - abz * acy;
+        const eny = abz * acx - abx * acz;
+        const enz = abx * acy - aby * acx;
+        const eLen = Math.hypot(enx, eny, enz) || 1;
+        const nx = enx / eLen, nz = enz / eLen;
+
+        if (isFullArch) {
+          const wx = u * uAxis.x + v * vAxis.x + hUpper * dir.x;
+          const wz = u * uAxis.z + v * vAxis.z + hUpper * dir.z;
+          const rx = wx - archMidX;
+          const rz = wz - archFocalZ;
+          const rLen = Math.hypot(rx, rz) || 1;
+          const absAng = Math.abs(Math.atan2(rx, rz));
+          const radDot = (nx * rx + nz * rz) / rLen;
+          const exitTid = tExit < baseTriCount ? seg.triToothId[tExit]! : -1;
+          const labialOffset =
+            exitTid >= 0 && toothCnt[exitTid]! > 0
+              ? ((wx - toothCx[exitTid]!) * rx + (wz - toothCz[exitTid]!) * rz) / rLen
+              : -Infinity;
+          if (absAng < 0.72 && (radDot > 0.22 || labialOffset > 0.75)) continue;
+        }
+
+        if (hUpper > trapTopH[colIdx]!) {
+          hasTrapCol[colIdx] = 1;
+          trapTopH[colIdx] = hUpper;
+          trapBotH[colIdx] = candBot;
+          trapSin[colIdx] = Math.abs(dExit);
+          trapNx[colIdx] = nx;
+          trapNz[colIdx] = nz;
+        }
+      }
+    }
+  }
+
+  combGeom.dispose();
+
+  // Distance from solid non-trap crown core to measure horizontal trap depth
+  const distCore = new Float32Array(totalCols).fill(Infinity);
+  for (let i = 0; i < totalCols; i++) {
+    if (isSolidCol[i] === 1 && hasTrapCol[i] === 0) distCore[i] = 0;
+  }
+  const diagStep = gridStepMm * Math.SQRT2;
+  for (let ui = 1; ui < nu - 1; ui++) {
+    for (let vi = 1; vi < nv - 1; vi++) {
+      const c = ui * nv + vi;
+      if (hasTrapCol[c] === 0) continue;
+      let d = distCore[c]!;
+      d = Math.min(d, distCore[(ui - 1) * nv + vi]! + gridStepMm);
+      d = Math.min(d, distCore[ui * nv + (vi - 1)]! + gridStepMm);
+      d = Math.min(d, distCore[(ui - 1) * nv + (vi - 1)]! + diagStep);
+      d = Math.min(d, distCore[(ui - 1) * nv + (vi + 1)]! + diagStep);
+      distCore[c] = d;
+    }
+  }
+  for (let ui = nu - 2; ui >= 1; ui--) {
+    for (let vi = nv - 2; vi >= 1; vi--) {
+      const c = ui * nv + vi;
+      if (hasTrapCol[c] === 0) continue;
+      let d = distCore[c]!;
+      d = Math.min(d, distCore[(ui + 1) * nv + vi]! + gridStepMm);
+      d = Math.min(d, distCore[ui * nv + (vi + 1)]! + gridStepMm);
+      d = Math.min(d, distCore[(ui + 1) * nv + (vi + 1)]! + diagStep);
+      d = Math.min(d, distCore[(ui + 1) * nv + (vi - 1)]! + diagStep);
+      distCore[c] = d;
+    }
+  }
+
+  // BFS connected components -> discrete clinical pull-off lock traps
+  const vis = new Uint8Array(totalCols);
+  const q = new Int32Array(totalCols);
+  const traps: ThermoformingLockTrap[] = [];
+  const colArea = gridStepMm * gridStepMm;
+
+  for (let ui = 1; ui < nu - 1; ui++) {
+    for (let vi = 1; vi < nv - 1; vi++) {
+      const start = ui * nv + vi;
+      if (hasTrapCol[start] === 0 || vis[start] !== 0) continue;
+      vis[start] = 1;
+      let qh = 0, qt = 0;
+      q[qt++] = start;
+      let maxHoriz = 0, maxVert = 0;
+      let sumX = 0, sumY = 0, sumZ = 0, sumRadDot = 0, cnt = 0;
+      let worstX = 0, worstY = 0, worstZ = 0;
+
+      while (qh < qt) {
+        const cur = q[qh++]!;
+        const cu = Math.floor(cur / nv);
+        const cv = cur - cu * nv;
+        const u = u0 + cu * gridStepMm;
+        const v = v0 + cv * gridStepMm;
+        const hMid = 0.5 * (trapTopH[cur]! + trapBotH[cur]!);
+        const wx = u * uAxis.x + v * vAxis.x + hMid * dir.x;
+        const wy = u * uAxis.y + v * vAxis.y + hMid * dir.y;
+        const wz = u * uAxis.z + v * vAxis.z + hMid * dir.z;
+        sumX += wx; sumY += wy; sumZ += wz; cnt++;
+
+        const rx = wx - archMidX, rz = wz - archFocalZ;
+        const rLen = Math.hypot(rx, rz) || 1;
+        sumRadDot += (trapNx[cur]! * rx + trapNz[cur]! * rz) / rLen;
+
+        const vs = trapTopH[cur]! - trapBotH[cur]!;
+        const sAbs = trapSin[cur]!;
+        const slopeTan = sAbs / Math.max(0.28, Math.sqrt(Math.max(0, 1 - sAbs * sAbs)));
+        const dc = distCore[cur]!;
+        const colD = Math.max(Number.isFinite(dc) ? dc : 0, vs * Math.min(0.55, slopeTan));
+        if (colD > maxHoriz) {
+          maxHoriz = colD;
+          worstX = wx; worstY = wy; worstZ = wz;
+        }
+        if (vs > maxVert) maxVert = vs;
+
+        for (let du = -1; du <= 1; du++) {
+          const nuI = cu + du;
+          if (nuI <= 0 || nuI >= nu - 1) continue;
+          for (let dv = -1; dv <= 1; dv++) {
+            if (du === 0 && dv === 0) continue;
+            const nvI = cv + dv;
+            if (nvI <= 0 || nvI >= nv - 1) continue;
+            const nb = nuI * nv + nvI;
+            if (hasTrapCol[nb] === 1 && vis[nb] === 0) {
+              vis[nb] = 1;
+              q[qt++] = nb;
+            }
+          }
+        }
+      }
+
+      if (cnt < 3 || maxVert < 0.35 || maxHoriz < minTrapDepthMm) continue;
+      const cx = cnt > 0 ? sumX / cnt : worstX;
+      const cy = cnt > 0 ? sumY / cnt : worstY;
+      const cz = cnt > 0 ? sumZ / cnt : worstZ;
+      const fdiInfo = identifyToothAtPoint({ x: cx, y: cy, z: cz }, isUpper, archBounds);
+
+      let nearContact = false;
+      if (options.contactPositions) {
+        for (let ci = 0; ci < options.contactPositions.length; ci++) {
+          const cp = options.contactPositions[ci]!;
+          const d2 = (cx - cp[0]) * (cx - cp[0]) + (cz - cp[2]) * (cz - cp[2]);
+          if (d2 < 2.2 * 2.2) {
+            nearContact = true;
+            break;
+          }
+        }
+      }
+      const meanRadDot = sumRadDot / Math.max(1, cnt);
+      const zone: ThermoformingLockTrap["zone"] = nearContact
+        ? "Interproximal"
+        : meanRadDot < -0.15
+          ? "Lingual/Palatal"
+          : "Buccal";
+
+      traps.push({
+        id: `trap-${traps.length + 1}`,
+        position: [
+          Number(worstX.toFixed(2)),
+          Number(worstY.toFixed(2)),
+          Number(worstZ.toFixed(2)),
+        ],
+        fdi: fdiInfo.fdi || (isUpper ? 16 : 36),
+        zone,
+        depthMm: Number(Math.min(2.5, maxHoriz).toFixed(2)),
+        areaMm2: Number((cnt * colArea).toFixed(1)),
+        severity: maxHoriz >= 0.68 ? "high" : "moderate",
+      });
+    }
+  }
+
+  traps.sort((a, b) => b.depthMm - a.depthMm);
+  const topTraps = traps.slice(0, 10);
+  const highSeverityCount = topTraps.filter((t) => t.severity === "high").length;
+  const maxTrapDepthMm = topTraps.length > 0 ? topTraps[0]!.depthMm : 0;
+  const passed = topTraps.length === 0;
+  const summary = passed
+    ? "Pull-Off Clear — 0 plastic lock traps detected"
+    : `${topTraps.length} pull-off lock spot${topTraps.length === 1 ? "" : "s"} detected (max ${maxTrapDepthMm.toFixed(2)} mm)`;
+
+  return {
+    passed,
+    trapCount: topTraps.length,
+    highSeverityCount,
+    maxTrapDepthMm,
+    traps: topTraps,
+    summary,
+    elapsedMs: Number((performance.now() - t0).toFixed(1)),
+  };
+}
+
 
 

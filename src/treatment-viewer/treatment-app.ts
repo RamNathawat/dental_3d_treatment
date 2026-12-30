@@ -910,7 +910,11 @@ export function createTreatmentApp(
           safeSetVis(activeLowerId, !isUp);
           viewport.setView("top");
           viewport.fitAll();
+          setActiveCadCamBtn(cadCamFrontBtn);
           syncCadTopBar(arch, state.currentIndex);
+        },
+        onViewChange: (preset) => {
+          setActiveCadCamBtn(preset === "bottom" ? cadCamBottomBtn : cadCamFrontBtn);
         },
       });
       blockoutStudioInstance.mount(stageEl);

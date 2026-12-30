@@ -9,7 +9,7 @@ import type { ModelFittingSummary, StageBlockoutResult } from "./types";
 
 const DB_NAME = "dental_blockout_stage_cache_v1";
 const STORE_NAME = "stages";
-const CACHE_SCHEMA_VERSION = "v26-smooth-tooth-wall-seam-26dec";
+const CACHE_SCHEMA_VERSION = "v64c-silky-normals-30dec";
 const MAX_STORED_ENTRIES = 180;
 
 export interface SerializedLayerBuffer {

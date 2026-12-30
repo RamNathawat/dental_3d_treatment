@@ -17,7 +17,7 @@ import {
   Vector3,
 } from "three";
 import { STLExporter } from "three/examples/jsm/exporters/STLExporter.js";
-import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { mergeGeometries, mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import * as fflate from "fflate";
 import type { DrainHole, PrintPrepConfig, StageBlockoutResult } from "./types";
 import { verifyWatertightBlockoutMesh, type BlockoutValidationReport } from "./odc-raycast-blockout";
@@ -26,6 +26,71 @@ export interface PrintableMeshVerification {
   readonly passed: boolean;
   readonly report: BlockoutValidationReport;
   readonly summary: string;
+}
+
+export interface BlockoutAndScanHealth {
+  readonly waxWatertight: boolean;
+  readonly waxSummary: string;
+  readonly scanNotice: string | null;
+  readonly baseReport: BlockoutValidationReport;
+}
+
+/**
+ * Separates our watertight blockout wax verification from any minor open/non-manifold edges
+ * already present inside the original uploaded intraoral scan.
+ */
+export function verifyBlockoutAndScanHealth(
+  baseGeom: BufferGeometry | null,
+  waxGeoms: ReadonlyArray<BufferGeometry | null | undefined>,
+  pullDir?: Vector3,
+): BlockoutAndScanHealth {
+  const baseReport = verifyWatertightBlockoutMesh(baseGeom, pullDir);
+  let waxOpen = 0;
+  let waxNonManifold = 0;
+  let waxInverted = 0;
+  let waxVol = 0;
+  let checkedAnyWax = false;
+
+  for (let i = 0; i < waxGeoms.length; i++) {
+    const wg = waxGeoms[i];
+    if (!wg) continue;
+    const wp = wg.getAttribute("position");
+    if (!wp || wp.count < 9) continue;
+    checkedAnyWax = true;
+    const r = verifyWatertightBlockoutMesh(wg, pullDir);
+    waxOpen += r.boundaryEdgeCount;
+    waxNonManifold += r.nonManifoldEdgeCount;
+    waxInverted += r.invertedFaceCount;
+    waxVol += r.signedVolumeMm3;
+  }
+
+  const waxWatertight = !checkedAnyWax || (waxOpen === 0 && waxInverted === 0);
+  const waxSummary = checkedAnyWax
+    ? waxWatertight
+      ? `Blockout Wax Watertight (${waxVol.toFixed(0)} mm³, 0 holes, 0 inverted)`
+      : `Blockout Wax check: ${waxOpen} open edges, ${waxInverted} inverted faces`
+    : baseReport.passed
+      ? `Verified Watertight (${baseReport.signedVolumeMm3.toFixed(0)} mm³, 0 holes)`
+      : "No active blockout wax layer";
+
+  const scanIssues: string[] = [];
+  if (baseReport.boundaryEdgeCount > 0) {
+    scanIssues.push(`${baseReport.boundaryEdgeCount} open boundary edges`);
+  }
+  if (baseReport.nonManifoldEdgeCount > 0) {
+    scanIssues.push(`${baseReport.nonManifoldEdgeCount} non-manifold edges`);
+  }
+  const scanNotice =
+    scanIssues.length > 0
+      ? `Input scan note: ${scanIssues.join(", ")} inherited from uploaded scan (auto-repaired by slicers)`
+      : null;
+
+  return {
+    waxWatertight,
+    waxSummary,
+    scanNotice,
+    baseReport,
+  };
 }
 
 /**
@@ -146,40 +211,81 @@ export function exportBinaryStl(
 }
 
 /**
- * Combines base+relief mergedGeometry with Component 1 interproximal wax wedges for STL slicing.
+ * Combines base+relief mergedGeometry with ALL active blockout wax shells
+ * (interproximal wedges, dentition undercuts, gingival relief, and Wax Carver sculpts)
+ * and welds microscopic < 0.02 mm seam splits cleanly for STL slicing.
  */
 export function buildCombinedPrintableGeometry(st: StageBlockoutResult): BufferGeometry {
   const baseRaw = st.mergedGeometry || st.baseGeometry;
-  const wedges = st.interproximalGeometry;
-  if (!wedges) return baseRaw;
-
-  const wPos = wedges.getAttribute("position");
-  const wNorm = wedges.getAttribute("normal");
-  if (!wPos || wPos.count === 0) return baseRaw;
-
-  const nonIdxBase = baseRaw.getIndex() ? baseRaw.toNonIndexed() : baseRaw;
-  const bPos = nonIdxBase.getAttribute("position");
-  if (!bPos) return baseRaw;
-  const bNorm = nonIdxBase.getAttribute("normal");
-
-  const bFloats = bPos.count * 3;
-  const wFloats = wPos.count * 3;
-  const outPos = new Float32Array(bFloats + wFloats);
-  outPos.set(bPos.array as Float32Array, 0);
-  outPos.set(wPos.array as Float32Array, bFloats);
-
-  const outNorm = new Float32Array(bFloats + wFloats);
-  if (bNorm && bNorm.count === bPos.count) {
-    outNorm.set(bNorm.array as Float32Array, 0);
+  // Weld microscopic < 0.02 mm unwelded duplicate seam vertices on the base scan cleanly
+  let basePrepared: BufferGeometry = baseRaw;
+  try {
+    const posOnly = new BufferGeometry();
+    const bPosAttr = baseRaw.getAttribute("position");
+    if (bPosAttr && bPosAttr.count >= 9) {
+      posOnly.setAttribute("position", bPosAttr.clone());
+      if (baseRaw.getIndex()) posOnly.setIndex(baseRaw.getIndex()!.clone());
+      const welded = mergeVertices(posOnly, 0.02);
+      posOnly.dispose();
+      basePrepared = welded.getIndex() ? welded.toNonIndexed() : welded;
+      if (basePrepared !== welded) welded.dispose();
+      basePrepared.computeVertexNormals();
+    }
+  } catch {
+    basePrepared = baseRaw.getIndex() ? baseRaw.toNonIndexed() : baseRaw;
   }
-  if (wNorm && wNorm.count === wPos.count) {
-    outNorm.set(wNorm.array as Float32Array, bFloats);
+
+  const waxLayers: BufferGeometry[] = [];
+  const ip = st.interproximalGeometry ?? st.interproximalOverlayGeometry;
+  if (ip) waxLayers.push(ip);
+  if (st.undercutGeometry) waxLayers.push(st.undercutGeometry);
+  if (!st.mergedGeometry && st.gingivalGeometry) waxLayers.push(st.gingivalGeometry);
+  if (st.sculptOverlayGeometry) waxLayers.push(st.sculptOverlayGeometry);
+
+  const chunksPos: Float32Array[] = [];
+  const chunksNorm: Array<Float32Array | null> = [];
+  let totalFloats = 0;
+
+  const pushGeom = (g: BufferGeometry) => {
+    const nonIdx = g.getIndex() ? g.toNonIndexed() : g;
+    const p = nonIdx.getAttribute("position");
+    if (!p || p.count < 3) {
+      if (nonIdx !== g) nonIdx.dispose();
+      return;
+    }
+    const n = nonIdx.getAttribute("normal");
+    const pCopy = new Float32Array(p.array as Float32Array);
+    const nCopy = n && n.count === p.count ? new Float32Array(n.array as Float32Array) : null;
+    chunksPos.push(pCopy);
+    chunksNorm.push(nCopy);
+    totalFloats += pCopy.length;
+    if (nonIdx !== g) nonIdx.dispose();
+  };
+
+  pushGeom(basePrepared);
+  if (basePrepared !== baseRaw) basePrepared.dispose();
+  for (let i = 0; i < waxLayers.length; i++) {
+    pushGeom(waxLayers[i]!);
+  }
+
+  if (totalFloats === 0) return baseRaw;
+  const outPos = new Float32Array(totalFloats);
+  const outNorm = new Float32Array(totalFloats);
+  let off = 0;
+  let allHaveNormals = true;
+  for (let i = 0; i < chunksPos.length; i++) {
+    const p = chunksPos[i]!;
+    outPos.set(p, off);
+    const n = chunksNorm[i];
+    if (n) outNorm.set(n, off);
+    else allHaveNormals = false;
+    off += p.length;
   }
 
   const combined = new BufferGeometry();
   combined.setAttribute("position", new BufferAttribute(outPos, 3));
   combined.setAttribute("normal", new BufferAttribute(outNorm, 3));
-  if (!bNorm || bNorm.count !== bPos.count || !wNorm) {
+  if (!allHaveNormals) {
     combined.computeVertexNormals();
   }
   return combined;

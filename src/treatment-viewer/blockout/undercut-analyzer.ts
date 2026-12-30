@@ -464,9 +464,16 @@ export function analyzeUndercuts(
   const modelHeight = maxY - minY;
   const isFullArch = spanX > 28.0;
 
-  // Balance sagittal draw path automatically on full arches when manual tilt is zero
+  // Balance sagittal draw path ONLY when autoOptimize is explicitly requested at zero tilt.
+  // When tilt is explicit (locked or manual Pitch Setup at 0.0 deg), use exact getInsertionVector
+  // so 0.0 deg and Auto-Suggest pitch comparisons share the exact same geometric baseline!
   let upVec: Vector3;
-  if (isFullArch && Math.abs(axis.tiltX) < 0.01 && Math.abs(axis.tiltY) < 0.01) {
+  if (
+    isFullArch &&
+    axis.autoOptimize === true &&
+    Math.abs(axis.tiltX) < 0.01 &&
+    Math.abs(axis.tiltY) < 0.01
+  ) {
     upVec = computeBestFitArchUpVec(
       pos,
       norm,

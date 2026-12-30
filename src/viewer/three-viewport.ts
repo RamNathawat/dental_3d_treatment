@@ -286,11 +286,16 @@ class ThreeViewport implements Viewport {
     installOrbitDrag(canvas, {
       onTurn: (drag) => {
         if (this.isCameraLocked) return;
+        if (this.pitchOnlyHandler) {
+          this.isOrbitDragging = true;
+          this.pitchOnlyHandler(drag.y);
+          return;
+        }
         this.isOrbitDragging = true;
         this.turnCamera(drag);
       },
       onPan: (drag) => {
-        if (this.isCameraLocked) return;
+        if (this.isCameraLocked || this.pitchOnlyHandler) return;
         this.isOrbitDragging = true;
         this.panCamera(drag);
       },
@@ -299,7 +304,7 @@ class ThreeViewport implements Viewport {
         this.handleCameraSettled();
       },
       isLocked: () => this.isCameraLocked,
-      isPanMode: () => this.panMode,
+      isPanMode: () => this.panMode && !this.pitchOnlyHandler,
     });
     // A held finger asks for a new orbit centre, which is what a touch screen has instead of the
     // right-drag that moves one around with a mouse.
@@ -582,6 +587,7 @@ class ThreeViewport implements Viewport {
 
   private isCameraLocked = false;
   private panMode = false;
+  private pitchOnlyHandler: ((dy: number) => void) | null = null;
 
   getControls(): OrbitControls {
     return this.controls;
@@ -594,6 +600,46 @@ class ThreeViewport implements Viewport {
 
   getCameraLocked(): boolean {
     return this.isCameraLocked;
+  }
+
+  setPitchOnlyMode(onPitchDeltaPx: ((dy: number) => void) | null): void {
+    this.pitchOnlyHandler = onPitchDeltaPx;
+    if (onPitchDeltaPx) {
+      this.controls.enablePan = false;
+      this.renderer.domElement.style.cursor = "ns-resize";
+    } else {
+      this.controls.enablePan = true;
+      this.renderer.domElement.style.cursor = this.panMode ? "move" : "";
+    }
+  }
+
+  setOcclusalPitchView(
+    isUpper: boolean,
+    pitchDeg: number,
+    preserveZoom = false,
+  ): void {
+    const rad = (pitchDeg * Math.PI) / 180;
+    const xAxis = new Vector3(1, 0, 0);
+    const direction = new Vector3(0, isUpper ? -1 : 1, 0)
+      .applyAxisAngle(xAxis, rad)
+      .normalize();
+    const up = new Vector3(0, 0, 1).applyAxisAngle(xAxis, rad).normalize();
+
+    this.camera.up.copy(up);
+    this.syncControlsUpAxis();
+
+    const box = this.contentBounds();
+    if (preserveZoom && box !== null) {
+      const target = this.controls.target.clone();
+      const dist = Math.max(10, this.camera.position.distanceTo(target));
+      this.camera.position.copy(target).addScaledVector(direction, dist);
+      this.camera.lookAt(target);
+      this.controls.update();
+      this.syncTrackedControlsState();
+    } else if (box !== null) {
+      this.frame(box, direction);
+    }
+    this.needsRender = true;
   }
 
   setPanMode(enabled: boolean): void {

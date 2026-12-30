@@ -35,12 +35,11 @@ import { generateVolumetricSculptWax } from "./volumetric-wax-brush";
 import {
   buildArchRaycastField,
   detectSegmentedAdjacentGaps,
-  flushGapFailReason,
-  generateEdentulousAndTerminalBlockoutMesh,
   generateFlushInterproximalGapMesh,
   hasEnamelOnBothSides,
   optimizePullOffAxis,
   reconcileSegmentedContacts,
+  resolveToothPairMetaForContact,
   runOdcRaycastBlockoutPilot,
   segmentDentalArch,
   type ArchRaycastField,
@@ -129,6 +128,7 @@ interface GeomPrecomputeCache {
   meshContext?: ConformalMeshContext | null;
   snappedAutoApplied?: boolean;
   isCervicalBorder?: Uint8Array;
+  cejWeight?: Float32Array;
   hasCervicalBorder?: boolean;
   weldId?: Int32Array;
   weldCount?: number;
@@ -141,7 +141,7 @@ interface GeomPrecomputeCache {
     smoothedUcDisp: Float32Array;
   };
   reliefCacheMap?: Map<string, ReliefCacheEntry>;
-  perContactWedgeCache?: Map<string, { positions: Float32Array; normals: Float32Array }>;
+  perContactWedgeCache?: Map<string, { positions: Float32Array; normals: Float32Array; volume: number }>;
   odcSegmentation?: ArchSegmentation;
   stageOptAxis?: {
     tiltXDeg: number;
@@ -277,10 +277,11 @@ function getOrCreatePrecomputeCache(
 function ensureCejBorderCache(
   baseGeometry: BufferGeometry,
   cache: GeomPrecomputeCache,
-): { isCervicalBorder: Uint8Array; hasCervicalBorder: boolean } {
+): { isCervicalBorder: Uint8Array; cejWeight?: Float32Array; hasCervicalBorder: boolean } {
   if (cache.isCervicalBorder && cache.hasCervicalBorder !== undefined) {
     return {
       isCervicalBorder: cache.isCervicalBorder,
+      cejWeight: cache.cejWeight,
       hasCervicalBorder: cache.hasCervicalBorder,
     };
   }
@@ -372,28 +373,64 @@ function ensureCejBorderCache(
       }
     }
 
-    // Pass 2: Smooth 1-ring dilation around CEJ seam
+    // Pass 2: Smooth 4-ring geodesic CEJ band with welded Laplacian smoothing (smooth C1 gingival collar)
     if (hasCervicalBorder) {
-      for (let t = 0; t < numTris; t++) {
-        const i0 = index ? index.getX(t * 3) : t * 3;
-        const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
-        const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
-        if (
-          isCervicalBorder[i0] === 2 ||
-          isCervicalBorder[i1] === 2 ||
-          isCervicalBorder[i2] === 2
-        ) {
-          if (isCervicalBorder[i0] === 0) isCervicalBorder[i0] = 1;
-          if (isCervicalBorder[i1] === 0) isCervicalBorder[i1] = 1;
-          if (isCervicalBorder[i2] === 0) isCervicalBorder[i2] = 1;
+      const { weldId, weldCount } = ensureWeldCache(baseGeometry, true, cache);
+      const { head, edgeTo, edgeNext } = ensureWeldGraphCache(baseGeometry, weldId, weldCount, cache);
+      const wVal = new Float32Array(weldCount);
+      for (let i = 0; i < count; i++) {
+        if (isCervicalBorder[i] === 2) {
+          wVal[weldId[i]!] = 1.0;
         }
       }
+      // 3-ring geodesic expansion with cosine taper (1.0 -> 0.72 -> 0.36 -> 0.12)
+      const ringW = [0.78, 0.45, 0.18];
+      for (let ring = 0; ring < ringW.length; ring++) {
+        const nextW = new Float32Array(wVal);
+        const rw = ringW[ring]!;
+        for (let w = 0; w < weldCount; w++) {
+          if (wVal[w]! > 0) continue;
+          let maxNb = 0;
+          for (let e = head[w]!; e !== -1; e = edgeNext[e]!) {
+            const nv = wVal[edgeTo[e]!]!;
+            if (nv > maxNb) maxNb = nv;
+          }
+          if (maxNb > 0) {
+            nextW[w] = Math.max(nextW[w]!, maxNb * rw);
+          }
+        }
+        wVal.set(nextW);
+      }
+      // 4 passes of Laplacian smoothing along welded mesh edges for glossy, non-voxelized ribbon
+      const smW = new Float32Array(weldCount);
+      for (let pass = 0; pass < 4; pass++) {
+        smW.set(wVal);
+        for (let w = 0; w < weldCount; w++) {
+          let sum = wVal[w]! * 2;
+          let deg = 2;
+          for (let e = head[w]!; e !== -1; e = edgeNext[e]!) {
+            sum += wVal[edgeTo[e]!]!;
+            deg++;
+          }
+          smW[w] = sum / deg;
+        }
+        wVal.set(smW);
+      }
+      const cejWeight = new Float32Array(count);
+      for (let i = 0; i < count; i++) {
+        const v = wVal[weldId[i]!]!;
+        if (v >= 0.08) {
+          cejWeight[i] = Math.min(1.0, v * 1.15);
+          if (isCervicalBorder[i] === 0) isCervicalBorder[i] = 1;
+        }
+      }
+      cache.cejWeight = cejWeight;
     }
   }
 
   cache.isCervicalBorder = isCervicalBorder;
   cache.hasCervicalBorder = hasCervicalBorder;
-  return { isCervicalBorder, hasCervicalBorder };
+  return { isCervicalBorder, cejWeight: cache.cejWeight, hasCervicalBorder };
 }
 
 function ensureWeldCache(
@@ -590,7 +627,7 @@ export function generateBlockout(
   let adaptedAxis: StageBlockoutResult["adaptedAxis"];
   if (stageNumber > 1 && protocol.insertionAxis.autoOptimize === true) {
     if (!pre.odcSegmentation) {
-      pre.odcSegmentation = segmentDentalArch(baseGeometry);
+      pre.odcSegmentation = segmentDentalArch(baseGeometry, undefined, undefined, isUpper, pre.detected);
     }
     if (!pre.stageOptAxis) {
       const opt = optimizePullOffAxis(baseGeometry, pre.odcSegmentation, isUpper);
@@ -656,12 +693,31 @@ export function generateBlockout(
   }
 
   // Unified Clinical Blockout (ODC pull-off axis + BVH raycast + per-tooth segmentation + SDF)
+  // On Stage > 1 with canonical Stage-1/previous-stage referenceContacts, track each contact
+  // locally within physiological bounds and lock canonical contact topology (zero phantom 27-28!).
   const pullDirVec = getInsertionVector(effectiveAxis, isUpper);
-  const axisFieldKey = `${pullDirVec.x.toFixed(3)},${pullDirVec.y.toFixed(3)},${pullDirVec.z.toFixed(3)}`;
-  if (!pre.odcSegmentation) {
-    pre.odcSegmentation = segmentDentalArch(baseGeometry);
-  }
+  const hasRefTracking =
+    stageNumber > 1 && Boolean(options?.referenceContacts && options.referenceContacts.length >= 2);
+  const refTrackSig = hasRefTracking
+    ? options!.referenceContacts!
+        .map((r) => `${r.contactKey}:${r.position[0].toFixed(1)},${r.position[2].toFixed(1)}`)
+        .join("|")
+    : "auto";
+  const axisFieldKey = `${pullDirVec.x.toFixed(3)},${pullDirVec.y.toFixed(3)},${pullDirVec.z.toFixed(3)}|${refTrackSig}`;
+
   if (!pre.odcField || pre.odcFieldKey !== axisFieldKey) {
+    const baseDetectedForStage = hasRefTracking
+      ? detectMeshContacts(baseGeometry, isUpper, options!.referenceContacts!)
+      : detected;
+    if (!pre.odcSegmentation || hasRefTracking) {
+      pre.odcSegmentation = segmentDentalArch(
+        baseGeometry,
+        undefined,
+        undefined,
+        isUpper,
+        baseDetectedForStage,
+      );
+    }
     const odcField = buildArchRaycastField(baseGeometry, isUpper, {
       gridStepMm: 0.24,
       pullDir: pullDirVec,
@@ -669,17 +725,16 @@ export function generateBlockout(
     });
     const segGaps = detectSegmentedAdjacentGaps(baseGeometry, odcField);
     const reconciled = reconcileSegmentedContacts(
-      detected,
+      baseDetectedForStage,
       segGaps,
       isUpper,
       pre.archBounds,
       baseGeometry,
       odcField,
+      hasRefTracking,
     );
-    if (!pre.odcGapsMerged) {
-      detected.splice(0, detected.length, ...reconciled.contacts);
-      pre.odcGapsMerged = true;
-    }
+    detected.splice(0, detected.length, ...reconciled.contacts);
+    pre.odcGapsMerged = true;
     pre.odcField = odcField;
     pre.odcMetaByKey = reconciled.metaByKey;
     pre.odcFieldKey = axisFieldKey;
@@ -734,6 +789,12 @@ export function generateBlockout(
       if (!hasEnamelOnBothSides(baseGeometry, pre.odcField!, carried, true)) return;
       stageDetected.push(carried);
       existingKeys.add(carried.contactKey);
+      if (pre.odcMetaByKey && !pre.odcMetaByKey.has(carried.contactKey)) {
+        const recMeta = resolveToothPairMetaForContact(baseGeometry, pre.odcField!, carried);
+        if (recMeta) {
+          pre.odcMetaByKey.set(carried.contactKey, recMeta);
+        }
+      }
     };
 
     if (stageNumber > 1 && options?.referenceContacts) {
@@ -943,6 +1004,20 @@ export function generateBlockout(
           lingualWidthMm: c.lingualWidthMm,
         };
 
+        // Respect Gap Filler = OFF on open diastemas (> 1.10 mm): do NOT bridge empty space with a
+        // floating square interproximal block when the two teeth clearly do not touch!
+        const isCustomContact = c.toothA === 0 && c.toothB === 0;
+        if (
+          !bridgeSpaces &&
+          !isUserTuned &&
+          !isCustomContact &&
+          pre.odcField &&
+          pre.odcField.teeth.length >= 4 &&
+          (c.clearanceMm ?? 0) > 1.10
+        ) {
+          continue;
+        }
+
         const isAnt = Math.abs(c.toothA % 10) <= 3 && Math.abs(c.toothB % 10) <= 3;
         const isMolar = Math.abs(c.toothA % 10) >= 6 || Math.abs(c.toothB % 10) >= 6;
         const rotDeg = protocol.contactRotations?.[c.contactKey] ?? 0;
@@ -978,12 +1053,11 @@ export function generateBlockout(
             cachedSingle = {
               positions: flushRes.positions,
               normals: flushRes.normals,
+              volume: Math.max(0.25, flushRes.volume),
             };
-          } else if (
-            !pre.odcField ||
-            pre.odcField.teeth.length < 2 ||
-            (flushGapFailReason !== "few-samples" && flushGapFailReason !== "no-shoulder")
-          ) {
+          } else if (!pre.odcField || pre.odcField.teeth.length < 2) {
+            // Only allow legacy geometric wedge fallback on unsegmented synthetic test meshes —
+            // NEVER fall back on real clinical arches (eliminates legacy bow-ties & detached confetti!).
             const wedge = createWaxWedgeGeometry(detectedC, isUpper, {
               concavityMm: 0.25,
               maxSpanMm: isAnt ? 0.48 : (isMolar ? 0.85 : 0.64),
@@ -991,14 +1065,22 @@ export function generateBlockout(
               bridgeSpaces,
               meshContext: wedgeMeshContext,
               isUserTuned,
-              skipGapSnap: !isUserTuned && !(c.toothA === 0 && c.toothB === 0),
+              skipGapSnap: !isUserTuned && !isCustomContact,
             });
             const posAttr = wedge.getAttribute("position");
             const normAttr = wedge.getAttribute("normal");
             if (posAttr && normAttr) {
+              const estVol = Math.max(
+                0.4,
+                c.spanMm *
+                  0.14 *
+                  (Math.abs(c.baseY - c.apexY) || 2.5) *
+                  Math.max(0.35, thicknessMm),
+              );
               cachedSingle = {
                 positions: posAttr.array as Float32Array,
                 normals: normAttr.array as Float32Array,
+                volume: estVol,
               };
             }
           }
@@ -1031,64 +1113,13 @@ export function generateBlockout(
           colChunks.push(cArr);
           totalFloats += pArr.length;
 
-          const singleVol = Math.max(
-            0.8,
-            c.spanMm *
-              0.18 *
-              (Math.abs(c.baseY - c.apexY) || 2.8) *
-              ((c.buccalWidthMm || 1.2) + (c.lingualWidthMm || 1.2)) *
-              0.18,
-          );
-          sumVolume += singleVol;
+          // Sum genuine solid CAD wedge volume (mm^3) so 0.10 -> 0.60 -> 1.50 mm grows strictly monotonically
+          sumVolume += cachedSingle.volume;
         }
       }
 
-      // In full-arch mode, also block out open proximal walls bordering edentulous spaces
-      // (mesial of tipped molars & distal of bounding premolars) and distal undercuts of terminal molars.
-      if ((!focusKey || focusKey === "all") && pre.odcField && pre.odcField.teeth.length >= 4) {
-        const openWallCacheKey = `__open_walls__|${isUpper ? 1 : 0}|${axisFieldKey}|${thicknessMm.toFixed(2)}|${bridgeSpaces ? 1 : 0}`;
-        let perContactMap = pre.perContactWedgeCache;
-        if (!perContactMap) {
-          perContactMap = new Map();
-          pre.perContactWedgeCache = perContactMap;
-        }
-        let cachedOpenWalls = perContactMap.get(openWallCacheKey);
-        if (!cachedOpenWalls) {
-          const openRes = generateEdentulousAndTerminalBlockoutMesh(baseGeometry, pre.odcField, {
-            thicknessMm,
-            voxelStepMm: 0.18,
-            draftAngleDeg: Math.max(2.5, protocol.undercut.draftAngleDeg || 3.0),
-            bridgeSpaces,
-          });
-          if (openRes && openRes.positions.length >= 18) {
-            cachedOpenWalls = {
-              positions: openRes.positions,
-              normals: openRes.normals,
-            };
-            perContactMap.set(openWallCacheKey, cachedOpenWalls);
-          }
-        }
-        if (cachedOpenWalls) {
-          const pArr = cachedOpenWalls.positions;
-          const nArr = cachedOpenWalls.normals;
-          const vCount = Math.floor(pArr.length / 3);
-          const cArr = new Float32Array(vCount * 3);
-          for (let ci = 0; ci < vCount; ci++) {
-            cArr[ci * 3] = defaultWaxColor.r;
-            cArr[ci * 3 + 1] = defaultWaxColor.g;
-            cArr[ci * 3 + 2] = defaultWaxColor.b;
-          }
-          slices.push({
-            contactKey: "__open_walls__",
-            startFloat: totalFloats,
-            lenFloats: pArr.length,
-          });
-          posChunks.push(pArr);
-          normChunks.push(nArr);
-          colChunks.push(cArr);
-          totalFloats += pArr.length;
-        }
-      }
+      // Layer 1 (Interproximal Wax) maps strictly 1-to-1 to active interproximal contact markers
+      // (matching Titan Auto Wax-Up: zero marker-less edentulous/terminal blobs injected into Layer 1).
 
       wedgePos = new Float32Array(totalFloats);
       wedgeNorm = new Float32Array(totalFloats);
@@ -1798,7 +1829,7 @@ export function generateBlockout(
       let dzOut = 0;
       let curType = 0;
 
-      // Component 2: Gingival Margin Relief (#4ade80 green collar along CEJ)
+      // Component 2: Gingival Margin Relief (#4ade80 smooth C1 collar along CEJ)
       if (protocol.gingival.enabled && gingBorder > 0) {
         const angle = Math.atan2(rx, rz);
         const s = Math.max(
@@ -1813,8 +1844,11 @@ export function generateBlockout(
         );
 
         if (!isOcclusalTable && distFromTip >= 2.2) {
-          let borderLevel = cejInfo!.hasCervicalBorder ? gingBorder : 0;
-          if (!cejInfo!.hasCervicalBorder) {
+          let reliefFactor = 0;
+          if (cejInfo!.hasCervicalBorder) {
+            const cw = cejInfo!.cejWeight?.[i] ?? (gingBorder === 2 ? 1.0 : 0.62);
+            reliefFactor = cw;
+          } else {
             const normRadialDot = rHypot > 0.001 ? (vNorm.x * rx + vNorm.z * rz) / rHypot : 0;
             let baseCrownHeight = isUpper ? 5.4 : 4.8;
             const absAngle = Math.abs(angle);
@@ -1822,16 +1856,16 @@ export function generateBlockout(
             else if (absAngle >= 0.46) baseCrownHeight -= 0.55;
             const scallop = Math.max(-0.8, Math.min(0.5, 0.4 * Math.max(0, normRadialDot)));
             const cejHeight = baseCrownHeight + scallop;
-            if (distFromTip >= cejHeight - 0.45 && distFromTip <= cejHeight + 0.45) {
-              borderLevel = 2;
+            const dCej = Math.abs(distFromTip - cejHeight);
+            if (dCej <= 0.65) {
+              reliefFactor = 0.5 * (1 + Math.cos((Math.PI * dCej) / 0.65));
             }
           }
 
-          if (borderLevel > 0) {
+          if (reliefFactor > 0.08) {
             const fdi = vertexFdi![i]!;
             const isEdentulous = protocol.gingival.excludeEdentulous && (fdi % 10 === 8);
             if (!isEdentulous) {
-              const reliefFactor = borderLevel === 2 ? 1.0 : 0.62;
               const gDisp = protocol.gingival.reliefMm * reliefFactor;
               if (gDisp > curMag) {
                 curMag = gDisp;
@@ -2117,9 +2151,9 @@ export function generateBlockout(
         if (v === false) excludedFdiTeeth.add(Number(k));
       }
       const odcRes = runOdcRaycastBlockoutPilot(baseGeometry, isUpper, {
-        gridStepMm: 0.26,
+        gridStepMm: 0.22,
         draftAngleDeg: protocol.undercut.draftAngleDeg,
-        maxUndercutDepthMm: 2.2,
+        maxUndercutDepthMm: 2.5,
         allowableDepthMm: protocol.undercut.maxDepthMm,
         excludedFdiTeeth: excludedFdiTeeth.size > 0 ? excludedFdiTeeth : undefined,
         archBounds: pre.archBounds,
@@ -2144,6 +2178,7 @@ export function generateBlockout(
             ucCol[i + 1] = uG;
             ucCol[i + 2] = uB;
           }
+          reliefVol += odcRes.totalUndercutVolumeMm3;
           sumVolume += odcRes.totalUndercutVolumeMm3;
         }
         odcRes.waxGeometry.dispose();
@@ -2277,18 +2312,27 @@ export function generateBlockout(
   const undercutGeometry = makeLayerGeom(ucPos, ucNorm, ucCol);
   const sculptOverlayGeometry = makeLayerGeom(volPos, volNorm, volCol);
 
-  // Report genuine measured average undercut depth (do not artificially clamp to 0.21 mm)
+  // Report genuine measured average undercut depth & active layer-aware blockout surface area
   const effectiveAvgDepthMm = Number(survey.avgDepthMm.toFixed(2));
   const interproxAreaMm2 =
     protocol.interproximal.enabled && wedgePos.length >= 9
       ? computeMeshSurfaceAreaMm2(wedgePos) * 0.45
       : 0;
-  const effectiveUndercutAreaMm2 =
-    protocol.undercut.enabled && odcUndercutAreaMm2 !== null
-      ? Number((odcUndercutAreaMm2 + interproxAreaMm2).toFixed(1))
-      : protocol.interproximal.enabled
-        ? Number(interproxAreaMm2.toFixed(1))
-        : survey.undercutAreaMm2;
+  const gingivalAreaMm2 =
+    protocol.gingival.enabled && gingPos.length >= 9
+      ? computeMeshSurfaceAreaMm2(gingPos)
+      : 0;
+  const undercutLayerAreaMm2 =
+    protocol.undercut.enabled && ucPos.length >= 9
+      ? computeMeshSurfaceAreaMm2(ucPos) * 0.45
+      : protocol.undercut.enabled && odcUndercutAreaMm2 !== null
+        ? odcUndercutAreaMm2
+        : 0;
+  const anyLayerEnabled =
+    protocol.interproximal.enabled || protocol.gingival.enabled || protocol.undercut.enabled;
+  const effectiveUndercutAreaMm2 = anyLayerEnabled
+    ? Number((interproxAreaMm2 + gingivalAreaMm2 + undercutLayerAreaMm2).toFixed(1))
+    : 0;
   const effectiveSurvey = {
     ...survey,
     avgDepthMm: effectiveAvgDepthMm,

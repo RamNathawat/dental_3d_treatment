@@ -375,6 +375,15 @@ describe("Blockout Studio UI & Interaction", () => {
     expect(cameraLocked).toBe(false);
     expect(lockHistory).toEqual([true, false]);
 
+    // Stationary click with 2px hand jitter must NOT move marker or write a contact override
+    const posBeforeClick = markerMesh.position.clone();
+    const overridesBefore = JSON.stringify((studio as any).protocol.contactOverrides ?? null);
+    canvas.dispatchEvent(ptr("pointerdown", 100, 100));
+    canvas.dispatchEvent(ptr("pointermove", 102, 101));
+    window.dispatchEvent(ptr("pointerup", 102, 101));
+    expect(markerMesh.position.distanceTo(posBeforeClick)).toBe(0);
+    expect(JSON.stringify((studio as any).protocol.contactOverrides ?? null)).toBe(overridesBefore);
+
     studio.unmount();
   });
 
@@ -442,13 +451,12 @@ describe("Blockout Studio UI & Interaction", () => {
     expect(undercutMesh).not.toBeNull();
     expect(sculptMesh).not.toBeNull();
 
-    // Seed synthetic interproximal geometry to test instant GPU toggle & live thickness preview
+    // Seed synthetic interproximal geometry to test instant GPU toggle & truthful cached slider
     const sampleGeom = new SphereGeometry(1.0, 8, 8).toNonIndexed();
     sampleGeom.computeVertexNormals();
     waxMesh!.geometry = sampleGeom;
     waxMesh!.visible = true;
     (studio as any).builtInterproxKey = (studio as any).getInterproxLayerKey(0);
-    (studio as any).builtProxThicknessMm = 0.6;
 
     const chkProx = container.querySelector<HTMLInputElement>(".bo-chk-prox")!;
     chkProx.checked = false;
@@ -462,17 +470,38 @@ describe("Blockout Studio UI & Interaction", () => {
     expect(waxMesh!.visible).toBe(true);
     expect(waxMesh!.geometry).toBe(sampleGeom);
 
-    // Dragging Wax Thickness slider scales vertex positions live along normals
-    const beforePos0 = sampleGeom.getAttribute("position").getX(0);
+    // Dragging Wax Thickness slider updates label & protocol immediately WITHOUT fake vertex bloat!
     const rngProx = container.querySelector<HTMLInputElement>(".bo-range-prox")!;
     rngProx.value = "1.4";
     rngProx.dispatchEvent(new Event("input"));
-    expect(waxMesh!.geometry).not.toBe(sampleGeom); // Cloned so cached buffer is never corrupted
-    const afterPos0 = waxMesh!.geometry.getAttribute("position").getX(0);
-    const norm0 = sampleGeom.getAttribute("normal").getX(0);
-    if (Math.abs(norm0) > 1e-4) {
-      expect(afterPos0).not.toBeCloseTo(beforePos0, 3);
-    }
+    expect(container.querySelector(".bo-val-prox")!.textContent).toBe("1.40 mm");
+    expect((studio as any).protocol.interproximal.thicknessMm).toBeCloseTo(1.4, 3);
+    // Never mutates or clones-with-bloat when waiting for real rolling-ball geometry
+    expect(waxMesh!.geometry).toBe(sampleGeom);
+
+    // When a real cached rolling-ball result already exists for a thickness value, dragging onto it
+    // applies the true cached geometry in < 1 ms without needing a worker roundtrip!
+    const cachedGeom = new SphereGeometry(1.2, 8, 8).toNonIndexed();
+    cachedGeom.computeVertexNormals();
+    (studio as any).protocol.interproximal.thicknessMm = 1.2;
+    const key12 = (studio as any).buildProtocolCacheKey(0);
+    (studio as any).protocolResultCache.set(key12, {
+      stageNumber: 1,
+      stageId: "stage-01",
+      interproximalOverlayGeometry: cachedGeom,
+      gingivalGeometry: null,
+      undercutGeometry: null,
+      sculptOverlayGeometry: null,
+      waxGeometry: cachedGeom,
+      interproximalGeometry: null,
+      contacts: [],
+      heatmapColors: null,
+      stats: { maxUndercutMm: 1.5, meanUndercutMm: 0.8, blockoutAreaMm2: 120 },
+    });
+    rngProx.value = "1.2";
+    rngProx.dispatchEvent(new Event("input"));
+    expect(container.querySelector(".bo-val-prox")!.textContent).toBe("1.20 mm");
+    expect(waxMesh!.geometry).toBe(cachedGeom);
 
     studio.unmount();
   });
@@ -620,6 +649,169 @@ describe("Blockout Studio UI & Interaction", () => {
     ];
     const filtered = (studio as any).filterActiveContacts(staleContacts);
     expect(filtered.map((c: any) => c.contactKey)).toEqual(["12-11"]);
+
+    studio.unmount();
+  });
+
+  it("opens in Occlusal Pitch-Only setup with yaw/roll locked and unlocks 3D orbit after Lock Pull-Off Axis", () => {
+    let pitchCallback: ((dy: number) => void) | null = null;
+    const occlusalCalls: Array<{ isUpper: boolean; pitchDeg: number }> = [];
+    const pitchViewport: Viewport = {
+      ...mockViewport,
+      setPitchOnlyMode: (cb) => {
+        pitchCallback = cb;
+      },
+      setOcclusalPitchView: (isUpper, pitchDeg) => {
+        occlusalCalls.push({ isUpper, pitchDeg });
+      },
+    };
+
+    const container = document.createElement("div");
+    const studio = new BlockoutStudio({
+      viewport: pitchViewport,
+      manifest,
+      initialArch: "upper",
+    });
+    studio.mount(container);
+
+    // Enters Step 1 Pitch-Only setup on fresh unlocked arch
+    expect(studio.isPitchSetupModeActive()).toBe(true);
+    expect(pitchCallback).not.toBeNull();
+    expect(occlusalCalls[0]).toEqual({ isUpper: true, pitchDeg: 0 });
+    const pitchBar = container.querySelector(".bo-pitch-bar");
+    expect(pitchBar?.classList.contains("bo-pitch-bar--hidden")).toBe(false);
+
+    // Dragging vertically pitches strictly along tiltX with tiltY = 0° locked
+    pitchCallback!(25); // +4.0°
+    expect((studio as any).protocol.insertionAxis.tiltX).toBe(4);
+    expect((studio as any).protocol.insertionAxis.tiltY).toBe(0);
+
+    // Steep pitch (>20°) displays soft amber clinical caution badge
+    studio.setPitchDeg(24);
+    const cautionEl = container.querySelector<HTMLElement>(".bo-pitch-caution");
+    expect(cautionEl?.style.display).toBe("inline-flex");
+
+    // Clicking Lock Pull-Off Axis locks the axis across stages & unlocks full 3D orbit
+    const lockBtn = container.querySelector<HTMLButtonElement>(".bo-pitch-lock");
+    lockBtn?.click();
+    expect(studio.isPitchSetupModeActive()).toBe(false);
+    expect(pitchCallback).toBeNull();
+    expect((studio as any).protocol.insertionAxis.locked).toBe(true);
+    expect((studio as any).protocol.insertionAxis.tiltY).toBe(0);
+    expect((studio as any).protocol.insertionAxis.autoOptimize).toBe(false);
+    expect(pitchBar?.classList.contains("bo-pitch-bar--hidden")).toBe(true);
+
+    // Lower arch stays independent and enters its own Pitch-Only setup until locked
+    studio.setArch("lower");
+    expect(studio.isPitchSetupModeActive()).toBe(true);
+    expect((studio as any).protocol.insertionAxis.tiltX).toBe(0);
+    expect((studio as any).protocol.insertionAxis.locked).toBe(false);
+
+    // Switching back to Upper remembers Upper's locked 24° pitch without re-entering setup
+    studio.setArch("upper");
+    expect(studio.isPitchSetupModeActive()).toBe(false);
+    expect((studio as any).protocol.insertionAxis.tiltX).toBe(24);
+    expect((studio as any).protocol.insertionAxis.locked).toBe(true);
+
+    studio.unmount();
+  });
+
+  it("clears stale opposite-arch contacts on arch switch, honors unequal stage counts, clears baked heatmaps across stages, and resets reduction badges at 0 deg", () => {
+    const geomS0 = mockGeom.clone();
+    const geomS1 = mockGeom.clone();
+    // Save distinct pristine vertex colors on Stage 2 geometry
+    const posS1 = geomS1.getAttribute("position");
+    const origColsS1 = new Float32Array(posS1.count * 3);
+    for (let i = 0; i < posS1.count; i++) {
+      origColsS1[i * 3] = 0.92;
+      origColsS1[i * 3 + 1] = 0.90;
+      origColsS1[i * 3 + 2] = 0.85;
+    }
+    geomS1.setAttribute("color", new BufferAttribute(origColsS1, 3));
+
+    let activeIdx = 0;
+    const upperMesh = new Mesh(geomS0, new MeshStandardMaterial({ vertexColors: true }));
+    const lowerMesh = new Mesh(geomS0.clone(), new MeshStandardMaterial({ vertexColors: true }));
+    mockScene.add(upperMesh, lowerMesh);
+
+    const testViewport: Viewport = {
+      ...mockViewport,
+      getLayerGeometry: (id: string) => {
+        if (id === "upper-arch") return activeIdx === 0 ? geomS0 : geomS1;
+        return lowerMesh.geometry;
+      },
+      getLayerMesh: (id: string) => (id === "upper-arch" ? upperMesh : lowerMesh),
+    };
+
+    const container = document.createElement("div");
+
+    const unequalManifest: CaseManifest = {
+      caseId: "unequal-case-v42",
+      patientName: "Muhsina Test",
+      upperStagesCount: 43,
+      lowerStagesCount: 25,
+      treatmentStages: Array.from({ length: 43 }, (_, idx) => ({
+        id: `stage-${String(idx + 1).padStart(2, "0")}`,
+        label: `Stage ${idx + 1}`,
+        stageNumber: idx + 1,
+        doctorOnly: false,
+        upper: { filename: `U_${idx + 1}.glb`, url: `/u/${idx + 1}.glb` },
+        lower: { filename: `L_${Math.min(idx + 1, 25)}.glb`, url: `/l/${Math.min(idx + 1, 25)}.glb` },
+      })),
+      templateStages: [],
+      ambiguities: [],
+    };
+
+    const studio = new BlockoutStudio({
+      viewport: testViewport,
+      manifest: unequalManifest,
+      initialArch: "upper",
+    });
+    studio.mount(container);
+
+    // 1. Unequal stage counts: Upper = 43, Lower = 25, and clamping when switching from Upper Stage 30 -> Lower
+    expect(studio.getActiveArchStageCount(true)).toBe(43);
+    expect(studio.getActiveArchStageCount(false)).toBe(25);
+    studio.setStageIndex(30);
+    expect(studio.getStageIndex()).toBe(30);
+
+    // Seed an Upper contact row in the table before switching to Lower
+    const tbody = container.querySelector<HTMLElement>(".bo-contacts-table-body");
+    if (tbody) tbody.innerHTML = `<tr data-contact-key="17-16"><td>17-16</td></tr>`;
+
+    studio.setArch("lower");
+    expect(studio.getStageIndex()).toBe(24); // Clamped cleanly to Stage 25 (index 24)!
+    const slider = container.querySelector<HTMLInputElement>(".bo-dock-slider");
+    expect(slider?.max).toBe("24");
+    // Stale Upper contact "17-16" MUST be cleared immediately upon switching to Lower Arch
+    expect(tbody?.innerHTML).not.toContain("17-16");
+
+    // 2. Setting pitch manually to 0° resets stale auto-suggest reduction badge
+    (studio as any).archAxisByKey.set("L", {
+      tiltX: 14.5,
+      tiltY: 0,
+      reductionPercent: 55.3,
+      autoOptimize: false,
+      locked: false,
+    });
+    studio.setPitchDeg(0);
+    const statusText = container.querySelector(".bo-axis-status")?.textContent ?? "";
+    expect(statusText).not.toContain("55.3%");
+
+    // 3. Heatmap applied on Stage 2 (geomS1) must be restored when toggled OFF on Stage 1!
+    studio.setArch("upper");
+    activeIdx = 1;
+    studio.setStageIndex(1);
+    studio.toggleHeatmap(true);
+    expect(geomS1.userData.__heatmapApplied).toBe(true);
+    // Switch back to Stage 1 and toggle Heatmap OFF
+    activeIdx = 0;
+    studio.setStageIndex(0);
+    studio.toggleHeatmap(false);
+    // Stage 2 geometry must ALREADY be cleanly restored (zero baked magenta!)
+    expect(geomS1.userData.__heatmapApplied).toBe(false);
+    const restoredCol = geomS1.getAttribute("color") as BufferAttribute;
+    expect(restoredCol.getX(0)).toBeCloseTo(0.92, 2);
 
     studio.unmount();
   });

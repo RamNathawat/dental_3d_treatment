@@ -41,6 +41,8 @@ export interface WorkerComputeMsg {
   readonly sculptStrokes?: SculptBrushStroke[];
   /** Include survey heatmap & depths buffers (only needed on first stage compute or axis change). */
   readonly includeSurvey?: boolean;
+  /** Canonical Stage-1 or previous-stage tracked contacts for smooth temporal continuity. */
+  readonly referenceContacts?: DetectedContact[];
 }
 
 export interface WorkerOptimizeAxisMsg {
@@ -48,6 +50,8 @@ export interface WorkerOptimizeAxisMsg {
   readonly jobId: number;
   readonly meshKey: string;
   readonly isUpper: boolean;
+  /** Lock lateral roll (tiltY = 0) and optimize pure A-P pitch only. */
+  readonly lockLateralRoll?: boolean;
 }
 
 export interface WorkerClearCacheMsg {
@@ -98,7 +102,7 @@ export interface BlockoutWorkerResponse {
 }
 
 const meshCache = new Map<string, BufferGeometry>();
-const MAX_WORKER_MESHES = 24;
+const MAX_WORKER_MESHES = 120;
 
 function serializeLayer(
   geom: BufferGeometry | null | undefined,
@@ -171,8 +175,10 @@ self.addEventListener("message", (ev: MessageEvent<BlockoutWorkerRequest>) => {
       } satisfies BlockoutWorkerResponse);
       return;
     }
-    const seg = segmentDentalArch(geom);
-    const opt = optimizePullOffAxis(geom, seg, msg.isUpper);
+    const seg = segmentDentalArch(geom, undefined, undefined, msg.isUpper);
+    const opt = optimizePullOffAxis(geom, seg, msg.isUpper, {
+      lockLateralRoll: msg.lockLateralRoll ?? true,
+    });
     self.postMessage({
       type: "axis-optimized",
       jobId: msg.jobId,
@@ -204,9 +210,14 @@ self.addEventListener("message", (ev: MessageEvent<BlockoutWorkerRequest>) => {
     }
 
     try {
-      // Only carry Stage 1 contacts forward to later stages (stageNum > 1); NEVER feed
-      // later expanded stages' contact coordinates back into Stage 1!
-      const refContacts = msg.stageNum > 1 ? referenceContactsByArch.get(msg.isUpper) : undefined;
+      // Prefer explicitly passed Stage-1 / previous-stage tracked contacts (shared across
+      // main worker AND background prewarm workers!) so every stage stays temporally locked.
+      const refContacts =
+        msg.stageNum > 1
+          ? msg.referenceContacts && msg.referenceContacts.length >= 2
+            ? msg.referenceContacts
+            : referenceContactsByArch.get(msg.isUpper)
+          : undefined;
       const result = generateBlockout(
         geom,
         msg.isUpper,

@@ -93,6 +93,10 @@ export interface Viewport {
   getControls?(): any;
   setCameraLocked?(locked: boolean): void;
   getCameraLocked?(): boolean;
+  /** Aligns camera to the arch's occlusal top-down view pitched strictly along A-P tiltX (0° roll/yaw). */
+  setOcclusalPitchView?(isUpper: boolean, pitchDeg: number, preserveZoom?: boolean): void;
+  /** Locks horizontal yaw/roll orbit and routes vertical pointer drags to the pitch callback while non-null. */
+  setPitchOnlyMode?(onPitchDeltaPx: ((dy: number) => void) | null): void;
   setPanMode?(enabled: boolean): void;
   getPanMode?(): boolean;
   setHoverEnabled?(enabled: boolean): void;
